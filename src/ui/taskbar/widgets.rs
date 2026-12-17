@@ -1,0 +1,826 @@
+use super::*;
+use crate::{
+    adapters::{LivePayload, TileAction, TileSnapshot},
+    board::AdapterBinding,
+    taskbar::ai_usage,
+};
+use TileAction::*;
+use Widget::*;
+
+fn info(w: Widget) -> (&'static str, char, Surface) {
+    match w {
+        Weather => ("Weather", '\u{e706}', Surface::Weather),
+        Phone => ("Phone Link", '\u{e8ea}', Surface::Phone),
+        AiUsage => ("AI Usage", '\u{e734}', Surface::AiUsage),
+        NowPlaying => ("Now Playing", '\u{e8d6}', Surface::NowPlaying),
+        _ => unreachable!(),
+    }
+}
+pub(super) fn source(s: &State, widget: Widget) -> Option<(&AdapterBinding, &TileSnapshot)> {
+    s.prefs.apps().find_map(|tile| {
+        let v = s.live.widget(tile)?;
+        if match (widget, &v.payload) {
+            (Weather, LivePayload::Weather(_)) => true,
+            (NowPlaying, LivePayload::Spotify { title, .. }) => !title.trim().is_empty(),
+            _ => false,
+        } {
+            Some((&tile.adapter, v))
+        } else {
+            None
+        }
+    })
+}
+fn battery(s: &State) -> String {
+    let raw = s
+        .phone
+        .card
+        .as_ref()
+        .and_then(|c| {
+            c.status_items
+                .iter()
+                .filter_map(|b| b.text.as_deref())
+                .find(|x| x.ends_with('%'))
+        })
+        .unwrap_or("—");
+    if let Some(num) = raw.strip_suffix('%') {
+        format!("{}%", num.trim())
+    } else {
+        raw.into()
+    }
+}
+fn weather_text(s: &State) -> String {
+    if let Some((_, v)) = source(s, Weather)
+        && let LivePayload::Weather(f) = &v.payload
+    {
+        f.temp.trim_end_matches(['F', 'C']).trim().into()
+    } else {
+        "—".into()
+    }
+}
+fn text_width(text: &str, font: f32) -> f32 {
+    text.chars()
+        .map(|ch| match ch {
+            ' ' | '.' | ',' | ':' | '!' | 'i' | 'l' | 'I' | '1' => 0.34,
+            '°' | '-' | '–' | '/' => 0.42,
+            'm' | 'w' | 'M' | 'W' | '%' | '—' => 0.86,
+            'A'..='Z' => 0.68,
+            '0'..='9' => 0.58,
+            _ => 0.55,
+        })
+        .sum::<f32>()
+        * font
+}
+mod gauges;
+use crate::taskbar::AiPillStyle;
+
+fn step(size: TaskbarSize, style: AiPillStyle) -> f32 {
+    match style {
+        AiPillStyle::Rings => size.pick(32., 28.),
+        AiPillStyle::CompactText => size.pick(60., 54.),
+    }
+}
+pub(super) fn usage_shrink(s: &State, width: f32, excess: f32) -> f32 {
+    let prefs = &s.prefs.taskbar;
+    let pitch = step(prefs.size, prefs.ai_pill_style);
+    ((excess / pitch).ceil() * pitch).min((width - 8. - pitch).max(0.))
+}
+fn usage_face(s: &State, t: Theme, n: f32, face: El) -> El {
+    let prefs = &s.prefs.taskbar;
+    let left = prefs.ai_usage_show_left;
+    let size = prefs.size;
+    let style = prefs.ai_pill_style;
+    let pitch = step(size, style);
+    let mode = if left { "left" } else { "used" };
+    let usage = &s.shell.usage;
+    let mut help = vec![format!("AI Usage · {mode}")];
+    let mut cells = row()
+        .size(n - 8., size.metrics().pill_h - 8.)
+        .center_y()
+        .scroll_x();
+    for p in usage.active() {
+        let summary = p
+            .windows
+            .iter()
+            .map(|w| format!("{} {}%", w.name, w.percent(left)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        help.push(format!("{}  {summary}", p.name));
+        let pct = p.windows[0].percent(left);
+        let mut cell = row()
+            .size(pitch, size.metrics().pill_h - 8.)
+            .center()
+            .gap(4.);
+        cell = match style {
+            AiPillStyle::Rings => cell.child(gauges::icon(
+                &p.name,
+                Some((pct, left)),
+                s.prefs.dark,
+                size.pick(26., 23.),
+                t.scale,
+            )),
+            AiPillStyle::CompactText => cell
+                .child(gauges::icon(
+                    &p.name,
+                    None,
+                    s.prefs.dark,
+                    size.pick(16., 14.),
+                    t.scale,
+                ))
+                .child(label(format!("{pct}%"), size.pick(12.5, 11.5), 650., t.fg)),
+        };
+        cells = cells.child(cell.min_w(pitch).inert());
+    }
+    let face = if help.len() == 1 {
+        let (title, details) = if usage.loading {
+            ("AI …", "Reading usage…")
+        } else {
+            ("AI", "No provider data available")
+        };
+        help.push(details.into());
+        face.child(label(title, 12.5, 600., t.fg))
+    } else {
+        face.child(cells)
+    };
+    let help = help.join("\n");
+    face.label(&help).help(help)
+}
+fn cover(v: &TileSnapshot, t: Theme, n: f32) -> El {
+    let art = row()
+        .size(n, n)
+        .min_w(n)
+        .center()
+        .clip_rounded(n / 6.)
+        .fill(t.hot);
+    if let Some(im) = &v.artwork {
+        art.pixels_fit(im, SurfaceFit::Fill)
+    } else {
+        art.child(glyph(info(NowPlaying).1, n * 0.52, t.accent))
+    }
+}
+fn media_button(
+    t: Theme,
+    binding: &AdapterBinding,
+    v: &TileSnapshot,
+    action: TileAction,
+    inline_size: Option<f32>,
+) -> El {
+    let (key, name, ch) = match action {
+        SpotifyPlay => ("toggle", "Play", '\u{e768}'),
+        SpotifyPause => ("toggle", "Pause", '\u{e769}'),
+        SpotifyPrevious => ("prev", "Previous", '\u{e892}'),
+        SpotifyNext => ("next", "Next", '\u{e893}'),
+        SpotifyUnsave => ("heart", "Remove from Library", '\u{eb52}'),
+        _ => ("heart", "Save to Library", '\u{eb51}'),
+    };
+    let LivePayload::Spotify { track, .. } = v.payload else {
+        return el();
+    };
+    let binding = binding.clone();
+    let generation = v.generation;
+    let inline = inline_size.is_some();
+    let n = inline_size.unwrap_or(38.);
+    let enabled = v.actions.contains(&action);
+    let primary = key == "toggle" && !inline;
+    let mut button = btn(
+        format!("{}-{key}", if inline { "mini" } else { "player" }),
+        name,
+        t,
+    )
+    .size(n, n)
+    .radius(n / 2.)
+    .disabled(!enabled)
+    .child(glyph(
+        ch,
+        if inline { 13. } else { 17. },
+        if !enabled {
+            t.muted.alpha(0.45)
+        } else if primary {
+            t.field
+        } else if action == SpotifyUnsave {
+            rgb(0x17b876)
+        } else {
+            t.fg
+        },
+    ))
+    .on_press(move |s: &mut State| {
+        s.live.media_action(&binding, generation, track, action);
+    });
+    if primary {
+        button = button.fill(t.accent).hover_fill(t.accent.alpha(0.85));
+    }
+    button
+}
+
+pub(super) fn width(s: &State, w: Widget, mode: u8) -> f32 {
+    let size = s.prefs.taskbar.size;
+    let font = size.pick(12.5, 11.5);
+    if w == NowPlaying && source(s, w).is_none() {
+        return if s.shell.edit_mode {
+            if mode == 2 {
+                size.pick(36., 30.)
+            } else {
+                size.pick(78., 68.)
+            }
+        } else {
+            0.
+        };
+    }
+    if w == AiUsage {
+        let count = s.shell.usage.active().count();
+        return if count == 0 {
+            54.
+        } else {
+            8. + count as f32 * step(size, s.prefs.taskbar.ai_pill_style)
+        };
+    }
+    match (mode, w) {
+        (2, _) => size.pick(36., 30.),
+        (_, Weather) => {
+            let text = weather_text(s);
+            (size.pick(16., 12.)
+                + size.pick(18., 16.)
+                + size.pick(5., 4.)
+                + text_width(&text, font))
+            .ceil()
+            .clamp(size.pick(46., 40.), size.pick(78., 68.))
+        }
+        (_, Phone) => {
+            let text = battery(s);
+            (size.pick(16., 12.)
+                + size.pick(18., 16.)
+                + size.pick(5., 4.)
+                + text_width(&text, font))
+            .ceil()
+            .clamp(size.pick(46., 40.), size.pick(78., 68.))
+        }
+        (1, NowPlaying) => size.pick(72., 60.),
+        (_, NowPlaying) => {
+            let title = source(s, NowPlaying)
+                .and_then(|(_, v)| match &v.payload {
+                    LivePayload::Spotify { title, .. } => Some(title.as_str()),
+                    _ => None,
+                })
+                .unwrap_or("Music");
+            let controls = size.pick(28., 24.) * 2. + 4.;
+            let face_w = (size.pick(16., 12.)
+                + size.pick(24., 20.)
+                + size.pick(6., 4.)
+                + text_width(title, font))
+            .ceil()
+            .clamp(size.pick(84., 72.), size.pick(134., 116.));
+            (face_w + controls + 4.).min(size.pick(198., 172.))
+        }
+        _ => unreachable!(),
+    }
+}
+pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n: f32) -> El {
+    let size = s.prefs.taskbar.size;
+    let h = metrics(s).pill_h;
+    let media = source(s, NowPlaying).or_else(|| {
+        let (b, v) = s.shell.motion.bars.get(&id)?.last_song.as_ref()?;
+        Some((b, v))
+    });
+    let (name, mut icon, kind) = info(widget);
+    let mut item = el()
+        .size(n, h)
+        .on_secondary_press(move |s: &mut State, _, tx| {
+            s.show_surface(id, String::new(), center, Surface::Menu, tx)
+        });
+    let mut tint = t.accent;
+    let mut title = String::new();
+    let mut art = None;
+    let mut controls = 0.;
+    let mut dot = None;
+    match widget {
+        Weather => {
+            if let Some((_, v)) = source(s, Weather)
+                && let LivePayload::Weather(f) = &v.payload
+            {
+                title = f.temp.trim_end_matches(['F', 'C']).trim().into();
+                icon = tiles::sky(f.weather_code).2;
+                if f.weather_code <= 2 {
+                    tint = rgb(0xf49b15)
+                }
+            } else {
+                title = "—".into()
+            }
+        }
+        Phone => {
+            title = battery(s);
+            if s.phone
+                .card
+                .as_ref()
+                .is_some_and(|c| c.recent.iter().any(|r| r.preview.is_some()))
+            {
+                dot = Some(rgb(0x2187ef))
+            }
+        }
+        AiUsage => {}
+        NowPlaying => {
+            if let Some((binding, v)) = media
+                && let LivePayload::Spotify {
+                    playing,
+                    title: track,
+                    ..
+                } = &v.payload
+            {
+                art = Some(cover(v, t, size.pick(24., 20.)));
+                if n >= size.pick(72., 60.) {
+                    let button = size.pick(28., 24.);
+                    let y = (h - button) / 2.;
+                    controls = button * if n > 120. { 2. } else { 1. } + 4.;
+                    item = item.child(
+                        media_button(
+                            t,
+                            binding,
+                            v,
+                            if *playing { SpotifyPause } else { SpotifyPlay },
+                            Some(button),
+                        )
+                        .absolute(n - controls, y),
+                    );
+                    if n > 120. {
+                        title = track.clone();
+                        item = item.child(
+                            media_button(t, binding, v, SpotifyNext, Some(button))
+                                .absolute(n - button - 4., y),
+                        );
+                    }
+                }
+            } else {
+                title = "Music".into()
+            }
+        }
+        _ => unreachable!(),
+    }
+    let mut face = btn(format!("widget-{widget:?}"), name, t)
+        .size(n - controls - 4., h - 6.)
+        .absolute(2., 3.)
+        .gap(size.pick(6., 4.))
+        .radius(size.pick(9., 7.))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.show_surface(id, String::new(), center, kind, tx)
+        });
+    if widget == AiUsage {
+        face = usage_face(s, t, n, face);
+    } else if let Some(color) = dot {
+        let icon_s = size.pick(18., 16.);
+        face = face.child(
+            el().size(icon_s, icon_s)
+                .min_w(icon_s)
+                .child(glyph(icon, icon_s, tint))
+                .child(
+                    el().size(7., 7.)
+                        .absolute(icon_s - 5., -1.)
+                        .radius(4.)
+                        .fill(color)
+                        .border(1., t.field)
+                        .inert(),
+                ),
+        );
+    } else {
+        face = face.child(art.unwrap_or_else(|| glyph(icon, size.pick(18., 16.), tint)));
+    }
+    if widget != AiUsage && n - controls >= size.pick(44., 38.) {
+        face = face.child(
+            label(title, size.pick(12.5, 11.5), 600., t.fg)
+                .min_w(0.)
+                .truncate(),
+        );
+    }
+    if s.shell
+        .popup
+        .as_ref()
+        .is_some_and(|p| p.monitor == id && p.kind == kind)
+    {
+        face = face.fill(t.hover)
+    }
+    item.child(face)
+}
+
+pub(super) fn panel(s: &State, t: Theme, kind: Surface, panel: El, height: f32) -> El {
+    match kind {
+        Surface::AiUsage => usage(s, t, panel, height),
+        Surface::Weather => forecast(s, t, panel),
+        Surface::Phone => phone(s, t, panel),
+        Surface::NowPlaying => player(s, t, panel),
+        _ => panel,
+    }
+}
+fn heading(t: Theme, text: &str) -> El {
+    label(text, 18., 650., t.fg)
+        .role("heading")
+        .absolute(18., 13.)
+}
+mod usage;
+use usage::usage;
+pub(super) use usage::usage_height;
+fn launch(t: Theme, name: &str, y: f32) -> El {
+    btn(format!("launch-{name}"), name, t)
+        .size(268., 34.)
+        .radius(7.)
+        .absolute(16., y)
+        .fill(t.field.alpha(0.7))
+        .gap(9.)
+        .child(label(name, 13., 550., t.fg))
+        .child(glyph('\u{e8a7}', 12., t.accent))
+}
+fn forecast(s: &State, t: Theme, mut panel: El) -> El {
+    let app = s
+        .apps
+        .iter()
+        .find(|a| adapters::supports(&a.source, "Weather"))
+        .map(|a| a.source.clone());
+    let data = source(s, Weather);
+    panel = panel.child(
+        launch(t, "Open Weather", 200.)
+            .disabled(app.is_none() && data.is_none())
+            .on_press(move |s: &mut State| {
+                s.shell.dismiss();
+                if s.interactive && !s.private_test && !cfg!(test) && !s.live.locked {
+                    if let (Some(a), Some(w)) = (&app, &s.workers) {
+                        let _ = w.launch.send(Target::App(a.clone()));
+                    } else if let Some((b, v)) = source(s, Weather) {
+                        s.live.invoke(b, v.generation, v.checked_at, OpenForecast);
+                    }
+                }
+            }),
+    );
+    let Some((_, v)) = data else {
+        return panel.child(heading(t, "Weather")).child(
+            label(
+                "Enable a live Weather tile in Start to see the forecast here.",
+                14.,
+                450.,
+                t.muted,
+            )
+            .w(252.)
+            .absolute(18., 74.),
+        );
+    };
+    let LivePayload::Weather(f) = &v.payload else {
+        return panel;
+    };
+    panel = panel
+        .child(heading(t, &f.city).w(264.).truncate())
+        .child(
+            glyph(
+                tiles::sky(f.weather_code).2,
+                46.,
+                if f.weather_code < 3 {
+                    rgb(0xe99d14)
+                } else {
+                    t.accent
+                },
+            )
+            .absolute(19., 55.),
+        )
+        .child(label(&f.temp, 33., 550., t.fg).absolute(79., 58.))
+        .child(
+            label(f.condition, 13., 600., t.fg)
+                .w(104.)
+                .truncate()
+                .absolute(181., 59.),
+        )
+        .child(label(&f.range, 12., 450., t.muted).absolute(181., 82.));
+    let width = 268. / f.hours.len().max(1) as f32;
+    for (i, (time, temp)) in f.hours.iter().enumerate() {
+        panel = panel.child(
+            col()
+                .size(width - 3., 56.)
+                .center()
+                .gap(4.)
+                .radius(8.)
+                .fill(t.field.alpha(0.55))
+                .absolute(17. + i as f32 * width, 127.)
+                .child(label(time, 11., 450., t.muted))
+                .child(label(temp, 14., 600., t.fg)),
+        );
+    }
+    panel
+}
+fn phone(s: &State, t: Theme, mut panel: El) -> El {
+    use phone_card::Link;
+    let card = s.phone.card.as_ref();
+    let mut status = row().absolute(18., 42.).size(264., 23.).center_y().gap(6.);
+    if let Some(c) = card {
+        for b in &c.status_items {
+            if let Some(icon) = &b.icon {
+                status = status.child(
+                    super::super::companion::symbol(icon, s.prefs.dark, 16.).help(&b.tooltip),
+                );
+            }
+            if let Some(text) = &b.text {
+                status = status.child(label(text, 12., 500., t.muted))
+            }
+        }
+    } else {
+        status = status.child(label("No linked device available", 12., 450., t.muted))
+    }
+    panel = panel
+        .child(
+            heading(t, card.map_or("Phone Link", |c| c.device_title.as_str()))
+                .w(264.)
+                .truncate(),
+        )
+        .child(status)
+        .child(
+            launch(t, "Open Phone Link", 270.).on_press(|s: &mut State| {
+                s.shell.dismiss();
+                s.system(SystemAction::Phone(0))
+            }),
+        );
+    for (i, (name, prefix, icon)) in [
+        ("Messages", "ms-phone:messages", '\u{e8bd}'),
+        ("Photos", "ms-phone:photos", '\u{eb9f}'),
+        ("Send files", "ms-phone:filetransfer", '\u{e724}'),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let action = card.and_then(|c| c.actions.iter().position(|a| a.url.starts_with(prefix)));
+        panel = panel.child(
+            btn(format!("mobile-{i}"), name, t)
+                .size(86., 50.)
+                .absolute(16. + i as f32 * 91., 75.)
+                .radius(8.)
+                .fill(t.field.alpha(0.55))
+                .child(
+                    col()
+                        .center()
+                        .gap(3.)
+                        .child(glyph(icon, 16., t.accent))
+                        .child(label(name, 11.5, 500., t.fg)),
+                )
+                .on_press(move |s: &mut State| {
+                    s.shell.dismiss();
+                    if let Some(index) = action {
+                        s.open_phone(Link::Action(index))
+                    } else {
+                        s.system(SystemAction::Phone(i as i32))
+                    }
+                }),
+        );
+    }
+    panel = panel.child(label("Recent notifications", 12., 600., t.muted).absolute(18., 138.));
+    let mut list = col()
+        .size(270., 98.)
+        .absolute(15., 159.)
+        .scroll(ScrollSpec::default());
+    let mut count = 0;
+    for (i, r) in card.into_iter().flat_map(|c| &c.recent).enumerate() {
+        let Some(preview) = &r.preview else { continue };
+        count += 1;
+        list = list.child(
+            btn(format!("notification-{i}"), &r.title, t)
+                .size(270., 48.)
+                .min_h(48.)
+                .radius(7.)
+                .child(
+                    el().size(30., 30.)
+                        .absolute(4., 9.)
+                        .clip_rounded(6.)
+                        .pixels(&r.icon),
+                )
+                .child(
+                    label(&preview.heading, 12.5, 600., t.fg)
+                        .w(152.)
+                        .truncate()
+                        .absolute(44., 5.),
+                )
+                .child(
+                    label(&preview.time, 11., 400., t.muted)
+                        .w(65.)
+                        .truncate()
+                        .absolute(201., 6.),
+                )
+                .child(
+                    label(&preview.body, 12., 400., t.muted)
+                        .w(218.)
+                        .truncate()
+                        .absolute(44., 24.),
+                )
+                .on_press(move |s: &mut State| {
+                    s.shell.dismiss();
+                    s.open_phone(Link::Recent(i))
+                }),
+        );
+    }
+    if count == 0 {
+        list = list.child(label("No recent notifications", 13., 450., t.muted))
+    }
+    panel.child(list)
+}
+fn player(s: &State, t: Theme, mut panel: El) -> El {
+    let Some((binding, v)) = source(s, NowPlaying) else {
+        return panel.child(heading(t, "Now Playing")).child(
+            col()
+                .size(320., 130.)
+                .center()
+                .gap(10.)
+                .absolute(0., 48.)
+                .child(glyph(info(NowPlaying).1, 33., t.accent))
+                .child(label("Nothing playing on Spotify", 14., 500., t.muted)),
+        );
+    };
+    let LivePayload::Spotify {
+        playing,
+        title,
+        artist,
+        saved,
+        can_seek,
+        duration_ms,
+        position_ms,
+        track,
+    } = &v.payload
+    else {
+        return panel;
+    };
+    panel = panel
+        .child(cover(v, t, 80.).absolute(18., 16.))
+        .child(
+            label(title, 17., 650., t.fg)
+                .w(185.)
+                .truncate()
+                .absolute(113., 20.),
+        )
+        .child(
+            label(artist, 13., 450., t.muted)
+                .w(185.)
+                .truncate()
+                .absolute(113., 45.),
+        )
+        .child(
+            row()
+                .size(64., 20.)
+                .absolute(113., 70.)
+                .center()
+                .radius(5.)
+                .fill(t.accent.alpha(0.1))
+                .child(label("Spotify", 11., 600., t.accent)),
+        );
+    for (x, a) in [
+        (87., SpotifyPrevious),
+        (141., if *playing { SpotifyPause } else { SpotifyPlay }),
+        (195., SpotifyNext),
+        (
+            263.,
+            if *saved == Some(true) {
+                SpotifyUnsave
+            } else {
+                SpotifySave
+            },
+        ),
+    ] {
+        panel = panel.child(media_button(t, binding, v, a, None).absolute(x, 154.));
+    }
+    let elapsed = if *playing && !s.private_test {
+        v.checked_at.elapsed().as_millis() as u64
+    } else {
+        0
+    };
+    let duration = *duration_ms;
+    let ratio = s
+        .shell
+        .seek
+        .filter(|(stamp, _)| stamp == track)
+        .map_or_else(
+            || (position_ms.saturating_add(elapsed) as f32 / duration.max(1) as f32).min(1.),
+            |(_, r)| r,
+        );
+    let stamp = *track;
+    let generation = v.generation;
+    let key = binding.clone();
+    let mut seek = el()
+        .key("player-seek")
+        .size(280., 20.)
+        .absolute(20., 107.)
+        .instant_changes()
+        .child(
+            el().absolute(0., 8.)
+                .size(280., 4.)
+                .radius(2.)
+                .fill(t.muted.alpha(0.25))
+                .inert(),
+        )
+        .child(
+            el().absolute(0., 8.)
+                .size(280. * ratio, 4.)
+                .radius(2.)
+                .fill(t.accent)
+                .inert(),
+        );
+    if *can_seek && duration > 0 {
+        seek = seek
+            .child(
+                el().size(12., 12.)
+                    .absolute(280. * ratio - 6., 4.)
+                    .radius(6.)
+                    .fill(t.accent)
+                    .border(2., t.field)
+                    .inert(),
+            )
+            .label("Seek")
+            .on_drag(move |s: &mut State, d, tx| {
+                let ratio = (d.x / 280.).clamp(0., 1.);
+                if d.cancelled() {
+                    s.shell.seek = None
+                } else if d.phase == rune::Phase::Down
+                    || s.shell.seek.is_some_and(|(at, _)| at == stamp)
+                {
+                    if d.phase == rune::Phase::Up {
+                        s.shell.seek = None;
+                        s.live
+                            .media_action(&key, generation, stamp, SpotifySeek(ratio));
+                    } else {
+                        s.shell.seek = Some((stamp, ratio))
+                    }
+                } else {
+                    s.shell.seek = None
+                }
+                tx.instant();
+            })
+    }
+    let time = |ms: u64| format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
+    panel
+        .child(seek)
+        .child(
+            label(
+                time((ratio * duration as f32).round() as u64),
+                11.,
+                500.,
+                t.muted,
+            )
+            .absolute(20., 128.),
+        )
+        .child(label(time(duration), 11., 500., t.muted).absolute(266., 128.))
+}
+
+pub(super) fn preview_actions(s: &State, t: Theme, p: &crate::taskbar::Popup, width: f32) -> El {
+    let mut actions = row().size(width, 30.).gap(6.).center().absolute(0., 172.);
+    let spotify = p.spotify_tile || p.media & 32 != 0;
+    let tile = spotify.then(|| source(s, NowPlaying)).flatten();
+    let playing = if p.media != 0 {
+        p.media & 16 != 0
+    } else {
+        tile.is_some_and(|(_, v)| matches!(v.payload, LivePayload::Spotify { playing: true, .. }))
+    };
+    for (key, name, ch, op, action) in [
+        ("heart", "Save to Library", '\u{eb51}', 0, SpotifySave),
+        ("prev", "Previous", '\u{e892}', 4, SpotifyPrevious),
+        if playing {
+            ("toggle", "Pause", '\u{e769}', 2, SpotifyPause)
+        } else {
+            ("toggle", "Play", '\u{e768}', 1, SpotifyPlay)
+        },
+        ("next", "Next", '\u{e893}', 8, SpotifyNext),
+    ] {
+        if op == 0 && !spotify {
+            continue;
+        }
+        let liked = op == 0
+            && tile.is_some_and(|(_, v)| {
+                matches!(
+                    v.payload,
+                    LivePayload::Spotify {
+                        saved: Some(true),
+                        ..
+                    }
+                )
+            });
+        let action = if liked { SpotifyUnsave } else { action };
+        let mut b = fluent(
+            t,
+            format!("preview-{key}"),
+            if liked { "Remove from Library" } else { name },
+        )
+        .size(34., 30.)
+        .focus_ring(0., 0., t.accent)
+        .child(glyph(
+            if liked { '\u{eb52}' } else { ch },
+            14.,
+            if liked { rgb(0x16b565) } else { t.fg },
+        ));
+        if op != 0 && p.media != 0 {
+            b = b
+                .disabled(p.media & op == 0)
+                .on_press(move |s: &mut State| s.transport(op));
+        } else if let Some((binding, v)) = tile
+            && let LivePayload::Spotify { track, .. } = v.payload
+        {
+            let binding = binding.clone();
+            let generation = v.generation;
+            b = b
+                .disabled(!v.actions.contains(&action))
+                .on_press(move |s: &mut State| {
+                    s.live.media_action(&binding, generation, track, action);
+                });
+        } else {
+            b = b
+                .disabled(true)
+                .help("Connect the Spotify live tile to use Library")
+        }
+        actions = actions.child(b);
+    }
+    actions
+}

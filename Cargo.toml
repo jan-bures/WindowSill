@@ -1,0 +1,36 @@
+[package]
+name = "window-sill"
+version = "0.25.0"
+edition = "2024"
+publish = false
+
+[features]
+fold-status = []
+
+[dependencies]
+rune = { path = "third_party/rune/crates/rune", default-features = false, features = ["accessibility","embedded-sans","cpu-boot","png","json"] }
+
+
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+
+[patch.crates-io]
+wgpu-hal = { path = "third_party/rune/vendor/wgpu-hal" }
+naga = { path = "third_party/rune/vendor/naga" }
+winit = { path = "third_party/rune/vendor/winit" }
+parley_engine = { path = "third_party/rune/vendor/parley_engine" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"
+
+

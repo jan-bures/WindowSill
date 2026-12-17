@@ -1,0 +1,12 @@
+/target/
+/dist/
+/*.zip
+/captures/
+/design/
+/dev/
+/reference/
+/research/
+/rollback/
+/.freebuff/
+/VERIFICATION.md
+oauth.json

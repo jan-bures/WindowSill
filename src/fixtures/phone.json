@@ -1,0 +1,470 @@
+{
+  "type": "AdaptiveCard",
+  "version": "1.1",
+  "body": [
+    {
+      "type": "ColumnSet",
+      "columns": [
+        {
+          "type": "Column",
+          "items": []
+        },
+        {
+          "type": "Column",
+          "items": [
+            {
+              "type": "ImageSet",
+              "stacked": true,
+              "images": [
+                {
+                  "type": "Image",
+                  "url": "data:image/png;base64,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"
+                },
+                {
+                  "type": "Image",
+                  "url": "data:image/png;base64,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"
+                }
+              ]
+            }
+          ],
+          "selectAction": {
+            "type": "Action.OpenUrl",
+            "url": "ms-phone:remoting?ref=StartMenu"
+          }
+        },
+        {
+          "type": "Column",
+          "items": []
+        }
+      ],
+      "tooltip": "Open phone screen"
+    },
+    {
+      "type": "Container",
+      "items": []
+    },
+    {
+      "type": "TextBlock",
+      "text": "Studio Fold",
+      "weight": "Bolder",
+      "horizontalAlignment": "Center"
+    },
+    {
+      "type": "ColumnSet",
+      "columns": [
+        {
+          "type": "Column",
+          "items": [
+            {
+              "type": "Image",
+              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAADCSURBVGhD7dbBCcIwGEDhnIQUF3ABx3GJphfdwBVcwVsNggdXVKIGNaW0abR/Au+DXpqEvFBoqxQAAMCXqm1W+mR26rJdhmPZW5zNurLm5i5t62M4nrXP+McB3FMoRSfemkM4J1vESyFeCvFSROJ122xeG+7DsRgi8Y77nKduKhbvpG6euv4npkZMXfcXsTGx82cxNmrsPBFDcUPjWeiL7LufpW7s+3WbfbwXHqKoeC88RFHx3vMQ9TX1dwMAAADArO6aqxK56oZmNgAAAABJRU5ErkJggg==",
+              "tooltip": "Connected"
+            }
+          ]
+        },
+        {
+          "type": "Column",
+          "items": [
+            {
+              "type": "Image",
+              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAFmSURBVGhD7ZnRTcQwEESvAD6T7JICqIMKqIBKaIEWqIEm0gXNgEayT6vB9lkC4gzKk/xxse9unh07tnK5/AFm9ujun2b2ynUSuPsbBGQlzOw9C0hKsICcRBQws01OIgrM83wnJxEF8FlOggWAlERJAMhI1ATAUIn0hH3m60xLAAyTCH+4IQTXZ24JAHw/t0nlZsf8GOq1bZqme24DegTQ61EAo8ttfh0eepR1XR+4XUsg9fx1r7Rb+EySaPZeTaC3A3aBJZZleQp13wQQ1N0/gnT1FtwNhCaJF1xngRQ+jlhzEdgVlsDIRIFSPf/GcLiHayWP0CGBBE9QCn+dI4eltMqg8Cp1WKQFpG8h6UlcWiZlllEOJ/Ugk91KSG/megPUBMDQ7bT8gSaGb03CHoFRR0rtQ30vLYHDhwc1AYnwoCQgEx6wgFR4EAXkwoMoIBceRAG58IAFpMKD//CaVftF98nJyUk3X3xkmJw3vNo9AAAAAElFTkSuQmCC",
+              "tooltip": "Bluetooth connected"
+            }
+          ]
+        },
+        {
+          "type": "Column",
+          "items": [
+            {
+              "type": "Image",
+              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAADgSURBVGhD7Zf9CYMwEMUdoH9G8zFAF+hY3aCzdIYO5DKWBx7Io2ijRoy8HzyQEO7l7hQvTSOEEEIIcQzOuRhjfJQUPNh3Mymlu/f+E0IYjhC84MnnWEXbtjcLytUqJSsWvPk82XRd9woh9HgeO/HcS3MHhCe8eT0bVMMCcat30Jv9DHjCm9ezQRBUC639cYDNYj9j7JISUAJLYj8DnpN9/er/w0kSGODPe/5CCSyI/YxLvELVf8RKACBI1aNE9cOcjdOoFo+9pYTKw3MuwSyqvtBMqfZKKYQQQgghhBBn5Asq5CI0ocASvwAAAABJRU5ErkJggg==",
+              "tooltip": "Battery"
+            }
+          ]
+        },
+        {
+          "type": "Column",
+          "items": [
+            {
+              "type": "Container",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "83%"
+                }
+              ],
+              "tooltip": "Battery level"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "Container",
+      "items": [
+        {
+          "type": "ColumnSet",
+          "columns": [
+            {
+              "type": "Column",
+              "items": [
+                {
+                  "type": "Container",
+                  "items": [
+                    {
+                      "type": "ColumnSet",
+                      "columns": [
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "Image",
+                              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAPISURBVGhD7Vk9aFRBEE5pYWGR5N2lEFMoFschpBGr2KVSOy2CWApnYRlS2SkIYiFYGBS0iaLBYBErizskXQQhiEdASIpAIEqKwxQyI9/L7mXevJ/svtu7CN4HUyS7O/fNvG9m5/FGRgKhWq1ORVHUiKJoKYqiVqVSYWn4n1lrYK8+L8HMZ5h5Wth5vScIJiYmzkVR9FCTdTWchQ/rj4hmiOgLZ4CIvjHzrSSDkjDElzQhQQyZTpneZ61Wq33Y3d19Jwlv/GRe3WJe35H/jQNZYeaK5uSEsbGxk+Pj4/OagJHMrMxmHrAHe63M6vU6b25uxuT2/zA/+Mx89gnz6cdJu7PCvNPpBvHLW1Ym6wltI6tH6bkIONtsNrdACpm+/DJNXNrUs4OnYoJY1f5yYbIms97uhbgFEd2wmb/0PE04y2pPD58EM89pnylo8ig8SEnvKwMi+gEW85/SRIvs5vtDKWmfCWSR13vKAhq22c/S/FG2tXcQhPbbBbIsNR+SPMDM10AA2tfkXOzjxhEByG4TmjxARLdB4NXXNDkXe7RaEICSTjuU5iVsAaOraHIu9ma9IAB56YToNlkgoosgsLefJudi9oLTfnX2F/R6SJgLia+/TRMsMrRcgIh+a5/Ifne26Vf2LZj5HohgbPDpROIye6F9jojCbem10GDmE3Z4W/7uFsTCWpf8NjOfSjhExoV8ZhOLBcC5MoazzHwBUrBP4urrNGmYHCNMADOaB+TTsAG4DGYA6kQE7WtxjaGgzbgcY237oL2iVSLjknin09nLJA/I7qPX8hAiAMDI6f4h1TQWFxfj0TvJQMDevAhEr+XBjNhXzNuYs+FM3v2CtzAiumuKfA5/T05OLhtu+bVpM+MTwKDgpI5hAH3E/xFAH4t4Wp/zhQ2gsIidolTwaKPOF2MWrJ/C5CJbdqPrHDSIAOSACY56vQs5SuCFRq/nQY8I2lxv9TwgeOfEioy19dpxQb7a6rUU5Dgdovh6hVSF06ut0lt+wQwIsrE4S1EeyptXBgGVffdklmmnoYHEoQ69sw+IqPMvjT5D1qJPRyzdSkNCNZKWl4zLXGYhoT+YeEkHOC79G80nbnVv8saJf9X3CCPbbsGWIg/g4hIBJGaO0dHRqpk6pT7x6aj0ZQfi8okbn61S5AH1+QjzBwyPNZGdDGvjrMsPm4sSflM+4cOrYDX0J6QCaxftNU8mZXqf3B+kYWjH4gdayA7kAinZ/cim7ho+hrNBiFtYMiZj8Qdp10dq9Iy3r8wP3eapxX57qZshhhhiiH8LfwFioVLRzGvGrwAAAABJRU5ErkJggg=="
+                            }
+                          ]
+                        },
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "TextBlock",
+                              "text": "Messages"
+                            }
+                          ]
+                        }
+                      ],
+                      "selectAction": {
+                        "type": "Action.OpenUrl",
+                        "url": "ms-phone:messages?ref=StartMenu"
+                      },
+                      "tooltip": "Messages"
+                    },
+                    {
+                      "type": "ColumnSet",
+                      "columns": [
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "Image",
+                              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAI9SURBVGhD7ZlbccMwEEUDoJ+JZRtACZRAERRBGJRBKYRCMYREWZhMOndG8tzcrG35JenDZ0Y/WSve1T60kk+nhZzP56au66tz7l7X9QPDOfdXVdWXPlsUbdu+s9LWcM7ddF4RYHVVWa/wXY1yzn3r/Kyo8l7pT37Gh1X/zOVyeWN5NhA2rNhYnCMv6NmryrPA4TGmPMCqkwGdypPDYQFDVG5RVdVPrMG7w7GvMT+E5MKvypPCqzknKaF4mKeypHD8q2wMlNEl8zZnhQG3JfM2Z4kBXInQXqg8KUsM4PgvoQr1Sawyxa98r3z21QecjE3TfKg8AOWhMCs/p2rtBpQOSo21BkUqHyADzE0JG1yxyoOpRI4Ns2xwh2m1E1Py7EhD93LampIXASepFeNT8uxIV/pyXJySZyfmoELyMr3A1cZqEcQL5eWCeMFcZc6FqZIKOQaKgMp2g71gxbrs3A9cCAQZDPZe6vulsf/aBfWCtXpsZFBO740GxmCrsilyRzTUXvQHGmv4ULvqfRN7bFdiYl09AWOhsOaO7ORpWnCJ9U6VYqwwU+QckSYf+LCztmxqbg15dVP8S7vwUmtvmMMcr26G3puuTUL2arKqJBe65gYXi4SSWeF2gcvm2lMZ/U/UXexm6OemJUZkPVtAYd4fMObkhM5PUokUH8NPvU5MXfff3vhmI+3qK1JNMLqhMqtFAKG4JPw2h69bVEHrw2ARK6/4Flq9YY6YUMuGz42nD+PBG/i9iJA5ODg4mM0/2tiXAv6Cxp0AAAAASUVORK5CYII="
+                            }
+                          ]
+                        },
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "TextBlock",
+                              "text": "Calls"
+                            }
+                          ]
+                        }
+                      ],
+                      "selectAction": {
+                        "type": "Action.OpenUrl",
+                        "url": "ms-phone:calling?ref=StartMenu"
+                      },
+                      "tooltip": "Calls"
+                    },
+                    {
+                      "type": "ColumnSet",
+                      "columns": [
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "Image",
+                              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAHbSURBVGhD7Zn9TcMwEMU7AH82uSQDsAALMAETdIOOwgqdgSXYosuAHrKr48nfiU2C/JOstrJz915zvqju6dQ5EOfzeZ7n+WWapouIXLcciInYyMF5V4PAIvI5TdNXi4FcyMk6ihCRd07QaiA368mCxeOziLzi26kxENuVk3UlgYA60LIsz7ymFsilc0MLr4mia76leIs2AS08HwSdYPUt3ABdTlndSZcP6pLnW4HcRWWEnlx0YSLjOL6h9+N1GIYnnrfQPrzwvBfzYNncgKnruxIV3GNUCVee91LLQOhh6LoTuzJA5XAzff+xSVFOoWt2ZcDGjAmMzXupYYD7uhF3O8wdACLyYePSuPNasDsD2KhsAnfjMF3IAsGIG4u9WwOpdAOlBkzHeXQYvPfVeYg/MYB2qIT/Gq5WGaK5ARaPjsNdJ8dEUwMsXgsNzYVoZiBFYMoapomBHGE5a0F1A7mCQM41VQ3kCGFSr61mIFVAiJQYVQykJE4lFqvYgO9HfSxhCaGY2kDWj3py/nOsEkq0Fl/s4mMVPtjyJdgSV47igy3gO0GoId7CJuzIPloEVH/VxVtcJrLKR+M66j7M8bqFA7Ycq8VbzLfj3BM1xqZ/MWkO+ydfp9PpdP4t31qxjUzSrj0JAAAAAElFTkSuQmCC"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "TextBlock",
+                              "text": "Photos"
+                            }
+                          ]
+                        }
+                      ],
+                      "selectAction": {
+                        "type": "Action.OpenUrl",
+                        "url": "ms-phone:photos?ref=StartMenu"
+                      },
+                      "tooltip": "Photos"
+                    },
+                    {
+                      "type": "ColumnSet",
+                      "columns": [
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "Image",
+                              "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAHqSURBVGhD7ZftTcQwDIZvAH5eG7cDsAALMAET3AZscCuwws1wS7AFy4BelEjGJCFxvlrRR8oPcFvZSfwkdzoxiOhGRJ/GmLfz+bzw2C5A8nzsrhC3AnIYY+7LsjzJ5zcHEV1k8rIQY8yzfG8zYLu4ZOd5vmLWkbQshIg+5nl+ke9vAiTnknT/W9f1Ef3gKwSrNk3Tw8+vDAQz7xKUDYy/A4Vge71uohDscZbYRcYBEkXCsghbyHhzsYRuMsZBIbbx3bbbRiFcpzIWAk0dKKS/grlOc7WJ533m6qpgrlNsBRlPYbiCfTrVEDFXWwVzneIckPFcIoW0UXCKTjV0VTD78F3GSumiYK7T6kvMaKbgEp1qqK5grlPMkP1Q0Ujpp5iCswvxLW3pSLWaNde7fF8+F8Q22q8ESgYSSukn9IUv+ayDtZVKY4QaGkLJbmh+8FTRWoBmZ0Ot60QIu8e9ieMmoE4coNH4x2S8hC7XihZngNWjL/HvG2qVxB3cwzKWS8zrTa7WQp/Rn5UxIiosuyL8Rak+q6pQg0afzVSowc0ell/GJE1VqCFVn11UqIHr07dfu6pQQ0if3VWowafPYSrUIPSJn5PjVKghsLfdjPdVoQbfjA9RoRYx4+NUqAUzjf29u8QPDg4ODv4tX0dY8I91sJkdAAAAAElFTkSuQmCC"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "Column",
+                          "items": [
+                            {
+                              "type": "TextBlock",
+                              "text": "Send files"
+                            }
+                          ]
+                        }
+                      ],
+                      "selectAction": {
+                        "type": "Action.OpenUrl",
+                        "url": "ms-phone:filetransfer?ref=StartMenu"
+                      },
+                      "tooltip": "Send files"
+                    }
+                  ],
+                  "customStyle": "list"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "ColumnSet",
+          "columns": [
+            {
+              "type": "Column",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "Recent",
+                  "style": "heading"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "Container",
+          "items": [
+            {
+              "type": "ColumnSet",
+              "columns": [
+                {
+                  "type": "Column",
+                  "items": [
+                    {
+                      "type": "Container",
+                      "items": [
+                        {
+                          "type": "ColumnSet",
+                          "columns": [
+                            {
+                              "type": "Column",
+                              "items": [
+                                {
+                                  "type": "Image",
+                                  "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAQdSURBVHhe7Zy/q9RAFIXfX2Vrb21tLXZiZaWl2NiJpYWN5astrOyfCCKiCA9BFAQLC7uVsxC4nJfsZpLce8b1XPianWySnW/mzo/N7tm1O293RscZv2BqsQAxFiDGAsRYgBgLEGMBYixAjAWIsQAxFiDGAsRYgBgLEGMBYixAjAWIsQAxFiCmewE37r/f3Xv2Zff0/Nvu9cWv3eX3PzsOvIYyHINj8R4+T690KQAViMocq+y5gfc+fvm1exldCbj16OPu/M1PrsvV8eLVj/25+Xo90IUAtFJU0lRcfPq97xEPnl/uK3IMlOEYHDsVuMb1u++uXF+JXABy9lgghaBSl6QQvAfvnUpht598vvIeFVIBY60eg+mW6QKVPdYrcG0+VoFEANLAWKWgN/CxW4EewYF7UKekcgFjlY9WX1ERSE18bbWEcgFcAYpUwKkP98THVFEqgD+4ovIHermXMgEYDHv4wBGWkDkGTVEiADk2BnI+H6OCU+KSae8aSgRwS1MOegwqPEZ1z0wXgDl9DEU3PwYvBrdchxwjXUDc2+kp9TC4tyFwz1yeRaoA7t6VLasV7qlVY0GqAGwHD6Gca88l7h1hY4/LM0gVED8QtgK4vDfidgXuncszSBPA6ae1S+N43nJuZck119zzEtIExJlFa/rhilgTrZUY1wUVM7Y0AcihQ7TmU7TerQLn4vMfIt53xZogTUCc1rW2JCzUtvhqEudoXfTFcaBi2pwmIA7Ara1QSex9FQNxmoAY/6oABJdvjQUQFiDGAsScjAAPwvNIExCnoa3bEC3TUFRS6zrjECczDV2zoOE0MCf4HEtZs4BcQpqAuBXR2pVbtyJatzoOcTJbEVyJNx9+uHLMIVo241pXu1PwPbfuIy0hTQBQ7K+vIeb/LXvVIVIFxC9kEFzeG7HB4N65PINUAdylK3LqUnjgr0g/IFUAiI+ktA7GlcRpc+usbQ3pAjD4xuDyHuDHUqpaP0gXwI8kcrkaTpOVrR+kC4gLm4qVZSv8aOJWU9q5pAuIH7BqZjEXfmRS8dOlVAH8UG5Pm3Jc+dWpZyBVQK/5nyu/atE1RqqA+EErn7ecAgMu5/yT/olST0/G/Xc/0uPp3dhmHD480lT8WwJUypYrZpxr7PfCqpzPpAngxQ1egxS8fuwX7UPguDFxx8B1Dv1Qe0vBa0kTwAPdVGXMCbwX5zv2VwU45pBYlFeucueQJqClwjFAY42AdDT3q8iWwDl7mgJH0gRMRWzNU+kFrRRCWiRyDN8V99bimTQBw3cBSAmoCOTdJZURx42pP2xCoGwQu+Q6KtIEmHlYgBgLEGMBYixAjAWIsQAxFiDGAsRYgBgLEGMBYixAjAWIsQAxFiDGAsRYgBgLEGMBYixAjAWIsQAxFiDGAsRYgJi/7T1HZ7C+4OEAAAAASUVORK5CYII="
+                                }
+                              ]
+                            },
+                            {
+                              "type": "Column",
+                              "items": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Studio chat"
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "New message · 2 min ago"
+                                }
+                              ]
+                            }
+                          ],
+                          "selectAction": {
+                            "type": "Action.OpenUrl",
+                            "url": "ms-phone:remoting?app=chat"
+                          },
+                          "tooltip": "Studio chat",
+                          "preview": {
+                            "type": "AdaptiveCard",
+                            "version": "1.1",
+                            "body": [
+                              {
+                                "type": "ColumnSet",
+                                "columns": [
+                                  {
+                                    "type": "Column",
+                                    "items": [
+                                      {
+                                        "type": "TextBlock",
+                                        "text": "Design review",
+                                        "style": "previewHeading"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "ColumnSet",
+                                "columns": [
+                                  {
+                                    "type": "Column",
+                                    "items": [
+                                      {
+                                        "type": "TextBlock",
+                                        "text": "The new layouts are ready. Can we take a look together after lunch?",
+                                        "style": "previewBody"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "ColumnSet",
+                                "columns": [],
+                                "separator": true
+                              },
+                              {
+                                "type": "ColumnSet",
+                                "columns": [
+                                  {
+                                    "type": "Column",
+                                    "items": [
+                                      {
+                                        "type": "TextBlock",
+                                        "text": "2 min ago",
+                                        "style": "previewHeading"
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    "type": "Column",
+                                    "items": [
+                                      {
+                                        "type": "TextBlock",
+                                        "text": "1 z(e) 2",
+                                        "style": "previewHeading"
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "type": "ColumnSet",
+                          "columns": [
+                            {
+                              "type": "Column",
+                              "items": [
+                                {
+                                  "type": "Image",
+                                  "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAL7SURBVHhe7ZwxixQxGIbvJ15pa2trJxZW2mllIZZa2QgWByoWCqKghc0JNiIIYiFW9iOvTuTzu8ywu5LvXfeeFx44dnI72XkySSaXvaMrxycT+DjKL0AtCDCDADMIMIMAMwgwgwAzCDCDADMIMIMAMwgwgwAzCDCDADMIMIMAMwgwgwAzCDCDADMIMGMTcO3C4+ne9bfTm6efp9NXX6eq6Fw6p86tOuR6VWMR8ODWu3xdbFFdcv0qKRWgFqfWt29RnVx3Q6mA3sV/cv/DdPfq6+n25Zcl6Fw6Z47qlutbQZmA3O04W53o3Y2O7qhEgD5sjAbCXMZFllDdKEoEaMbh/JBr5MahuuYyIykREFvZi4cfzxx3E8eE6rGgRECc52sQzMfdqE4t1d1jiYAY3QGP7pzuFapTTK7/SMoF/A/J9R8JAjrJ9R9JuYBP77//6mf3CdUpJtd/JOUC9DSaj7tRnWLy8ZEgAAF+EGAGAWYQYAYBM1oS+Pblx5+yekrNZbR4pqlji37uLe7pd2PWlkAQcHwy3bj47K9yLXl1Ml78Fr0Wy+TV1xadI59XIKDTYlvyxV1KLNOTpPTuKIEABIwlZkkAXdBAYpYEiLgur/Ra7C6DsAZ2BuE5awIavQu6K5u8FwLMIMAMAmbUXajvVr+uPxPevPT8TBmhQbat5edBehcQMJP/MKJkCb3pam+w3gYErEwd8zaWpeT32wYELLRsJc/xl7LJbGcJBHSeAVpy99KL5vn5/bYBATN5f47GhNyye6LWHrI2AQEBXUy1+rXZjZYU2qaqpeWFbTh4AXHp4F9b6wgOfmti3JyrjbD5uJuD35ybp5i5X3dyLran5w9Z3crWOBdf0BB8RalPmQCRP7DCl/Q6L46i1+r2Ic67sVRAI3dHzji6nYhFgFCL418VGAXAbxBgBgFmEGAGAWYQYAYBZhBgBgFmEGAGAWYQYAYBZhBgBgFmEGAGAWYQYAYBZhBgBgFmEGAGAWYQYAYBZhBgBgFmEGAGAWZ+AgWaKRmdZFD3AAAAAElFTkSuQmCC"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "Column",
+                              "items": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Calendar"
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Team lunch · 12:30"
+                                }
+                              ]
+                            }
+                          ],
+                          "selectAction": {
+                            "type": "Action.OpenUrl",
+                            "url": "ms-phone:remoting?app=calendar"
+                          },
+                          "tooltip": "Calendar"
+                        },
+                        {
+                          "type": "ColumnSet",
+                          "columns": [
+                            {
+                              "type": "Column",
+                              "items": [
+                                {
+                                  "type": "Image",
+                                  "url": "data:image/png;base64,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"
+                                }
+                              ]
+                            },
+                            {
+                              "type": "Column",
+                              "items": [
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Lake at sunset"
+                                },
+                                {
+                                  "type": "TextBlock",
+                                  "text": "Photos · Yesterday"
+                                }
+                              ]
+                            }
+                          ],
+                          "selectAction": {
+                            "type": "Action.OpenUrl",
+                            "url": "ms-phone:photos?mediaid=42"
+                          },
+                          "tooltip": "Lake at sunset"
+                        }
+                      ],
+                      "customStyle": "list"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "customStyle": "scroll"
+    }
+  ],
+  "companionActions": [
+    {
+      "type": "Action.OpenUrl",
+      "url": "ms-phone:startup?ref=StartMenu",
+      "category": "actions",
+      "title": "Open Phone Link",
+      "glyph": "",
+      "fontFamily": "Segoe Fluent Icons"
+    },
+    {
+      "type": "Action.OpenUrl",
+      "url": "ms-phone:filetransfer?ref=More",
+      "category": "actions",
+      "title": "Send files",
+      "glyph": "",
+      "fontFamily": "Segoe Fluent Icons"
+    },
+    {
+      "type": "Action.OpenUrl",
+      "url": "ms-phone:settings?target=StartMenu",
+      "category": "settings",
+      "title": "Phone Link settings",
+      "glyph": "",
+      "fontFamily": "Segoe Fluent Icons"
+    },
+    {
+      "type": "Action.OpenUrl",
+      "url": "ms-settings:personalization-start",
+      "category": "settings",
+      "title": "Start settings",
+      "glyph": "",
+      "fontFamily": "Segoe Fluent Icons"
+    }
+  ]
+}
+
