@@ -19,6 +19,21 @@ impl Window {
     pub fn percent(&self, left: bool) -> u32 {
         if left { 100 - self.used } else { self.used }
     }
+    pub fn duration_rank(&self) -> (u64, u8) {
+        let lower = self.name.to_ascii_lowercase();
+        let (secs, generality) = match lower.as_str() {
+            "monthly" => (30 * 86_400, 2),
+            "weekly" | "weekly (all)" => (7 * 86_400, 2),
+            s if s.starts_with("weekly") => (7 * 86_400, 1),
+            "daily" => (86_400, 2),
+            "5h session" => (5 * 3_600, 2),
+            _ => {
+                let parsed = parse_duration_seconds(&lower);
+                (parsed.or(self.remaining_seconds).unwrap_or(0), 0)
+            }
+        };
+        (secs, generality)
+    }
     pub fn reset(&self, elapsed: u64) -> String {
         match (self.remaining_seconds, self.reset_local.as_str()) {
             (Some(seconds), local) => {
@@ -34,6 +49,54 @@ impl Window {
             (None, local) => format!("Resets {local}"),
         }
     }
+}
+impl Provider {
+    pub fn longest_window_index(&self) -> Option<usize> {
+        self.windows
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.duration_rank().cmp(&b.duration_rank()).then(ib.cmp(ia)))
+            .map(|(i, _)| i)
+    }
+    pub fn selected_window_index(&self, preferred: Option<&str>) -> Option<usize> {
+        if let Some(name) = preferred
+            && let Some(i) = self
+                .windows
+                .iter()
+                .position(|w| w.name.eq_ignore_ascii_case(name))
+        {
+            return Some(i);
+        }
+        self.longest_window_index()
+    }
+    pub fn concentric_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.windows.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.windows[b]
+                .duration_rank()
+                .cmp(&self.windows[a].duration_rank())
+                .then(a.cmp(&b))
+        });
+        order.truncate(3);
+        order
+    }
+}
+fn parse_duration_seconds(lower: &str) -> Option<u64> {
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.len() < 2 {
+            continue;
+        }
+        let (num, unit) = token.split_at(token.len() - 1);
+        let Ok(n) = num.parse::<u64>() else { continue };
+        let mult = match unit {
+            "d" => 86_400,
+            "h" => 3_600,
+            "m" => 60,
+            _ => continue,
+        };
+        return Some(n.saturating_mul(mult));
+    }
+    None
 }
 pub fn tier(used: u32) -> u8 {
     match used {
@@ -468,6 +531,31 @@ mod tests {
         assert_eq!(w[2].reset(0), "Resets in 5d 23h · Dec 22 00:53");
         assert_eq!(w[1].reset(60), "Resets in 43m · 01:49");
         assert_eq!([6660, 2640, 0].map(countdown), ["1h 51m", "44m", "0m"]);
+    }
+    #[test]
+    fn longest_window_is_default_and_concentric_orders_longest_first() {
+        let u = Usage::fixture();
+        // Codex: 5h Session (idx 0) vs Weekly (idx 1) -> Weekly wins by default
+        assert_eq!(u.providers[0].longest_window_index(), Some(1));
+        assert_eq!(u.providers[0].selected_window_index(None), Some(1));
+        assert_eq!(
+            u.providers[0].selected_window_index(Some("5h Session")),
+            Some(0)
+        );
+        assert_eq!(
+            u.providers[0].selected_window_index(Some("missing")),
+            Some(1)
+        );
+        assert_eq!(u.providers[0].concentric_order(), vec![1, 0]);
+        // Antigravity: Claude Sonnet / Opus (517680s, idx 2) > Gemini 3 Pro (4380s, idx 0) > Flash (2640s, idx 1)
+        assert_eq!(u.providers[1].longest_window_index(), Some(2));
+        assert_eq!(u.providers[1].concentric_order(), vec![2, 0, 1]);
+        // OpenCode Go: Daily (idx 0) vs Monthly (idx 1) -> Monthly wins
+        assert_eq!(u.providers[2].longest_window_index(), Some(1));
+        assert_eq!(u.providers[2].concentric_order(), vec![1, 0]);
+        // Devin: Monthly only
+        assert_eq!(u.providers[3].longest_window_index(), Some(0));
+        assert_eq!(u.providers[3].concentric_order(), vec![0]);
     }
 }
 

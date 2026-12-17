@@ -354,8 +354,14 @@ fn apps(s: &State, t: Theme, id: u64, x: f32, width: f32, list: &[Group]) -> El 
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.press_task(id, "", false, tx);
+            if s.shell.open != Some(id) && s.shell.reset_search_pending {
+                s.reset_search(tx);
+            }
             s.shell
                 .toggle_start(id, s.prefs.window_size(), s.prefs.show_phone);
+            if s.shell.reset_search_pending && s.shell.start_closed() {
+                s.reset_search(tx);
+            }
             tx.instant()
         });
     let mut center = el().size(width, m.pill_h).key("switcher").child(start);
@@ -1191,6 +1197,7 @@ fn fits_the_left_budget() {
     let mut s = State::new(Prefs::default(), true);
     for style in [
         crate::taskbar::AiPillStyle::Rings,
+        crate::taskbar::AiPillStyle::ConcentricRings,
         crate::taskbar::AiPillStyle::CompactText,
     ] {
         s.prefs.taskbar.ai_pill_style = style;

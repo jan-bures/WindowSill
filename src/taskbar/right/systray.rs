@@ -106,6 +106,7 @@ impl TrayItem {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Metadata {
     path: String,
     tip: String,

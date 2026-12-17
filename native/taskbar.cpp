@@ -151,7 +151,34 @@ struct Dock {
   RECT rect{};
   std::vector<HWND> pills;
   std::vector<RECT> spans;
+  std::vector<RECT> hitSpans;
   bool dark = false;
+  bool clickThrough = false;
+  void syncRegion(HWND bar, bool wantClickThrough, const RECT *rects, size_t count) {
+    bool same = (clickThrough == wantClickThrough) && (hitSpans.size() == count);
+    for (size_t i = 0; same && i < count; ++i)
+      same = EqualRect(&hitSpans[i], &rects[i]) != FALSE;
+    if (same) return;
+    clickThrough = wantClickThrough;
+    hitSpans.assign(rects, rects + count);
+    if (!clickThrough || hitSpans.empty()) {
+      SetWindowRgn(bar, nullptr, TRUE);
+      return;
+    }
+    HRGN combined = nullptr;
+    for (const auto &s : hitSpans) {
+      HRGN part = CreateRectRgn(s.left - 1, s.top - 1, s.right + 1, s.bottom + 1);
+      if (!part) continue;
+      if (!combined) {
+        combined = part;
+      } else {
+        CombineRgn(combined, combined, part, RGN_OR);
+        DeleteObject(part);
+      }
+    }
+    if (combined && !SetWindowRgn(bar, combined, TRUE))
+      DeleteObject(combined);
+  }
   void trim(size_t count = 0) {
     while (pills.size() > count) {
       auto h = pills.back();
@@ -421,7 +448,7 @@ void deactivate() {
 }
 void maintain(bool restart) {
   std::lock_guard lock(lifecycle);
-  nextCheck = GetTickCount64() + 1200;
+  nextCheck = GetTickCount64() + 5000;
   if (!replacing)
     return;
   if (!shell_hide(restart))
@@ -430,14 +457,19 @@ void maintain(bool restart) {
     OutputDebugStringW(L"WindowSill: retrying bar placement on next check.\n");
 }
 } // namespace
-extern "C" void tb_sync_pills(HMONITOR monitor, const RECT *rects, size_t count, bool dark) noexcept {
+extern "C" void tb_sync_pills(HMONITOR monitor, const RECT *rects, size_t count, bool dark, bool acrylic, bool click_through) noexcept {
   if (!tb_interactive() || count > 12) return;
   for (auto h : allBars()) {
     DWORD_PTR ptr = 0;
     if (!GetWindowSubclass(h,procedure,callback,&ptr)) continue;
     auto &d = *reinterpret_cast<Dock *>(ptr);
     if (d.monitor != monitor) continue;
-    d.spans.assign(rects,rects+count);
+    d.syncRegion(h, click_through, rects, count);
+    if (acrylic) {
+      d.spans.assign(rects,rects+count);
+    } else {
+      d.spans.clear();
+    }
     bool changed = d.dark != dark;
     d.dark = dark;
     d.sync(h,changed);
@@ -532,7 +564,7 @@ extern "C" void tb_dock(HWND h, HMONITOR monitor) noexcept {
     deactivate();
   if (!dockBar(h, *d, false))
     OutputDebugStringW(L"WindowSill: initial bar placement is pending.\n");
-  SetTimer(h, callback, 400, nullptr);
+  SetTimer(h, callback, 750, nullptr);
   fullscreen(h, *d);
 }
 extern "C" void tb_focus_bar(HMONITOR monitor) noexcept {

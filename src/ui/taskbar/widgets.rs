@@ -76,6 +76,7 @@ use crate::taskbar::AiPillStyle;
 fn step(size: TaskbarSize, style: AiPillStyle) -> f32 {
     match style {
         AiPillStyle::Rings => size.pick(32., 28.),
+        AiPillStyle::ConcentricRings => size.pick(34., 30.),
         AiPillStyle::CompactText => size.pick(60., 54.),
     }
 }
@@ -98,14 +99,42 @@ fn usage_face(s: &State, t: Theme, n: f32, face: El) -> El {
         .center_y()
         .scroll_x();
     for p in usage.active() {
-        let summary = p
-            .windows
-            .iter()
-            .map(|w| format!("{} {}%", w.name, w.percent(left)))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let selected_idx = p
+            .selected_window_index(prefs.ai_usage_selected.get(&p.name).map(String::as_str))
+            .unwrap_or(0);
+        let order = p.concentric_order();
+        let summary = if style == AiPillStyle::ConcentricRings && order.len() > 1 {
+            order
+                .iter()
+                .enumerate()
+                .map(|(slot, &idx)| {
+                    let ring = match (order.len(), slot) {
+                        (_, 0) => "outer",
+                        (3, 1) => "mid",
+                        _ => "inner",
+                    };
+                    let w = &p.windows[idx];
+                    format!("{} {}% ({ring})", w.name, w.percent(left))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            p.windows
+                .iter()
+                .enumerate()
+                .map(|(idx, w)| {
+                    let mark = if idx == selected_idx && p.windows.len() > 1 {
+                        "• "
+                    } else {
+                        ""
+                    };
+                    format!("{mark}{} {}%", w.name, w.percent(left))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
         help.push(format!("{}  {summary}", p.name));
-        let pct = p.windows[0].percent(left);
+        let pct = p.windows[selected_idx].percent(left);
         let mut cell = row()
             .size(pitch, size.metrics().pill_h - 8.)
             .center()
@@ -113,15 +142,28 @@ fn usage_face(s: &State, t: Theme, n: f32, face: El) -> El {
         cell = match style {
             AiPillStyle::Rings => cell.child(gauges::icon(
                 &p.name,
-                Some((pct, left)),
+                &[(pct, left)],
                 s.prefs.dark,
                 size.pick(26., 23.),
                 t.scale,
             )),
+            AiPillStyle::ConcentricRings => {
+                let rings: Vec<(u32, bool)> = order
+                    .iter()
+                    .map(|&idx| (p.windows[idx].percent(left), left))
+                    .collect();
+                cell.child(gauges::icon(
+                    &p.name,
+                    &rings,
+                    s.prefs.dark,
+                    size.pick(28., 24.),
+                    t.scale,
+                ))
+            }
             AiPillStyle::CompactText => cell
                 .child(gauges::icon(
                     &p.name,
-                    None,
+                    &[],
                     s.prefs.dark,
                     size.pick(16., 14.),
                     t.scale,

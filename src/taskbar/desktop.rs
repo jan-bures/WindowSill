@@ -19,7 +19,14 @@ unsafe extern "C" {
     pub fn tb_start_is_foreground() -> bool;
     pub fn tb_apply_acrylic(hwnd: u64, dark: bool, pref: i32, enabled: bool) -> bool;
     pub fn tb_transparency() -> bool;
-    pub fn tb_sync_pills(id: u64, rects: *const Rect, count: usize, dark: bool);
+    pub fn tb_sync_pills(
+        id: u64,
+        rects: *const Rect,
+        count: usize,
+        dark: bool,
+        acrylic: bool,
+        click_through: bool,
+    );
 
     pub fn tb_start_window(bounds: *const Rect) -> u64;
     pub fn tb_animate() -> bool;
@@ -111,6 +118,30 @@ unsafe extern "C" fn emit(
         });
     }
 }
+type WindowMeta = (
+    u64,
+    u32,
+    u64,
+    bool,
+    bool,
+    bool,
+    String,
+    String,
+    Option<String>,
+);
+fn window_meta(w: &Window) -> WindowMeta {
+    (
+        w.hwnd,
+        w.pid,
+        w.monitor_id,
+        w.is_foreground,
+        w.is_minimized,
+        w.is_flashing,
+        w.title.clone(),
+        w.exe_path.clone(),
+        w.aumid.clone(),
+    )
+}
 pub enum Update {
     List(Vec<Window>),
     Pin(String, Pixels),
@@ -136,22 +167,27 @@ impl Tracker {
                 }
                 unsafe { tb_hooks(true) };
                 let mut cache = HashMap::new();
+                let mut prev: Option<Vec<WindowMeta>> = None;
                 loop {
                     let mut list = Vec::<Window>::new();
                     unsafe { tb_windows(emit, (&mut list as *mut Vec<Window>).cast()) };
                     cache.retain(|pair, _| list.iter().any(|w| *pair == (w.hwnd, w.pid)));
-                    for w in &mut list {
-                        w.icon = cache
-                            .entry((w.hwnd, w.pid))
-                            .or_insert_with(|| icon(w.hwnd, w.pid, &w.exe_path))
-                            .clone();
+                    let meta: Vec<WindowMeta> = list.iter().map(window_meta).collect();
+                    if prev.as_ref() != Some(&meta) {
+                        for w in &mut list {
+                            w.icon = cache
+                                .entry((w.hwnd, w.pid))
+                                .or_insert_with(|| icon(w.hwnd, w.pid, &w.exe_path))
+                                .clone();
+                        }
+                        if send.send(Update::List(list)).is_err() {
+                            break;
+                        }
+                        prev = Some(meta);
+                        wake();
                     }
-                    if send.send(Update::List(list)).is_err() {
-                        break;
-                    }
-                    wake();
                     let last = Instant::now();
-                    while last.elapsed() < Duration::from_secs(2) {
+                    while last.elapsed() < Duration::from_secs(10) {
                         if unsafe { tb_wait() } {
                             std::thread::sleep(Duration::from_millis(55));
                             break;

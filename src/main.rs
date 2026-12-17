@@ -306,6 +306,15 @@ impl State {
     fn searching(&self) -> bool {
         !self.query().is_empty()
     }
+    pub(crate) fn reset_search(&mut self, tx: &mut Tx) {
+        self.shell.reset_search_pending = false;
+        if self.field.text.is_empty() {
+            return;
+        }
+        self.field.clear();
+        self.refresh(tx);
+        self.restore(tx);
+    }
     fn can_pin(&self, i: usize) -> bool {
         !self.loading && !self.prefs.damaged && self.apps[i].icon.is_some()
     }

@@ -285,6 +285,10 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut dirty = s.attention.expire(Instant::now());
     dirty |= s.poll_hotkeys(tx);
     dirty |= s.poll_shell(tx);
+    if s.shell.reset_search_pending && s.shell.start_closed() {
+        s.reset_search(tx);
+        dirty = true;
+    }
     if s.interactive
         && !s.private_test
         && !cfg!(test)

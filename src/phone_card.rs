@@ -568,7 +568,9 @@ impl Watch {
                 loop {
                     let now = Instant::now();
                     if now >= periodic {
-                        dir = Directory(unsafe { fm_watch_companion() });
+                        if dir.0.is_null() {
+                            dir = Directory(unsafe { fm_watch_companion() });
+                        }
                         periodic = now + Duration::from_secs(30);
                         due = Some(now);
                     }
@@ -600,7 +602,7 @@ impl Watch {
                             }
                         }
                     }
-                    match requests.recv_timeout(Duration::from_millis(50)) {
+                    match requests.recv_timeout(Duration::from_millis(500)) {
                         Ok(()) => {
                             last = None;
                             due = Some(Instant::now());

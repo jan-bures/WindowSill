@@ -6904,6 +6904,9 @@ fn generate_readme_showcase() {
         .unwrap();
     };
 
+    // Showcase concentric multi-limit rings on Hero Light & Dark and the updated AI Usage flyout!
+    rt.update(|s, _| s.prefs.taskbar.ai_pill_style = taskbar::AiPillStyle::ConcentricRings);
+
     // Open Start so all 6 live tiles subscribe and populate Weather + Music pills!
     click(&mut rt, "task-start");
     wait_live(&mut rt, |s| {
@@ -6919,23 +6922,20 @@ fn generate_readme_showcase() {
     rt.update(|s, _| s.prefs.dark = true);
     save_png(&mut rt, "HeroDark");
 
-    // Redesigned Native Fluent AI Usage flyout (Light & Dark)
+    // Updated Native Fluent AI Usage flyout (Dark mode): concentric Multi rings + Single ring selector preview
     rt.update(|s, _| {
-        s.prefs.dark = false;
+        s.prefs.dark = true;
         s.shell.open = None;
     });
     settle(&mut rt);
     click(&mut rt, "widget-AiUsage");
     rt.pointer_move(20., 20.);
-    save_png(&mut rt, "AiUsageLight");
-
-    click(&mut rt, "usage-Left");
-    click(&mut rt, "usage-%");
-    rt.update(|s, _| s.prefs.dark = true);
-    rt.pointer_move(20., 20.);
     save_png(&mut rt, "AiUsageDark");
-    click(&mut rt, "usage-Used");
+
     click(&mut rt, "usage-Rings");
+    rt.pointer_move(20., 20.);
+    save_png(&mut rt, "AiUsageSingleDark");
+    click(&mut rt, "usage-Multi");
 
     // Calendar, Notifications & Taskbar Settings (Dark mode) with the same real-icon taskbar!
     rt.update(|s, _| {
@@ -6957,4 +6957,116 @@ fn generate_readme_showcase() {
     save_png(&mut rt, "SettingsDark");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn start_search_resets_when_menu_closes() {
+    let mut s = State::new(Prefs::default(), true);
+    s.shell.enabled = true;
+    let mut spec = spec();
+    spec.view = shell_scene;
+    spec.min_size = None;
+    let mut rt = spec
+        .with_state(s)
+        .headless_runtime((1440., 860.), Env::new(false, 1.));
+    settle(&mut rt);
+
+    click(&mut rt, "task-start");
+    settle(&mut rt);
+    assert!(rt.state.shell.open.is_some());
+
+    // Type a search query inside Start
+    rt.update(|s, tx| {
+        s.field.insert("note");
+        s.refresh(tx);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.query(), "note");
+    assert!(rt.state.searching());
+
+    // Close Start via the Start button -> search resets back to Start menu home
+    click(&mut rt, "task-start");
+    settle(&mut rt);
+    assert!(rt.state.shell.open.is_none());
+    assert!(rt.state.query().is_empty());
+    assert!(!rt.state.searching());
+    assert!(rt.state.matches.is_empty());
+
+    // Reopen Start and verify it shows Start home, then close via hide_start() (blur/launch)
+    click(&mut rt, "task-start");
+    settle(&mut rt);
+    assert!(rt.state.query().is_empty());
+    rt.update(|s, tx| {
+        s.field.insert("mail");
+        s.refresh(tx);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.query(), "mail");
+
+    rt.update(|s, _| s.shell.hide_start());
+    settle(&mut rt);
+    assert!(rt.state.shell.open.is_none());
+    assert!(rt.state.query().is_empty());
+    assert!(!rt.state.searching());
+}
+
+#[test]
+fn ai_usage_limit_picker_and_concentric_mode() {
+    let mut s = State::new(Prefs::default(), true);
+    s.shell.enabled = true;
+    let mut spec = spec();
+    spec.view = shell_scene;
+    spec.min_size = None;
+    let mut rt = spec
+        .with_state(s)
+        .headless_runtime((1440., 860.), Env::new(false, 1.));
+    settle(&mut rt);
+
+    click(&mut rt, "widget-AiUsage");
+    settle(&mut rt);
+
+    // Default style is single ring showing longest limit (Codex Weekly = idx 1)
+    assert_eq!(
+        rt.state.prefs.taskbar.ai_pill_style,
+        taskbar::AiPillStyle::Rings
+    );
+    assert!(rt.state.prefs.taskbar.ai_usage_selected.is_empty());
+
+    // Pick 5h Session (idx 0) for Codex
+    click(&mut rt, "usage-pick-Codex-0");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .prefs
+            .taskbar
+            .ai_usage_selected
+            .get("Codex")
+            .map(String::as_str),
+        Some("5h Session")
+    );
+
+    // Clicking Weekly (longest, idx 1) clears custom override back to default
+    click(&mut rt, "usage-pick-Codex-1");
+    settle(&mut rt);
+    assert!(
+        !rt.state
+            .prefs
+            .taskbar
+            .ai_usage_selected
+            .contains_key("Codex")
+    );
+
+    // Toggle Multi (concentric rings) mode and back to Rings
+    click(&mut rt, "usage-Multi");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.prefs.taskbar.ai_pill_style,
+        taskbar::AiPillStyle::ConcentricRings
+    );
+    click(&mut rt, "usage-Rings");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.prefs.taskbar.ai_pill_style,
+        taskbar::AiPillStyle::Rings
+    );
 }

@@ -18,6 +18,7 @@ struct Reading {
 type ChoiceFn = unsafe extern "C" fn(*mut c_void, i32, *const u16, *const u16, i32);
 type NoticeFn =
     unsafe extern "C" fn(*mut c_void, u32, i64, *const u16, *const u16, *const u16, *const u16);
+type NoticeRemoveFn = unsafe extern "C" fn(*mut c_void, u32);
 type HasExe = unsafe extern "C" fn(*mut c_void, *const u16) -> bool;
 type IconFn = unsafe extern "C" fn(*mut c_void, *const u16, *const u16, i32);
 type BadgeFn = unsafe extern "C" fn(*mut c_void, *const u16, *const u16);
@@ -30,9 +31,25 @@ unsafe extern "C" {
         mute: i32,
         layout: *const u16,
         settings: i32,
+        full: bool,
     );
     fn tb_brightness(value: i32) -> i32;
-    fn tb_notifications(emit: NoticeFn, ctx: *mut c_void, remove: *const u32, count: usize);
+    fn tb_event_create() -> *mut c_void;
+    fn tb_event_set(h: *mut c_void);
+    fn tb_event_wait(h: *mut c_void, timeout_ms: u32) -> bool;
+    fn tb_event_close(h: *mut c_void);
+    fn tb_notifications_open(wake_event: *mut c_void) -> *mut c_void;
+    fn tb_notifications_subscribed(watch: *mut c_void) -> bool;
+    fn tb_notifications_snapshot(watch: *mut c_void, emit: NoticeFn, ctx: *mut c_void) -> bool;
+    fn tb_notifications_poll_changes(
+        watch: *mut c_void,
+        emit: NoticeFn,
+        ctx: *mut c_void,
+        on_remove: NoticeRemoveFn,
+        rctx: *mut c_void,
+    ) -> i32;
+    fn tb_notifications_remove(watch: *mut c_void, remove: *const u32, count: usize);
+    fn tb_notifications_close(watch: *mut c_void);
     fn tb_tray(emit: IconFn, ctx: *mut c_void, key: *const u16, name: *const u16, has_exe: HasExe);
     fn tb_taskbar_badges(emit: BadgeFn, ctx: *mut c_void);
     fn tb_native_input(has_exe: HasExe, ctx: *mut c_void) -> u64;
@@ -83,6 +100,11 @@ unsafe extern "C" fn toast(
             epoch: at.max(0) as u64,
             time: String::new(),
         })
+    }
+}
+unsafe extern "C" fn toast_removed(ctx: *mut c_void, id: u32) {
+    unsafe {
+        (*ctx.cast::<Vec<u32>>()).push(id);
     }
 }
 unsafe extern "C" fn taskbar_badge(ctx: *mut c_void, appid: *const u16, help: *const u16) {
@@ -214,8 +236,23 @@ enum Command {
     Audio(Option<u8>, Option<bool>),
     Layout(String),
     Settings(i32),
+    Refresh,
 }
-fn controls(batch: Vec<Command>) -> Controls {
+struct ControlsCache {
+    tick: u32,
+    outputs: Vec<Choice>,
+    bluetooth: Option<bool>,
+}
+impl Default for ControlsCache {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            outputs: vec![],
+            bluetooth: None,
+        }
+    }
+}
+fn controls(batch: Vec<Command>, cache: &mut ControlsCache) -> Controls {
     let mut r = Reading {
         volume: -1,
         mute: 0,
@@ -230,6 +267,7 @@ fn controls(batch: Vec<Command>) -> Controls {
     };
     let mut state = Controls::default();
     let (mut volume, mut mute, mut page, mut layout) = (-1, -1, -1, vec![]);
+    let had_command = !batch.is_empty();
     for command in batch {
         match command {
             Command::Audio(v, m) => {
@@ -242,8 +280,11 @@ fn controls(batch: Vec<Command>) -> Controls {
             }
             Command::Layout(s) => layout = wide(&s),
             Command::Settings(p) => page = p,
+            Command::Refresh => {}
         }
     }
+    let full = had_command || cache.tick == 0 || cache.tick % 5 == 0;
+    cache.tick = cache.tick.wrapping_add(1);
     unsafe {
         tb_controls(
             &mut r,
@@ -257,12 +298,19 @@ fn controls(batch: Vec<Command>) -> Controls {
                 layout.as_ptr()
             },
             page,
+            full,
         )
+    }
+    if full {
+        cache.outputs = state.outputs.clone();
+        cache.bluetooth = (r.bluetooth >= 0).then_some(r.bluetooth != 0);
+    } else {
+        state.outputs = cache.outputs.clone();
     }
     state.volume = r.volume.try_into().ok();
     state.muted = r.mute != 0;
     state.network = r.network;
-    state.bluetooth = (r.bluetooth >= 0).then_some(r.bluetooth != 0);
+    state.bluetooth = cache.bluetooth;
     state.battery = r.battery.try_into().ok();
     state.charging = r.charging != 0;
     state.minutes = r.minutes.try_into().ok();
@@ -271,29 +319,35 @@ fn controls(batch: Vec<Command>) -> Controls {
     state.saver = r.saver != 0;
     state
 }
-fn notifications(batch: Vec<Vec<u32>>) -> Vec<Notice> {
-    let ids: Vec<_> = batch.into_iter().flatten().collect();
-    let mut list = Vec::<Notice>::new();
-    unsafe {
-        tb_notifications(
-            toast,
-            ptr::from_mut(&mut list).cast(),
-            ids.as_ptr(),
-            ids.len(),
-        )
+struct IconScanCache {
+    icons: HashMap<String, Option<Pixels>>,
+    metadata: Vec<systray::Metadata>,
+    metadata_at: Option<Instant>,
+}
+impl Default for IconScanCache {
+    fn default() -> Self {
+        Self {
+            icons: HashMap::new(),
+            metadata: vec![],
+            metadata_at: None,
+        }
     }
-    list.sort_by_key(|n| std::cmp::Reverse(n.epoch));
-    list
 }
 fn scan(
-    batch: Vec<TrayItem>,
-    cache: &mut HashMap<String, Option<Pixels>>,
+    batch: Vec<Option<TrayItem>>,
+    cache: &mut IconScanCache,
 ) -> (Vec<TrayItem>, HashMap<String, attention::Mark>) {
     let mut scan = TrayScan::default();
+    if cache
+        .metadata_at
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+    {
+        let _ = scan.entries.set(cache.metadata.clone());
+    }
     let mut badges = HashMap::<String, attention::Mark>::new();
     let ctx = ptr::from_mut(&mut scan).cast();
     unsafe {
-        for item in batch {
+        for item in batch.into_iter().flatten() {
             tb_tray(
                 icon,
                 ctx,
@@ -308,11 +362,20 @@ fn scan(
     let mut list = std::mem::take(&mut scan.items);
     let mut seen = HashSet::new();
     list.retain(|i| !i.key.is_empty() && seen.insert(i.key.clone()));
+    let entries = scan.entries();
+    if cache
+        .metadata_at
+        .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+    {
+        cache.metadata = entries.to_vec();
+        cache.metadata_at = Some(Instant::now());
+    }
     windows::in_apartment(|| {
         for item in &mut list {
-            item.match_metadata(scan.entries());
+            item.match_metadata(entries);
             if let Some(path) = &item.exe_path {
                 item.icon = cache
+                    .icons
                     .entry(path.clone())
                     .or_insert_with(|| desktop::tray_icon(path))
                     .clone();
@@ -320,15 +383,212 @@ fn scan(
         }
     });
     list.retain(|item| !systray::language_button(item));
-    cache.retain(|path, _| list.iter().any(|i| i.exe_path.as_ref() == Some(path)));
+    cache
+        .icons
+        .retain(|path, _| list.iter().any(|i| i.exe_path.as_ref() == Some(path)));
     (list, badges)
+}
+struct Signal(*mut c_void);
+// SAFETY: Win32 Event handles are thread-safe kernel objects.
+unsafe impl Send for Signal {}
+unsafe impl Sync for Signal {}
+impl Signal {
+    fn new() -> Self {
+        Self(unsafe { tb_event_create() })
+    }
+    fn set(&self) {
+        unsafe { tb_event_set(self.0) }
+    }
+    fn wait(&self, timeout_ms: u32) -> bool {
+        unsafe { tb_event_wait(self.0, timeout_ms) }
+    }
+}
+impl Drop for Signal {
+    fn drop(&mut self) {
+        unsafe { tb_event_close(self.0) }
+    }
+}
+enum NoticeCommand {
+    Remove(Vec<u32>),
+    RefreshIfUnsubscribed,
+}
+fn apply_notice_delta(current: &mut Vec<Notice>, added: Vec<Notice>, removed: &[u32]) -> bool {
+    let before = current.clone();
+    if !removed.is_empty() {
+        current.retain(|n| !matches!(n.id, Source::Toast(id) if removed.contains(&id)));
+    }
+    for n in added {
+        if let Some(slot) = current.iter_mut().find(|old| old.id == n.id) {
+            *slot = n;
+        } else {
+            current.push(n);
+        }
+    }
+    current.sort_by_key(|n| std::cmp::Reverse(n.epoch));
+    *current != before
+}
+struct NoticeFeed {
+    commands: Option<mpsc::Sender<(u64, NoticeCommand)>>,
+    results: mpsc::Receiver<(u64, Vec<Notice>)>,
+    signal: std::sync::Arc<Signal>,
+    revision: std::cell::Cell<u64>,
+}
+impl Drop for NoticeFeed {
+    fn drop(&mut self) {
+        self.commands.take();
+        self.signal.set();
+    }
+}
+impl NoticeFeed {
+    fn spawn(wake: &rune::Waker) -> Self {
+        let wake = wake.clone();
+        let (commands, rx) = mpsc::channel::<(u64, NoticeCommand)>();
+        let (tx, results) = mpsc::sync_channel(1);
+        let signal = std::sync::Arc::new(Signal::new());
+        let worker_signal = std::sync::Arc::clone(&signal);
+        std::thread::Builder::new()
+            .name("Notifications".into())
+            .spawn(move || {
+                let watch = unsafe { tb_notifications_open(worker_signal.0) };
+                if watch.is_null() {
+                    return;
+                }
+                let subscribed = unsafe { tb_notifications_subscribed(watch) };
+                let mut current = Vec::<Notice>::new();
+                let mut last_snapshot = Instant::now();
+                let initial_ok = unsafe {
+                    tb_notifications_snapshot(watch, toast, ptr::from_mut(&mut current).cast())
+                };
+                if initial_ok {
+                    current.sort_by_key(|n| std::cmp::Reverse(n.epoch));
+                    if tx.send((0, current.clone())).is_err() {
+                        unsafe { tb_notifications_close(watch) };
+                        return;
+                    }
+                    wake();
+                }
+                let mut last_rev = 0u64;
+                loop {
+                    // Block at 0% CPU and 0 WpnUserService I/O until a WinRT
+                    // NotificationChanged event or explicit user command arrives.
+                    worker_signal.wait(u32::MAX);
+                    let mut disconnected = false;
+                    let mut rev = last_rev;
+                    let mut remove_ids = Vec::<u32>::new();
+                    let mut want_refresh = false;
+                    loop {
+                        match rx.try_recv() {
+                            Ok((id, NoticeCommand::Remove(ids))) => {
+                                rev = id;
+                                remove_ids.extend(ids);
+                            }
+                            Ok((id, NoticeCommand::RefreshIfUnsubscribed)) => {
+                                rev = id;
+                                want_refresh = true;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        break;
+                    }
+                    let mut changed = false;
+                    if !remove_ids.is_empty() {
+                        unsafe {
+                            tb_notifications_remove(watch, remove_ids.as_ptr(), remove_ids.len());
+                        }
+                        changed |= apply_notice_delta(&mut current, vec![], &remove_ids);
+                    }
+                    let mut added = Vec::<Notice>::new();
+                    let mut removed = Vec::<u32>::new();
+                    let kind = unsafe {
+                        tb_notifications_poll_changes(
+                            watch,
+                            toast,
+                            ptr::from_mut(&mut added).cast(),
+                            toast_removed,
+                            ptr::from_mut(&mut removed).cast(),
+                        )
+                    };
+                    if kind == 2 {
+                        added.sort_by_key(|n| std::cmp::Reverse(n.epoch));
+                        if current != added {
+                            current = added;
+                            changed = true;
+                        }
+                        last_snapshot = Instant::now();
+                    } else if kind == 1 {
+                        changed |= apply_notice_delta(&mut current, added, &removed);
+                    }
+                    // Only if WinRT event subscription failed, allow a strictly
+                    // rate-limited (>=60s) refresh when the user opens Notifications.
+                    if want_refresh
+                        && !subscribed
+                        && last_snapshot.elapsed() >= Duration::from_secs(60)
+                    {
+                        let mut fresh = Vec::<Notice>::new();
+                        if unsafe {
+                            tb_notifications_snapshot(
+                                watch,
+                                toast,
+                                ptr::from_mut(&mut fresh).cast(),
+                            )
+                        } {
+                            fresh.sort_by_key(|n| std::cmp::Reverse(n.epoch));
+                            last_snapshot = Instant::now();
+                            if current != fresh {
+                                current = fresh;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed || rev != last_rev {
+                        last_rev = rev;
+                        if tx.send((rev, current.clone())).is_err() {
+                            break;
+                        }
+                        wake();
+                    }
+                }
+                unsafe { tb_notifications_close(watch) };
+            })
+            .ok();
+        Self {
+            commands: Some(commands),
+            results,
+            signal,
+            revision: 0.into(),
+        }
+    }
+    fn send(&self, cmd: NoticeCommand) {
+        let id = self.revision.get() + 1;
+        self.revision.set(id);
+        if let Some(tx) = &self.commands {
+            let _ = tx.send((id, cmd));
+            self.signal.set();
+        }
+    }
+    fn drain(&self, out: &mut Vec<Notice>) -> bool {
+        let mut dirty = false;
+        while let Ok((id, item)) = self.results.try_recv() {
+            if id == self.revision.get() && *out != item {
+                *out = item;
+                dirty = true;
+            }
+        }
+        dirty
+    }
 }
 struct Feed<C, T> {
     commands: mpsc::Sender<(u64, C)>,
     results: mpsc::Receiver<(u64, T)>,
     revision: std::cell::Cell<u64>,
 }
-impl<C: Send + 'static, T: Send + PartialEq + 'static> Feed<C, T> {
+impl<C: Send + 'static, T: Send + PartialEq + Clone + 'static> Feed<C, T> {
     fn spawn(
         wake: &rune::Waker,
         secs: u64,
@@ -340,23 +600,34 @@ impl<C: Send + 'static, T: Send + PartialEq + 'static> Feed<C, T> {
         std::thread::spawn(move || {
             let mut batch = vec![];
             let mut rev = 0;
+            let mut last: Option<T> = None;
+            let mut last_rev = 0;
             loop {
                 for (id, c) in rx.try_iter() {
                     rev = id;
                     batch.push(c)
                 }
                 let snapshot = read(std::mem::take(&mut batch));
-                if tx.send((rev, snapshot)).is_err() {
-                    break;
+                if last.as_ref() != Some(&snapshot) || rev != last_rev {
+                    last = Some(snapshot.clone());
+                    last_rev = rev;
+                    if tx.send((rev, snapshot)).is_err() {
+                        break;
+                    }
+                    wake();
                 }
-                wake();
-                match rx.recv_timeout(Duration::from_secs(secs)) {
+                let next = if secs == 0 {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(Duration::from_secs(secs))
+                };
+                match next {
                     Ok((id, c)) => {
                         rev = id;
                         batch.push(c)
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(_) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
         });
@@ -384,24 +655,27 @@ impl<C: Send + 'static, T: Send + PartialEq + 'static> Feed<C, T> {
 }
 pub(super) struct Workers {
     system: Feed<Command, Controls>,
-    display: Feed<u8, Option<u8>>,
-    notices: Feed<Vec<u32>, Vec<Notice>>,
-    icons: Feed<TrayItem, (Vec<TrayItem>, HashMap<String, attention::Mark>)>,
+    display: Feed<Option<u8>, Option<u8>>,
+    notices: NoticeFeed,
+    icons: Feed<Option<TrayItem>, (Vec<TrayItem>, HashMap<String, attention::Mark>)>,
 }
 impl Workers {
     pub fn start(wake: &rune::Waker) -> Self {
         assert!(!cfg!(test));
         Self {
-            system: Feed::spawn(wake, 1, controls),
-            display: Feed::spawn(wake, 5, |batch| {
-                unsafe { tb_brightness(batch.last().map_or(-1, |v| i32::from(*v))) }
-                    .try_into()
-                    .ok()
+            system: {
+                let mut cache = ControlsCache::default();
+                Feed::spawn(wake, 3, move |batch| controls(batch, &mut cache))
+            },
+            // Read DDC/CI monitor brightness once at startup, then strictly on demand.
+            display: Feed::spawn(wake, 0, |batch| {
+                let value = batch.into_iter().flatten().last().map_or(-1, i32::from);
+                unsafe { tb_brightness(value) }.try_into().ok()
             }),
-            notices: Feed::spawn(wake, 3, notifications),
+            notices: NoticeFeed::spawn(wake),
             icons: {
-                let mut cache = HashMap::new();
-                Feed::spawn(wake, 3, move |batch| scan(batch, &mut cache))
+                let mut cache = IconScanCache::default();
+                Feed::spawn(wake, 6, move |batch| scan(batch, &mut cache))
             },
         }
     }
@@ -420,7 +694,17 @@ impl Workers {
         self.system.drain(c) | self.display.drain(b) | self.notices.drain(n) | icons_dirty
     }
     pub fn light(&self, v: u8) {
-        self.display.send(v)
+        self.display.send(Some(v))
+    }
+    pub fn refresh_quick(&self) {
+        self.system.send(Command::Refresh);
+        self.display.send(None);
+    }
+    pub fn refresh_tray(&self) {
+        self.icons.send(None);
+    }
+    pub fn refresh_notices(&self) {
+        self.notices.send(NoticeCommand::RefreshIfUnsubscribed);
     }
     pub fn audio(&self, v: Option<u8>, m: Option<bool>) {
         self.system.send(Command::Audio(v, m))
@@ -432,9 +716,75 @@ impl Workers {
         self.system.send(Command::Settings(p))
     }
     pub fn remove(&self, ids: Vec<u32>) {
-        self.notices.send(ids)
+        self.notices.send(NoticeCommand::Remove(ids))
     }
     pub fn tray(&self, item: TrayItem) {
-        self.icons.send(item)
+        self.icons.send(Some(item))
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn feed_suppresses_spurious_wakeups_and_supports_on_demand_mode() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let w = Arc::clone(&wakes);
+        let wake: rune::Waker = Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        let p = Arc::clone(&polls);
+        let feed = Feed::<Option<u8>, u8>::spawn(&wake, 0, move |batch| {
+            p.fetch_add(1, Ordering::SeqCst);
+            batch.into_iter().flatten().last().unwrap_or(50)
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        // On-demand (secs=0): runs once at startup, never polls while idle.
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let mut out = 0;
+        assert!(feed.drain(&mut out));
+        assert_eq!(out, 50);
+
+        // Sending an explicit command wakes immediately.
+        feed.send(Some(75));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert!(feed.drain(&mut out));
+        assert_eq!(out, 75);
+    }
+
+    #[test]
+    fn notice_delta_updates_incrementally_without_full_refetch() {
+        let make = |id, epoch, title: &str| Notice {
+            id: Source::Toast(id),
+            app: "Mail".into(),
+            aumid: "mail".into(),
+            title: title.into(),
+            body: String::new(),
+            time: String::new(),
+            epoch,
+        };
+        let mut list = vec![make(1, 100, "First")];
+        assert!(apply_notice_delta(
+            &mut list,
+            vec![make(2, 200, "Second")],
+            &[]
+        ));
+        assert_eq!(
+            list.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![Source::Toast(2), Source::Toast(1)]
+        );
+        assert!(apply_notice_delta(&mut list, vec![], &[2]));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, Source::Toast(1));
+        assert!(!apply_notice_delta(&mut list, vec![], &[999]));
     }
 }

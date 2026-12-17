@@ -99,7 +99,7 @@ impl Choice {
         (code, language, lines.next().unwrap_or(language))
     }
 }
-#[derive(Default, PartialEq)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Controls {
     pub touch: bool,
     pub pen: bool,
@@ -240,6 +240,15 @@ impl Right {
             .iter()
             .filter(|item| !item.promoted(prefs))
             .count()
+    }
+    pub fn refresh_on_open(&self, kind: Surface) {
+        let Some(w) = &self.worker else { return };
+        match kind {
+            Surface::QuickSettings => w.refresh_quick(),
+            Surface::Overflow => w.refresh_tray(),
+            Surface::Notifications => w.refresh_notices(),
+            _ => {}
+        }
     }
     pub fn activate(&self, key: &str) {
         if let Some(w) = &self.worker
@@ -696,6 +705,7 @@ impl State {
             (notices > 0).then_some(attention::Mark::Count(notices)),
         )
     }
+    #[cfg(test)]
     pub fn app_notice_count(&self, app_name: &str) -> u32 {
         if self.live.locked || app_name.trim().is_empty() {
             return 0;

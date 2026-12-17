@@ -225,7 +225,13 @@ impl State {
                 self.shell.dismiss();
                 if close {
                     self.shell.hide_start();
+                    if self.shell.reset_search_pending && self.shell.start_closed() {
+                        self.reset_search(tx);
+                    }
                 } else {
+                    if self.shell.reset_search_pending {
+                        self.reset_search(tx);
+                    }
                     let id = if search {
                         self.shell.open.unwrap_or(m.id)
                     } else {

@@ -35,7 +35,7 @@ struct Com {
       CoUninitialize();
   }
 };
-void audio(Reading &r, Emit emit, void *ctx, int volume, int mute) {
+void audio(Reading &r, Emit emit, void *ctx, int volume, int mute, bool full) {
   Com apartment;
   ComPtr<IMMDeviceEnumerator> e;
   if (FAILED(apartment.hr) ||
@@ -67,6 +67,8 @@ void audio(Reading &r, Emit emit, void *ctx, int volume, int mute) {
       }
     }
   }
+  if (!full)
+    return;
   ComPtr<IMMDeviceCollection> devices;
   UINT count = 0;
   if (FAILED(e->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices)) ||
@@ -244,8 +246,8 @@ void keyboard(Emit emit, void *ctx, const wchar_t *requested) {
 } // namespace
 extern "C" void tb_remember_input() noexcept { remember(); }
 extern "C" void tb_controls(Reading *out, Emit emit, void *ctx, int volume,
-                            int mute, const wchar_t *layout,
-                            int settings) noexcept {
+                            int mute, const wchar_t *layout, int settings,
+                            bool full) noexcept {
   try {
     // The public Core Audio endpoint API exposes no default setter. Let Windows
     // perform the selection, without depending on private PolicyConfig vtables.
@@ -259,9 +261,10 @@ extern "C" void tb_controls(Reading *out, Emit emit, void *ctx, int volume,
       ShellExecuteW(nullptr, L"open", pages[settings], nullptr, nullptr,
                     SW_SHOWNORMAL);
     keyboard(emit, ctx, layout);
-    audio(*out, emit, ctx, volume, mute);
+    audio(*out, emit, ctx, volume, mute, full);
     out->network = network();
-    out->bluetooth = bluetooth();
+    if (full)
+      out->bluetooth = bluetooth();
     SYSTEM_POWER_STATUS p{};
     if (GetSystemPowerStatus(&p) && p.BatteryFlag != 255 &&
         !(p.BatteryFlag & 128) && p.BatteryLifePercent <= 100) {

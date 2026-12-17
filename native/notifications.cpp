@@ -1,77 +1,256 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
+#include <chrono>
+#include <mutex>
 #include <roapi.h>
 #include <string>
+#include <vector>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Notifications.Management.h>
 #include <winrt/Windows.UI.Notifications.h>
+
 namespace {
 using namespace winrt::Windows::UI::Notifications;
 using namespace winrt::Windows::UI::Notifications::Management;
 using Emit = void (*)(void *, unsigned, long long, const wchar_t *,
                       const wchar_t *, const wchar_t *, const wchar_t *);
+using RemoveEmit = void (*)(void *, unsigned);
+
 struct Apartment {
-  Apartment() { winrt::check_hresult(RoInitialize(RO_INIT_MULTITHREADED)); }
-  ~Apartment() { RoUninitialize(); }
+  HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+  ~Apartment() {
+    if (SUCCEEDED(hr))
+      RoUninitialize();
+  }
 };
-} // namespace
-extern "C" void tb_notifications(Emit emit, void *ctx, const unsigned *remove,
-                                 size_t count) noexcept {
+
+void emit_one(UserNotification const &n, Emit emit, void *ctx) noexcept {
   try {
-    Apartment com;
-    auto listener = UserNotificationListener::Current();
-    // Do not request UI consent from a worker, especially in an unpackaged
-    // process.
-    if (!listener || listener.GetAccessStatus() !=
-                         UserNotificationListenerAccessStatus::Allowed)
+    if (!n)
       return;
-    // Clear only the displayed IDs. Newly arrived toasts survive Clear all.
-    for (size_t i = 0; i < count; i++)
-      try {
-        listener.RemoveNotification(remove[i]);
-      } catch (...) {
+    auto notif = n.Notification();
+    if (!notif)
+      return;
+    auto visual = notif.Visual();
+    if (!visual)
+      return;
+    auto binding =
+        visual.GetBinding(KnownNotificationBindings::ToastGeneric());
+    if (!binding)
+      return;
+    auto texts = binding.GetTextElements();
+    std::wstring title, body;
+    for (auto const &node : texts) {
+      auto line = node.Text();
+      if (title.empty()) {
+        title = std::wstring(line.c_str(), std::min<size_t>(line.size(), 160));
+      } else if (body.size() < 500) {
+        if (!body.empty())
+          body += L" ";
+        body.append(line.c_str(),
+                    std::min<size_t>(line.size(), 500 - body.size()));
       }
-    auto op = listener.GetNotificationsAsync(NotificationKinds::Toast);
-    if (op.wait_for(std::chrono::seconds(4)) !=
-        winrt::Windows::Foundation::AsyncStatus::Completed) {
-      op.Cancel();
-      return;
     }
-    for (auto const &n : op.GetResults()) {
-      try {
-        auto visual = n.Notification().Visual();
-        auto binding =
-            visual.GetBinding(KnownNotificationBindings::ToastGeneric());
-        if (!binding)
-          continue;
-        auto texts = binding.GetTextElements();
-        std::wstring title, body;
-        for (auto const &node : texts) {
-          auto line = node.Text();
-          if (title.empty())
-            title =
-                std::wstring(line.c_str(), std::min<size_t>(line.size(), 160));
-          else if (body.size() < 500) {
-            if (!body.empty())
-              body += L" ";
-            body.append(line.c_str(),
-                        std::min<size_t>(line.size(), 500 - body.size()));
-          }
+    std::wstring app;
+    std::wstring aumid;
+    try {
+      auto info = n.AppInfo();
+      if (info) {
+        try {
+          app = info.DisplayInfo().DisplayName().c_str();
+        } catch (...) {
         }
-        auto info = n.AppInfo();
-        auto app = info.DisplayInfo().DisplayName();
-        std::wstring aumid;
         try {
           aumid = info.AppUserModelId().c_str();
         } catch (...) {
         }
-        emit(ctx, n.Id(), winrt::clock::to_time_t(n.CreationTime()),
-             app.c_str(), aumid.c_str(), title.c_str(), body.c_str());
-      } catch (...) {
       }
+    } catch (...) {
     }
+    emit(ctx, n.Id(), winrt::clock::to_time_t(n.CreationTime()), app.c_str(),
+         aumid.c_str(), title.c_str(), body.c_str());
   } catch (...) {
   }
+}
+
+struct Change {
+  bool added;
+  unsigned id;
+};
+
+struct NotificationWatch {
+  Apartment com;
+  UserNotificationListener listener{nullptr};
+  UserNotificationListener::NotificationChanged_revoker revoker;
+  HANDLE signal{nullptr};
+  bool subscribed = false;
+  std::mutex mu;
+  std::vector<Change> pending;
+  bool full_sync = false;
+
+  explicit NotificationWatch(HANDLE wake_event) noexcept : signal(wake_event) {
+    if (FAILED(com.hr))
+      return;
+    try {
+      auto cur = UserNotificationListener::Current();
+      // Do not request UI consent from a worker, especially in an unpackaged
+      // process.
+      if (!cur || cur.GetAccessStatus() !=
+                      UserNotificationListenerAccessStatus::Allowed)
+        return;
+      listener = cur;
+      try {
+        revoker = listener.NotificationChanged(
+            winrt::auto_revoke,
+            [this](UserNotificationListener const &,
+                   UserNotificationChangedEventArgs const &args) noexcept {
+              try {
+                bool added =
+                    args.ChangeKind() == UserNotificationChangedKind::Added;
+                unsigned id = args.UserNotificationId();
+                {
+                  std::lock_guard lock(mu);
+                  if (pending.size() >= 512) {
+                    pending.clear();
+                    full_sync = true;
+                  } else if (!full_sync) {
+                    pending.push_back({added, id});
+                  }
+                }
+                if (signal)
+                  SetEvent(signal);
+              } catch (...) {
+              }
+            });
+        subscribed = true;
+      } catch (...) {
+        subscribed = false;
+      }
+    } catch (...) {
+      listener = nullptr;
+      subscribed = false;
+    }
+  }
+
+  ~NotificationWatch() noexcept {
+    try {
+      revoker.revoke();
+    } catch (...) {
+    }
+    listener = nullptr;
+  }
+};
+} // namespace
+
+extern "C" HANDLE tb_event_create() noexcept {
+  return CreateEventW(nullptr, FALSE, FALSE, nullptr);
+}
+extern "C" void tb_event_set(HANDLE h) noexcept {
+  if (h)
+    SetEvent(h);
+}
+extern "C" bool tb_event_wait(HANDLE h, unsigned timeout_ms) noexcept {
+  if (!h)
+    return false;
+  return WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0;
+}
+extern "C" void tb_event_close(HANDLE h) noexcept {
+  if (h)
+    CloseHandle(h);
+}
+
+extern "C" NotificationWatch *tb_notifications_open(HANDLE wake_event) noexcept {
+  try {
+    auto *w = new NotificationWatch(wake_event);
+    if (!w->listener) {
+      delete w;
+      return nullptr;
+    }
+    return w;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" bool tb_notifications_subscribed(NotificationWatch *w) noexcept {
+  return w && w->subscribed;
+}
+
+extern "C" bool tb_notifications_snapshot(NotificationWatch *w, Emit emit,
+                                          void *ctx) noexcept {
+  if (!w || !w->listener || !emit)
+    return false;
+  try {
+    auto op = w->listener.GetNotificationsAsync(NotificationKinds::Toast);
+    if (op.wait_for(std::chrono::seconds(4)) !=
+        winrt::Windows::Foundation::AsyncStatus::Completed) {
+      op.Cancel();
+      return false;
+    }
+    for (auto const &n : op.GetResults())
+      emit_one(n, emit, ctx);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+// Drains queued NotificationChanged events. Returns 0 if nothing changed, 1 if
+// incremental changes were emitted, 2 if a full snapshot was emitted instead.
+extern "C" int tb_notifications_poll_changes(NotificationWatch *w, Emit emit,
+                                             void *ctx, RemoveEmit on_remove,
+                                             void *rctx) noexcept {
+  if (!w || !w->listener)
+    return 0;
+  std::vector<Change> changes;
+  bool need_full = false;
+  {
+    std::lock_guard lock(w->mu);
+    need_full = w->full_sync;
+    w->full_sync = false;
+    changes.swap(w->pending);
+  }
+  if (need_full) {
+    return tb_notifications_snapshot(w, emit, ctx) ? 2 : 0;
+  }
+  if (changes.empty())
+    return 0;
+  for (auto const &c : changes) {
+    if (!c.added) {
+      if (on_remove)
+        on_remove(rctx, c.id);
+      continue;
+    }
+    try {
+      auto n = w->listener.GetNotification(c.id);
+      if (n) {
+        if (emit)
+          emit_one(n, emit, ctx);
+      } else if (on_remove) {
+        on_remove(rctx, c.id);
+      }
+    } catch (...) {
+    }
+  }
+  return 1;
+}
+
+extern "C" void tb_notifications_remove(NotificationWatch *w,
+                                        const unsigned *remove,
+                                        size_t count) noexcept {
+  if (!w || !w->listener || !remove || !count)
+    return;
+  for (size_t i = 0; i < count; ++i) {
+    try {
+      w->listener.RemoveNotification(remove[i]);
+    } catch (...) {
+    }
+  }
+}
+
+extern "C" void tb_notifications_close(NotificationWatch *w) noexcept {
+  delete w;
 }

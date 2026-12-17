@@ -345,6 +345,7 @@ impl TaskbarSize {
 pub enum AiPillStyle {
     #[default]
     Rings,
+    ConcentricRings,
     CompactText,
 }
 
@@ -352,6 +353,7 @@ pub enum AiPillStyle {
 pub struct TaskbarPrefs {
     pub ai_pill_style: AiPillStyle,
     pub ai_usage_show_left: bool,
+    pub ai_usage_selected: std::collections::BTreeMap<String, String>,
     pub size: TaskbarSize,
     pub replace_shell: bool,
     pub quick_settings_native: bool,
@@ -372,6 +374,7 @@ impl Default for TaskbarPrefs {
         Self {
             ai_pill_style: Default::default(),
             ai_usage_show_left: false,
+            ai_usage_selected: Default::default(),
             size: TaskbarSize::default(),
             replace_shell: true,
             quick_settings_native: true,
@@ -418,6 +421,7 @@ impl TaskbarPrefs {
         self.size = defaults.size;
         self.ai_pill_style = defaults.ai_pill_style;
         self.ai_usage_show_left = defaults.ai_usage_show_left;
+        self.ai_usage_selected.clear();
         self.quick_settings_native = defaults.quick_settings_native;
         self.systray_native = defaults.systray_native;
         self.input_switcher_native = defaults.input_switcher_native;
@@ -452,9 +456,18 @@ impl TaskbarPrefs {
         if let Some(v) = fields.remove("ai_pill_style") {
             prefs.ai_pill_style = match v.as_str()? {
                 "Rings" => AiPillStyle::Rings,
+                "ConcentricRings" => AiPillStyle::ConcentricRings,
                 "CompactText" => AiPillStyle::CompactText,
                 _ => return None,
             };
+        }
+        if let Some(v) = fields.remove("ai_usage_selected") {
+            for (k, val) in v.as_object()? {
+                let window = val.as_str()?;
+                if !k.is_empty() && !window.is_empty() {
+                    prefs.ai_usage_selected.insert(k.clone(), window.to_owned());
+                }
+            }
         }
         if let Some(v) = fields.remove("taskbar_size") {
             prefs.size = match v.as_str()? {
@@ -621,6 +634,9 @@ impl TaskbarPrefs {
     pub fn write(&self, v: &mut Value) {
         v["ai_pill_style"] = json!(format!("{:?}", self.ai_pill_style));
         v["ai_usage_show_left"] = json!(self.ai_usage_show_left);
+        if !self.ai_usage_selected.is_empty() {
+            v["ai_usage_selected"] = json!(self.ai_usage_selected);
+        }
         v["taskbar_size"] = json!(format!("{:?}", self.size));
         v["replace_shell"] = json!(self.replace_shell);
         v["quick_settings_native"] = json!(self.quick_settings_native);

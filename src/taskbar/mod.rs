@@ -193,6 +193,7 @@ pub struct Shell {
     pub order: Vec<String>,
     pub pin_icons: HashMap<String, Pixels>,
     pub open: Option<u64>,
+    pub reset_search_pending: bool,
     start_anim: StartAnim,
     start_resize: Option<StartResize>,
     dock: Rect,
@@ -243,9 +244,13 @@ impl Shell {
             self.tracker = Some(desktop::Tracker::spawn(wake, pins));
         }
     }
+    pub fn start_closed(&self) -> bool {
+        self.open.is_none() && self.start_anim == StartAnim::Closed
+    }
     pub fn hide_start(&mut self) {
         self.search_requested = false;
         let Some(id) = self.open.take() else { return };
+        self.reset_search_pending = true;
         let animate = !cfg!(test) && self.launcher.is_some() && unsafe { desktop::tb_animate() };
         self.start_anim
             .close(Instant::now(), id, self.dock, animate);
@@ -256,6 +261,7 @@ impl Shell {
         }
     }
     fn finish_hide(&mut self) {
+        self.reset_search_pending = true;
         self.start_resize = None;
         if let Some((_, phone)) = self.phone.take() {
             phone.close()
@@ -729,12 +735,15 @@ impl State {
     }
     pub fn sync_pills(&self, id: u64, rects: &[Rect]) {
         if self.split_start() {
+            let click_through = !self.shell.edit_mode && self.shell.drag.is_none();
             unsafe {
                 desktop::tb_sync_pills(
                     id,
                     rects.as_ptr(),
-                    if self.acrylic() { rects.len() } else { 0 },
+                    rects.len(),
                     self.prefs.dark,
+                    self.acrylic(),
+                    click_through,
                 )
             }
         }
@@ -960,6 +969,7 @@ impl State {
             popup.spotify_tile = ui::taskbar::spotify_tile(self, g);
         }
         self.shell.dismiss();
+        self.shell.right.refresh_on_open(kind);
         if self.shell.enabled && self.interactive && !self.private_test && !cfg!(test) {
             let Some((m, bar)) = desktop::placement(id) else {
                 return;

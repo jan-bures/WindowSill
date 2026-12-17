@@ -59,21 +59,8 @@ pub(in crate::ui::taskbar) fn usage_height(s: &State, work: f32) -> f32 {
         .min(540.)
         .min((work - 96.).max(1.))
 }
-fn segment(
-    s: &State,
-    t: Theme,
-    names: [&'static str; 2],
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    style: bool,
-) -> El {
-    let selected = if style {
-        s.prefs.taskbar.ai_pill_style == AiPillStyle::CompactText
-    } else {
-        s.prefs.taskbar.ai_usage_show_left
-    };
+fn mode_segment(s: &State, t: Theme, x: f32, y: f32, width: f32, height: f32) -> El {
+    let selected = s.prefs.taskbar.ai_usage_show_left;
     let mut group = row()
         .size(width, height)
         .absolute(x, y)
@@ -82,7 +69,7 @@ fn segment(
         .border(1. / t.scale, t.fg.alpha(0.09));
     let w = (width - 4.) / 2.;
     let bh = height - 4.;
-    for (i, name) in names.into_iter().enumerate() {
+    for (i, name) in ["Used", "Left"].into_iter().enumerate() {
         let second = i == 1;
         let active = selected == second;
         let mut button = btn(format!("usage-{name}"), name, t)
@@ -96,15 +83,70 @@ fn segment(
                 if active { t.fg } else { t.muted },
             ))
             .on_press(move |s: &mut State| {
-                if style {
-                    s.prefs.taskbar.ai_pill_style = if second {
-                        AiPillStyle::CompactText
-                    } else {
-                        AiPillStyle::Rings
-                    };
-                } else {
-                    s.prefs.taskbar.ai_usage_show_left = second;
-                }
+                s.prefs.taskbar.ai_usage_show_left = second;
+                s.save();
+            });
+        if active {
+            button = button
+                .fill(t.field)
+                .border(1. / t.scale, t.fg.alpha(0.10))
+                .child(
+                    el().size(14., 2.)
+                        .radius(1.)
+                        .absolute((w - 14.) / 2., bh - 3.)
+                        .fill(t.accent)
+                        .inert(),
+                );
+        }
+        group = group.child(button);
+    }
+    group
+}
+fn style_segment(s: &State, t: Theme, x: f32, y: f32, width: f32, height: f32) -> El {
+    let current = s.prefs.taskbar.ai_pill_style;
+    let mut group = row()
+        .size(width, height)
+        .absolute(x, y)
+        .radius(4.)
+        .fill(t.fg.alpha(0.04))
+        .border(1. / t.scale, t.fg.alpha(0.09));
+    let items = [
+        (
+            "usage-Rings",
+            "Ring",
+            "Single ring (selected limit)",
+            AiPillStyle::Rings,
+        ),
+        (
+            "usage-Multi",
+            "Multi",
+            "Concentric rings (all limits)",
+            AiPillStyle::ConcentricRings,
+        ),
+        (
+            "usage-%",
+            "%",
+            "Compact percentage",
+            AiPillStyle::CompactText,
+        ),
+    ];
+    let w = (width - 4.) / items.len() as f32;
+    let bh = height - 4.;
+    for (i, (key, name, tip, style)) in items.into_iter().enumerate() {
+        let active = current == style;
+        let mut button = btn(key, name, t)
+            .help(tip)
+            .size(w, bh)
+            .absolute(2. + i as f32 * w, 2.)
+            .radius(3.)
+            .child(label(
+                name,
+                11.5,
+                if active { 600. } else { 400. },
+                if active { t.fg } else { t.muted },
+            ))
+            .on_press(move |s: &mut State| {
+                s.prefs.taskbar.ai_pill_style = style;
                 s.save();
             });
         if active {
@@ -169,7 +211,7 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
             t.field
         })
         .border(1. / t.scale, t.fg.alpha(0.09))
-        .child(gauges::icon(&p.name, None, s.prefs.dark, 16., t.scale).absolute(PAD, 10.))
+        .child(gauges::icon(&p.name, &[], s.prefs.dark, 16., t.scale).absolute(PAD, 10.))
         .child(label(&p.name, 13., 600., if no_data { t.muted } else { t.fg }).absolute(38., 9.));
     if no_data || stale {
         let (status, ink) = if no_data {
@@ -196,10 +238,23 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         );
     }
     let left = s.prefs.taskbar.ai_usage_show_left;
+    let concentric = s.prefs.taskbar.ai_pill_style == AiPillStyle::ConcentricRings;
     let mode = if left { "left" } else { "used" };
     let grid = grid(p);
     let inner_w = WIDTH - PAD * 2.;
     let w = if grid { (inner_w - 16.) / 2. } else { inner_w };
+    let multi = p.windows.len() > 1;
+    let longest_idx = p.longest_window_index().unwrap_or(0);
+    let selected_idx = p
+        .selected_window_index(
+            s.prefs
+                .taskbar
+                .ai_usage_selected
+                .get(&p.name)
+                .map(String::as_str),
+        )
+        .unwrap_or(0);
+    let order = p.concentric_order();
     let mut y = 39.;
     for (i, window) in p.windows.iter().enumerate() {
         if !grid && i > 0 {
@@ -215,8 +270,69 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         let fill = bar_color(t, window.used, s.prefs.dark);
         let ink = value_color(t, window.used, s.prefs.dark);
         let names = lines(&window.name);
+        let bar_y = y + 20. + 16. * (names.len() - 1) as f32;
+        let row_h = if grid { 58. } else { bar_y + 27. - y };
+        let is_selected = multi && !concentric && i == selected_idx;
+        let ring_tag = if multi && concentric {
+            order
+                .iter()
+                .position(|&idx| idx == i)
+                .map(|slot| match (order.len(), slot) {
+                    (_, 0) => "Outer",
+                    (3, 1) => "Mid",
+                    _ => "Inner",
+                })
+        } else {
+            None
+        };
+        if multi {
+            let provider = p.name.clone();
+            let chosen = window.name.clone();
+            let is_longest = i == longest_idx;
+            let tip = if concentric {
+                format!("Click to show {} on taskbar in Ring/% mode", window.name)
+            } else if is_selected {
+                "Shown on taskbar · Click another limit to switch".into()
+            } else {
+                format!("Show {} on taskbar", window.name)
+            };
+            let mut hit = btn(format!("usage-pick-{}-{i}", p.name), &window.name, t)
+                .help(tip)
+                .size(w + 10., row_h)
+                .absolute(x - 5., y - 2.)
+                .radius(4.)
+                .on_press(move |s: &mut State| {
+                    if is_longest {
+                        s.prefs.taskbar.ai_usage_selected.remove(&provider);
+                    } else {
+                        s.prefs
+                            .taskbar
+                            .ai_usage_selected
+                            .insert(provider.clone(), chosen.clone());
+                    }
+                    s.save();
+                });
+            if is_selected {
+                hit = hit.fill(t.fg.alpha(0.035));
+            }
+            card = card.child(hit);
+        }
+        let title_x = if is_selected { x + 10. } else { x };
+        if is_selected {
+            card = card.child(
+                el().size(5., 5.)
+                    .radius(2.5)
+                    .absolute(x + 1., y + 7.)
+                    .fill(t.accent)
+                    .inert(),
+            );
+        }
         for (j, name) in names.iter().enumerate() {
-            card = card.child(label(name, 12., 450., t.fg).absolute(x, y + 1. + 16. * j as f32));
+            card = card.child(
+                label(name, 12., if is_selected { 550. } else { 450. }, t.fg)
+                    .absolute(if j == 0 { title_x } else { x }, y + 1. + 16. * j as f32)
+                    .inert(),
+            );
         }
         card = card.child(
             row()
@@ -225,15 +341,16 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
                 .items_end()
                 .justify_end()
                 .gap(3.)
+                .inert()
                 .child(label(format!("{pct}%"), 12.5, 600., ink))
                 .child(label(mode, 11., 400., t.muted).pb(0.5)),
         );
-        let bar_y = y + 20. + 16. * (names.len() - 1) as f32;
         let mut bar = el()
             .size(w, 3.)
             .absolute(x, bar_y)
             .radius(1.5)
-            .fill(t.fg.alpha(0.12));
+            .fill(t.fg.alpha(0.12))
+            .inert();
         if pct > 0 {
             bar = bar.child(
                 el().size((w * pct as f32 / 100.).max(3.), 3.)
@@ -251,6 +368,8 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         let badge_w = if grid { 62. } else { 68. };
         let reset_w = if !grid && pace.is_some() {
             (w - badge_w - 8.).max(60.)
+        } else if grid && ring_tag.is_some() {
+            (w - 38.).max(60.)
         } else {
             w
         };
@@ -258,8 +377,33 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
             label(first, 11., 400., t.muted)
                 .w(reset_w)
                 .truncate()
-                .absolute(x, bar_y + 7.),
+                .absolute(x, bar_y + 7.)
+                .inert(),
         );
+        if let Some(tag) = ring_tag {
+            if grid {
+                card = card.child(
+                    row()
+                        .size(36., 15.)
+                        .absolute(x + w - 36., bar_y + 7.)
+                        .center_y()
+                        .justify_end()
+                        .inert()
+                        .child(label(tag, 10., 550., t.accent)),
+                );
+            } else {
+                card = card.child(
+                    row()
+                        .size(36., 16.)
+                        .absolute(x + w - 122., y + 1.)
+                        .center()
+                        .radius(3.)
+                        .fill(t.accent.alpha(0.12))
+                        .inert()
+                        .child(label(tag, 10., 550., t.accent)),
+                );
+            }
+        }
         if !second.is_empty() {
             let second_w = if pace.is_some() {
                 (w - badge_w - 6.).max(40.)
@@ -270,7 +414,8 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
                 label(second, 11., 400., t.muted)
                     .w(second_w)
                     .truncate()
-                    .absolute(x, bar_y + 21.),
+                    .absolute(x, bar_y + 21.)
+                    .inert(),
             );
         }
         if let Some((text, tint, warn)) = pace {
@@ -284,6 +429,7 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
                         .center()
                         .fill(tint.alpha(0.12))
                         .border(1. / t.scale, tint.alpha(0.22))
+                        .inert()
                         .child(label(text, 10.5, 550., tint)),
                 );
             } else {
@@ -293,6 +439,7 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
                         .absolute(x + w - badge_w, badge_y)
                         .center_y()
                         .justify_end()
+                        .inert()
                         .child(label(text, 11., 400., t.muted)),
                 );
             }
@@ -320,7 +467,7 @@ pub(super) fn usage(s: &State, t: Theme, mut panel: El, height: f32) -> El {
                 .role("heading")
                 .absolute(16., 13.),
         )
-        .child(segment(s, t, ["Used", "Left"], 256., 10., 88., 28., false))
+        .child(mode_segment(s, t, 256., 10., 88., 28.))
         .child(
             fluent(t, "usage-refresh", "Refresh")
                 .help("Refresh usage")
@@ -340,16 +487,7 @@ pub(super) fn usage(s: &State, t: Theme, mut panel: El, height: f32) -> El {
                 .inert(),
         )
         .child(label(stamp, 11.5, 400., t.muted).absolute(16., footer_y + 9.))
-        .child(segment(
-            s,
-            t,
-            ["Rings", "%"],
-            296.,
-            footer_y + 5.,
-            84.,
-            24.,
-            true,
-        ));
+        .child(style_segment(s, t, 248., footer_y + 5., 132., 24.));
     if u.providers.is_empty() {
         return panel.child(
             label(

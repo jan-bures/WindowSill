@@ -350,6 +350,15 @@ fn v22_taskbar_defaults_and_ai_preferences_round_trip() {
     assert!(!prefs.ai_usage_show_left);
     assert_eq!(prefs.ai_pill_style, AiPillStyle::Rings);
     prefs.ai_usage_show_left = true;
+    prefs.ai_pill_style = AiPillStyle::ConcentricRings;
+    prefs
+        .ai_usage_selected
+        .insert("Codex".into(), "5h Session".into());
+    prefs.write(&mut fields);
+    assert_eq!(
+        TaskbarPrefs::read(fields.as_object_mut().unwrap()),
+        Some(prefs.clone())
+    );
     prefs.ai_pill_style = AiPillStyle::CompactText;
     prefs.write(&mut fields);
     assert_eq!(
@@ -357,6 +366,7 @@ fn v22_taskbar_defaults_and_ai_preferences_round_trip() {
         Some(prefs.clone())
     );
     prefs.reset_defaults();
+    assert!(prefs.ai_usage_selected.is_empty());
     assert_eq!(prefs, TaskbarPrefs::default());
 }
 
