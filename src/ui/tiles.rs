@@ -63,11 +63,11 @@ fn target(s: &State, p: &Placement, title: String, fill: Color, tab: bool) -> El
     let (w, h) = p.size.pixels();
     let id = &p.instance_id;
     let (press, context, drag, focus) = (id.clone(), id.clone(), id.clone(), id.clone());
+    let tip_text = s.title(id).to_owned();
     let mut target = el()
         .key(format!("tile-{id}"))
         .role("button")
         .label(&title)
-        .help(s.title(id))
         .size(w, h)
         .absolute(0., 0.)
         .radius(7.)
@@ -92,16 +92,30 @@ fn target(s: &State, p: &Placement, title: String, fill: Color, tab: bool) -> El
         .on_drag(move |s: &mut State, d, tx| s.drag(&drag, d, tx));
     if s.editor.editing {
         let hot = id.clone();
+        let split = s.split_start();
+        if !split && !tip_text.is_empty() {
+            target = target.help(&tip_text);
+        }
         target = target
             .role("checkbox")
             .checked(s.editor.selected_tiles.contains(id))
-            .on_hover_change(move |s: &mut State, on, _| {
+            .on_hover_change(move |s: &mut State, on, tx| {
                 if on {
                     s.editor.hot_tile = Some(hot.clone());
-                } else if s.editor.hot_tile.as_ref() == Some(&hot) {
-                    s.editor.hot_tile = None;
+                    if split && !tip_text.is_empty() {
+                        s.schedule_text_tooltip(tip_text.clone(), tx);
+                    }
+                } else {
+                    if s.editor.hot_tile.as_ref() == Some(&hot) {
+                        s.editor.hot_tile = None;
+                    }
+                    if split && !tip_text.is_empty() {
+                        s.clear_tooltip_if(&tip_text);
+                    }
                 }
             });
+    } else {
+        target = tip(s, target, tip_text);
     }
     target
 }
@@ -578,24 +592,27 @@ fn group_header(s: &State, t: Theme, g: &board::TileGroup, w: f32) -> El {
             )
     };
     let right = id.clone();
-    let mut handle = btn(format!("grip-{id}"), "Group actions", t)
-        .size(34., h)
-        .absolute(w - 34., 0.)
-        .help("Drag to reorder or click for group actions")
-        .on_drag(move |s: &mut State, d, tx| s.drag_group(&drag, d, tx))
-        .on_secondary_press(move |s: &mut State, p, tx| s.group_menu(&right, [p.x, p.y], tx))
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            let [x, y, width, _] = s.editor.root.get();
-            if let Some(i) = s.prefs.group_index(&grip)
-                && let Some(r) = s.sections(s.cols()).get(i)
-            {
-                s.group_menu(
-                    &grip,
-                    [x + width - board::inset(width) - 34., y + r.top],
-                    tx,
-                )
-            }
-        });
+    let mut handle = tip(
+        s,
+        btn(format!("grip-{id}"), "Group actions", t)
+            .size(34., h)
+            .absolute(w - 34., 0.)
+            .on_drag(move |s: &mut State, d, tx| s.drag_group(&drag, d, tx))
+            .on_secondary_press(move |s: &mut State, p, tx| s.group_menu(&right, [p.x, p.y], tx))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let [x, y, width, _] = s.editor.root.get();
+                if let Some(i) = s.prefs.group_index(&grip)
+                    && let Some(r) = s.sections(s.cols()).get(i)
+                {
+                    s.group_menu(
+                        &grip,
+                        [x + width - board::inset(width) - 34., y + r.top],
+                        tx,
+                    )
+                }
+            }),
+        "Drag to reorder or click for group actions",
+    );
     if unnamed || hot || s.editor.editing || s.editor.group_drag.is_some() {
         handle = handle.child(
             glyph(
@@ -2093,43 +2110,46 @@ fn live_tile(
         } else {
             None
         };
-        let button = row()
-            .key(format!("inline-{key}-{id}"))
-            .role("button")
-            .label(verb)
-            .focusable(true)
-            .center()
-            .size(32., 32.)
-            .absolute(x, y)
-            .radius(16.)
-            .tab_index(0)
-            .focus_ring(1.5, -2., color)
-            .hover_fill(WHITE.alpha(0.18))
-            .press_fill(WHITE.alpha(0.23))
-            .help(verb)
-            .child(glyph(ch, size, color).inert())
-            .on_focus_change(move |s: &mut State, on, tx| {
-                if on {
-                    s.editor.keyboard_focus = tx.focus_visible();
-                    s.remember(&focus)
-                }
-            })
-            .on_secondary_press(move |s: &mut State, p, tx| {
-                s.editor.keyboard_focus = false;
-                s.tile_menu(&context, tx);
-                s.fly.anchor = [p.x, p.y]
-            })
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                let sent = if let Some(track) = track {
-                    s.live.media_action(&binding, generation, track, action)
-                } else {
-                    s.live.invoke(&binding, generation, checked_at, action)
-                };
-                if !sent {
-                    s.notice = Some("Tile changed · Try again".into())
-                }
-                tx.instant()
-            });
+        let button = tip(
+            s,
+            row()
+                .key(format!("inline-{key}-{id}"))
+                .role("button")
+                .label(verb)
+                .focusable(true)
+                .center()
+                .size(32., 32.)
+                .absolute(x, y)
+                .radius(16.)
+                .tab_index(0)
+                .focus_ring(1.5, -2., color)
+                .hover_fill(WHITE.alpha(0.18))
+                .press_fill(WHITE.alpha(0.23))
+                .child(glyph(ch, size, color).inert())
+                .on_focus_change(move |s: &mut State, on, tx| {
+                    if on {
+                        s.editor.keyboard_focus = tx.focus_visible();
+                        s.remember(&focus)
+                    }
+                })
+                .on_secondary_press(move |s: &mut State, p, tx| {
+                    s.editor.keyboard_focus = false;
+                    s.tile_menu(&context, tx);
+                    s.fly.anchor = [p.x, p.y]
+                }),
+            verb,
+        )
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let sent = if let Some(track) = track {
+                s.live.media_action(&binding, generation, track, action)
+            } else {
+                s.live.invoke(&binding, generation, checked_at, action)
+            };
+            if !sent {
+                s.notice = Some("Tile changed · Try again".into())
+            }
+            tx.instant()
+        });
         group = group.child(if enabled && view.actions.contains(&action) {
             button
         } else {

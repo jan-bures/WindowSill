@@ -850,8 +850,9 @@ extern "C" void tb_fit_popup(HWND h, const RECT *r) noexcept {
 
 namespace {
 LRESULT CALLBACK noActivateProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
-                                UINT_PTR id, DWORD_PTR) {
+                                UINT_PTR id, DWORD_PTR clickThrough) {
   if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+  if (clickThrough && msg == WM_NCHITTEST) return HTTRANSPARENT;
   if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, noActivateProc, id);
   return DefSubclassProc(h, msg, wp, lp);
 }
@@ -870,6 +871,21 @@ extern "C" void tb_no_activate(HWND h) noexcept {
                      SWP_FRAMECHANGED);
   }
   SetWindowSubclass(h, noActivateProc, 0x464D01, 0);
+}
+
+extern "C" void tb_click_through(HWND h) noexcept {
+  DWORD pid = 0;
+  if (!enabled || !GetWindowThreadProcessId(h, &pid) ||
+      pid != GetCurrentProcessId())
+    return;
+  const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+  const LONG_PTR want = ex | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+  if (want != ex) {
+    SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+  }
+  SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  SetWindowSubclass(h, noActivateProc, 0x464D01, 1);
 }
 
 extern "C" void tb_attach_companion(HWND owner, HWND companion) noexcept {

@@ -14,6 +14,7 @@ type Emit = unsafe extern "C" fn(
 unsafe extern "C" {
     fn tb_native_quick_settings() -> bool;
     pub fn tb_no_activate(hwnd: u64);
+    pub fn tb_click_through(hwnd: u64);
     pub fn tb_attach_companion(owner: u64, companion: u64);
     pub fn tb_is_foreground(hwnd: u64) -> bool;
     pub fn tb_start_is_foreground() -> bool;

@@ -196,7 +196,7 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
             {
                 let x = chevron_w + index as f32 * pitch;
                 strip = strip.child(tray_button(
-                    size,
+                    s,
                     item,
                     t,
                     id,
@@ -374,7 +374,7 @@ fn move_tray(s: &mut State, key: &str, pin: bool) {
     s.save();
 }
 fn tray_button(
-    mode: TaskbarSize,
+    s: &State,
     item: &TrayItem,
     t: Theme,
     id: u64,
@@ -382,6 +382,7 @@ fn tray_button(
     slot_x: Option<f32>,
     bottom: f32,
 ) -> El {
+    let mode = s.prefs.taskbar.size;
     let (a, b, key) = (item.key.clone(), item.key.clone(), item.key.clone());
     let (chevron_w, pitch) = tray_metrics(mode);
     let pin = slot_x.is_none();
@@ -390,52 +391,55 @@ fn tray_button(
     } else {
         (pitch, mode.metrics().pill_h - 8., mode.pick(18., 15.))
     };
-    let mut button = btn(format!("tray-{key}"), &item.label, t)
-        .size(w, h)
-        .min_w(w)
-        .radius(6.)
-        .help(&item.label)
-        .child(tray_art(item, size))
-        .on_press(move |s: &mut State| {
-            s.shell.hide_start();
-            s.shell.dismiss();
-            s.shell.right.activate(&a)
-        })
-        .on_secondary_press(move |s: &mut State, pos, tx| {
-            s.show_surface(
-                id,
-                format!("tray:{b}"),
-                if pin { center } else { pos.x },
-                Menu,
-                tx,
-            )
-        })
-        .on_drag(move |s: &mut State, d, tx| {
-            if d.cancelled() || d.phase == rune::Phase::Down || s.live.locked {
-                s.shell.right.tray_drop = None;
-                return;
+    let mut button = tip(
+        s,
+        btn(format!("tray-{key}"), &item.label, t)
+            .size(w, h)
+            .min_w(w)
+            .radius(6.)
+            .child(tray_art(item, size)),
+        &item.label,
+    )
+    .on_press(move |s: &mut State| {
+        s.shell.hide_start();
+        s.shell.dismiss();
+        s.shell.right.activate(&a)
+    })
+    .on_secondary_press(move |s: &mut State, pos, tx| {
+        s.show_surface(
+            id,
+            format!("tray:{b}"),
+            if pin { center } else { pos.x },
+            Menu,
+            tx,
+        )
+    })
+    .on_drag(move |s: &mut State, d, tx| {
+        if d.cancelled() || d.phase == rune::Phase::Down || s.live.locked {
+            s.shell.right.tray_drop = None;
+            return;
+        }
+        let target = if let Some(x) = slot_x {
+            d.dy < -16. && d.y < 0.
+                || s.over_chevron(
+                    id,
+                    center - x - pitch / 2.,
+                    chevron_w,
+                    (0. ..chevron_w).contains(&(x + d.x)) && (-4. ..h + 4.).contains(&d.y),
+                )
+        } else {
+            d.dy > 5. && s.past_overflow_bottom(d.y >= bottom)
+        };
+        if d.phase == rune::Phase::Up {
+            s.shell.right.tray_drop = None;
+            if target {
+                move_tray(s, &key, pin)
             }
-            let target = if let Some(x) = slot_x {
-                d.dy < -16. && d.y < 0.
-                    || s.over_chevron(
-                        id,
-                        center - x - pitch / 2.,
-                        chevron_w,
-                        (0. ..chevron_w).contains(&(x + d.x)) && (-4. ..h + 4.).contains(&d.y),
-                    )
-            } else {
-                d.dy > 5. && s.past_overflow_bottom(d.y >= bottom)
-            };
-            if d.phase == rune::Phase::Up {
-                s.shell.right.tray_drop = None;
-                if target {
-                    move_tray(s, &key, pin)
-                }
-            } else {
-                s.shell.right.tray_drop = target.then_some((id, pin));
-            }
-            tx.instant();
-        });
+        } else {
+            s.shell.right.tray_drop = target.then_some((id, pin));
+        }
+        tx.instant();
+    });
     if item.urgent {
         button = button.child(
             el().size(7., 7.)
@@ -512,7 +516,7 @@ fn overflow(s: &State, t: Theme, p: &Popup, base: El, h: f32) -> El {
         let mut line = row().size(200., 46.).min_h(46.).center_y().gap(4.);
         for item in chunk {
             line = line.child(tray_button(
-                s.prefs.taskbar.size,
+                s,
                 item,
                 t,
                 id,
@@ -1128,12 +1132,11 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
                 .gap(10.)
                 .child(el().size(3., 24.).radius(1.5).fill(accent))
                 .child(label(&e.time, 12., 500., t.muted).w(86.))
-                .child(
-                    label(&e.title, 13., 550., t.fg)
-                        .w(188.)
-                        .truncate()
-                        .help(&e.title),
-                ),
+                .child(tip(
+                    s,
+                    label(&e.title, 13., 550., t.fg).w(188.).truncate(),
+                    &e.title,
+                )),
         );
     }
     if empty {
@@ -1190,20 +1193,23 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
     let r = &s.shell.right;
     let dnd = r.dnd;
     let ids = items.iter().map(|n| n.id).collect::<Vec<_>>();
-    let mut bell = fluent(t, "notify-dnd", "Do not disturb")
-        .help("Do not disturb")
-        .size(30., 26.)
-        .absolute(s.shell.motion.bell_x(items.is_empty()), 15.)
-        .child(glyph(
-            if dnd { '\u{e708}' } else { '\u{ea8f}' },
-            14.,
-            if dnd { WHITE } else { t.fg },
-        ))
-        .child(label("z", 9., 700., if dnd { WHITE } else { t.fg }).absolute(21., 0.))
-        .on_press(|s: &mut State| {
-            s.shell.right.dnd = !s.shell.right.dnd;
-            s.fit_notifications()
-        });
+    let mut bell = tip(
+        s,
+        fluent(t, "notify-dnd", "Do not disturb")
+            .size(30., 26.)
+            .absolute(s.shell.motion.bell_x(items.is_empty()), 15.)
+            .child(glyph(
+                if dnd { '\u{e708}' } else { '\u{ea8f}' },
+                14.,
+                if dnd { WHITE } else { t.fg },
+            ))
+            .child(label("z", 9., 700., if dnd { WHITE } else { t.fg }).absolute(21., 0.))
+            .on_press(|s: &mut State| {
+                s.shell.right.dnd = !s.shell.right.dnd;
+                s.fit_notifications()
+            }),
+        "Do not disturb",
+    );
     if dnd {
         bell = bell
             .fill(rgb(s.system_accent))
@@ -1300,23 +1306,26 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
             .child(art)
             .child(label(app, 12.5, 540., t.fg).w(248.).truncate())
             .child(
-                btn(
-                    format!("dismiss-group-{first}"),
+                tip(
+                    s,
+                    btn(
+                        format!("dismiss-group-{first}"),
+                        format!("Dismiss all from {app}"),
+                        t,
+                    )
+                    .size(26., ROW)
+                    .radius(4.)
+                    .child(glyph(
+                        '\u{e711}',
+                        10.5,
+                        if r.hover_group.as_deref() == Some(app.as_str()) {
+                            t.fg
+                        } else {
+                            t.muted.alpha(0.55)
+                        },
+                    )),
                     format!("Dismiss all from {app}"),
-                    t,
                 )
-                .help(format!("Dismiss all from {app}"))
-                .size(26., ROW)
-                .radius(4.)
-                .child(glyph(
-                    '\u{e711}',
-                    10.5,
-                    if r.hover_group.as_deref() == Some(app.as_str()) {
-                        t.fg
-                    } else {
-                        t.muted.alpha(0.55)
-                    },
-                ))
                 .on_press(move |s: &mut State| {
                     s.shell.right.dismiss(&ids_clear);
                     s.shell.right.expanded.remove(&app_clear);

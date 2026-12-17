@@ -297,7 +297,7 @@ fn chrome(s: &str) -> String {
     .into()
 }
 fn timestamp(s: &str) -> String {
-    if s == "Právě teď" {
+    if matches!(s, "Právě teď" | "Teď") {
         return "Just now".into();
     }
     for (prefix, day) in [("Dnes v ", "Today"), ("Včera v ", "Yesterday")] {
@@ -328,6 +328,15 @@ fn recent_copy(s: &str) -> String {
                 && n.parse::<u32>().is_ok()
             {
                 format!("New notifications: {n}")
+            } else if let Some((n, rest)) = label.split_once(' ')
+                && let Ok(count) = n.parse::<u32>()
+                && matches!(rest, "nové oznámení" | "nová oznámení" | "nových oznámení")
+            {
+                if count == 1 {
+                    "1 new notification".into()
+                } else {
+                    format!("{count} new notifications")
+                }
             } else {
                 timestamp(label)
             }

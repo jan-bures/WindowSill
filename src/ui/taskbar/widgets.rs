@@ -85,7 +85,7 @@ pub(super) fn usage_shrink(s: &State, width: f32, excess: f32) -> f32 {
     let pitch = step(prefs.size, prefs.ai_pill_style);
     ((excess / pitch).ceil() * pitch).min((width - 8. - pitch).max(0.))
 }
-fn usage_face(s: &State, t: Theme, n: f32, face: El) -> El {
+fn usage_face(s: &State, t: Theme, id: u64, center: f32, n: f32, face: El) -> El {
     let prefs = &s.prefs.taskbar;
     let left = prefs.ai_usage_show_left;
     let size = prefs.size;
@@ -183,8 +183,16 @@ fn usage_face(s: &State, t: Theme, n: f32, face: El) -> El {
     } else {
         face.child(cells)
     };
+    let tooltip_lines = help.clone();
     let help = help.join("\n");
-    face.label(&help).help(help)
+    face.label(&help)
+        .on_hover_change(move |s: &mut State, on, tx| {
+            if on {
+                s.schedule_ai_tooltip(id, center, tooltip_lines.clone(), tx);
+            } else {
+                s.clear_ai_tooltip();
+            }
+        })
 }
 fn cover(v: &TileSnapshot, t: Theme, n: f32) -> El {
     let art = row()
@@ -404,7 +412,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
             s.show_surface(id, String::new(), center, kind, tx)
         });
     if widget == AiUsage {
-        face = usage_face(s, t, n, face);
+        face = usage_face(s, t, id, center, n, face);
     } else if let Some(color) = dot {
         let icon_s = size.pick(18., 16.);
         face = face.child(
@@ -548,9 +556,11 @@ fn phone(s: &State, t: Theme, mut panel: El) -> El {
     if let Some(c) = card {
         for b in &c.status_items {
             if let Some(icon) = &b.icon {
-                status = status.child(
-                    super::super::companion::symbol(icon, s.prefs.dark, 16.).help(&b.tooltip),
-                );
+                status = status.child(tip(
+                    s,
+                    super::super::companion::symbol(icon, s.prefs.dark, 16.),
+                    &b.tooltip,
+                ));
             }
             if let Some(text) = &b.text {
                 status = status.child(label(text, 12., 500., t.muted))
@@ -858,9 +868,11 @@ pub(super) fn preview_actions(s: &State, t: Theme, p: &crate::taskbar::Popup, wi
                     s.live.media_action(&binding, generation, track, action);
                 });
         } else {
-            b = b
-                .disabled(true)
-                .help("Connect the Spotify live tile to use Library")
+            b = tip(
+                s,
+                b.disabled(true),
+                "Connect the Spotify live tile to use Library",
+            );
         }
         actions = actions.child(b);
     }

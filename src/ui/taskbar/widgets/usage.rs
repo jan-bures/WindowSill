@@ -132,23 +132,26 @@ fn style_segment(s: &State, t: Theme, x: f32, y: f32, width: f32, height: f32) -
     ];
     let w = (width - 4.) / items.len() as f32;
     let bh = height - 4.;
-    for (i, (key, name, tip, style)) in items.into_iter().enumerate() {
+    for (i, (key, name, tip_text, style)) in items.into_iter().enumerate() {
         let active = current == style;
-        let mut button = btn(key, name, t)
-            .help(tip)
-            .size(w, bh)
-            .absolute(2. + i as f32 * w, 2.)
-            .radius(3.)
-            .child(label(
-                name,
-                11.5,
-                if active { 600. } else { 400. },
-                if active { t.fg } else { t.muted },
-            ))
-            .on_press(move |s: &mut State| {
-                s.prefs.taskbar.ai_pill_style = style;
-                s.save();
-            });
+        let mut button = tip(
+            s,
+            btn(key, name, t)
+                .size(w, bh)
+                .absolute(2. + i as f32 * w, 2.)
+                .radius(3.)
+                .child(label(
+                    name,
+                    11.5,
+                    if active { 600. } else { 400. },
+                    if active { t.fg } else { t.muted },
+                ))
+                .on_press(move |s: &mut State| {
+                    s.prefs.taskbar.ai_pill_style = style;
+                    s.save();
+                }),
+            tip_text,
+        );
         if active {
             button = button
                 .fill(t.field)
@@ -289,29 +292,32 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
             let provider = p.name.clone();
             let chosen = window.name.clone();
             let is_longest = i == longest_idx;
-            let tip = if concentric {
+            let tip_text = if concentric {
                 format!("Click to show {} on taskbar in Ring/% mode", window.name)
             } else if is_selected {
                 "Shown on taskbar · Click another limit to switch".into()
             } else {
                 format!("Show {} on taskbar", window.name)
             };
-            let mut hit = btn(format!("usage-pick-{}-{i}", p.name), &window.name, t)
-                .help(tip)
-                .size(w + 10., row_h)
-                .absolute(x - 5., y - 2.)
-                .radius(4.)
-                .on_press(move |s: &mut State| {
-                    if is_longest {
-                        s.prefs.taskbar.ai_usage_selected.remove(&provider);
-                    } else {
-                        s.prefs
-                            .taskbar
-                            .ai_usage_selected
-                            .insert(provider.clone(), chosen.clone());
-                    }
-                    s.save();
-                });
+            let mut hit = tip(
+                s,
+                btn(format!("usage-pick-{}-{i}", p.name), &window.name, t)
+                    .size(w + 10., row_h)
+                    .absolute(x - 5., y - 2.)
+                    .radius(4.)
+                    .on_press(move |s: &mut State| {
+                        if is_longest {
+                            s.prefs.taskbar.ai_usage_selected.remove(&provider);
+                        } else {
+                            s.prefs
+                                .taskbar
+                                .ai_usage_selected
+                                .insert(provider.clone(), chosen.clone());
+                        }
+                        s.save();
+                    }),
+                tip_text,
+            );
             if is_selected {
                 hit = hit.fill(t.fg.alpha(0.035));
             }
@@ -468,16 +474,17 @@ pub(super) fn usage(s: &State, t: Theme, mut panel: El, height: f32) -> El {
                 .absolute(16., 13.),
         )
         .child(mode_segment(s, t, 256., 10., 88., 28.))
-        .child(
+        .child(tip(
+            s,
             fluent(t, "usage-refresh", "Refresh")
-                .help("Refresh usage")
                 .size(28., 28.)
                 .radius(4.)
                 .absolute(352., 10.)
                 .disabled(u.loading)
                 .child(glyph('\u{e72c}', 13., t.fg))
                 .on_press(|s: &mut State| s.shell.usage.refresh()),
-        );
+            "Refresh usage",
+        ));
     let footer_y = height - FOOTER;
     panel = panel
         .child(

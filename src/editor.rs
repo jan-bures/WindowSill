@@ -1081,6 +1081,7 @@ impl State {
         }
     }
     pub fn pointer_press(&mut self) {
+        self.shell.hide_tooltip();
         self.editor.keyboard_focus = false;
         self.phone.focus = None;
         self.editor.active = None;

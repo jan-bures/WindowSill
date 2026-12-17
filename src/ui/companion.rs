@@ -14,9 +14,9 @@ pub(super) fn phone(s: &State, t: Theme, w: f32, h: f32) -> El {
                 .absolute(0., h - 52.)
                 .fill(t.fg.alpha(0.10)),
         )
-        .child(
+        .child(tip(
+            s,
             btn("phone-more", "More phone actions", t)
-                .help("More phone actions")
                 .radius(5.)
                 .absolute(w - 46., h - 42.)
                 .size(32., 32.)
@@ -26,7 +26,8 @@ pub(super) fn phone(s: &State, t: Theme, w: f32, h: f32) -> El {
                     let [x, y, w, _] = bounds.get();
                     s.bottom_menu("Phone Link", x + w - 246., y - 5., tx)
                 }),
-        )
+            "More phone actions",
+        ))
 }
 
 fn picture(p: &Pixels, side: f32) -> El {
@@ -67,8 +68,8 @@ fn published(c: &PhoneCard, s: &State, t: Theme, w: f32, h: f32) -> El {
         .absolute(((w - 74.) / 2.).round(), top)
         .radius(9.)
         .on_press(|s: &mut State| s.open_phone(Link::Hero));
-    if let Some(tip) = &c.hero_tooltip {
-        hero = hero.help(tip);
+    if let Some(hero_tip) = &c.hero_tooltip {
+        hero = tip(s, hero, hero_tip);
     }
     let mut stack = el()
         .size(50., 64.)
@@ -98,7 +99,7 @@ fn published(c: &PhoneCard, s: &State, t: Theme, w: f32, h: f32) -> El {
     for status in &c.status_items {
         let mut badge = row().center().gap(4.).h(26.);
         if !status.tooltip.is_empty() {
-            badge = badge.help(&status.tooltip).label(&status.tooltip);
+            badge = tip(s, badge.label(&status.tooltip), &status.tooltip);
         }
         if let Some(icon) = &status.icon {
             badge = badge.child(symbol(icon, dark, 18.));
@@ -119,9 +120,9 @@ fn published(c: &PhoneCard, s: &State, t: Theme, w: f32, h: f32) -> El {
         .gap(2.);
     let step = 36.;
     for (i, a) in c.actions.iter().enumerate() {
-        list = list.child(
+        list = list.child(tip(
+            s,
             btn(format!("phone-action-{i}"), &a.label, t)
-                .help(&a.tooltip)
                 .size(inner, step)
                 .min_h(step)
                 .radius(6.)
@@ -133,7 +134,8 @@ fn published(c: &PhoneCard, s: &State, t: Theme, w: f32, h: f32) -> El {
                         .absolute(46., ((step - 19.) / 2.).round()),
                 )
                 .on_press(move |s: &mut State| s.open_phone(Link::Action(i))),
-        );
+            &a.tooltip,
+        ));
     }
     if let Some(heading) = &c.recent_heading {
         list = list.child(
@@ -171,12 +173,13 @@ fn published(c: &PhoneCard, s: &State, t: Theme, w: f32, h: f32) -> El {
         .on_press(move |s: &mut State| s.open_phone(Link::Recent(i)));
         if r.preview.is_some() {
             item = item
-                .on_hover_change(move |s: &mut State, on, _| {
+                .on_hover_change(move |s: &mut State, on, tx| {
                     if on {
                         s.phone.hover = Some(i)
                     } else if s.phone.hover == Some(i) {
                         s.phone.hover = None
                     }
+                    s.sync_phone_tooltip(tx);
                 })
                 .on_focus_change(move |s: &mut State, on, tx| {
                     if on && tx.focus_visible() {
@@ -184,9 +187,10 @@ fn published(c: &PhoneCard, s: &State, t: Theme, w: f32, h: f32) -> El {
                     } else if s.phone.focus == Some(i) {
                         s.phone.focus = None
                     }
+                    s.sync_phone_tooltip(tx);
                 });
         } else {
-            item = item.help(&r.tooltip);
+            item = tip(s, item, &r.tooltip);
         }
         list = list.child(item);
     }
@@ -204,26 +208,18 @@ fn published(c: &PhoneCard, s: &State, t: Theme, w: f32, h: f32) -> El {
     .child(list)
 }
 
-pub(super) fn preview(s: &State, t: Theme) -> Option<El> {
-    let i = s.phone.hover.or(s.phone.focus)?;
+pub(super) fn preview_card(s: &State, t: Theme, i: usize) -> Option<El> {
     let p = s.phone.card.as_ref()?.recent.get(i)?.preview.as_ref()?;
     let mut card = col()
         .key("phone-notification")
         .role("tooltip")
-        .anchored(
-            format!("phone-recent-{i}"),
-            rune::Side::Left,
-            rune::Align::Center,
-            22.,
-        )
-        .anchored_round()
         .w(316.)
         .padding(16.)
         .gap(8.)
         .radius(8.)
         .clip_rounded(8.)
-        .fill(t.field.alpha(0.94))
-        .border(1., t.fg.alpha(0.13))
+        .fill(t.field.alpha(if s.acrylic() { 0.86 } else { 0.96 }))
+        .border(1. / t.scale, t.fg.alpha(0.14))
         .child(
             label(&p.heading, 15., 600., t.fg)
                 .w(282.)
@@ -250,6 +246,19 @@ pub(super) fn preview(s: &State, t: Theme) -> Option<El> {
             );
     }
     Some(card)
+}
+pub(super) fn preview(s: &State, t: Theme) -> Option<El> {
+    let i = s.phone.hover.or(s.phone.focus)?;
+    Some(
+        preview_card(s, t, i)?
+            .anchored(
+                format!("phone-recent-{i}"),
+                rune::Side::Left,
+                rune::Align::Center,
+                22.,
+            )
+            .anchored_round(),
+    )
 }
 fn fallback(s: &State, t: Theme, w: f32, h: f32) -> El {
     let info = s.fold.current();
@@ -290,17 +299,21 @@ fn fallback(s: &State, t: Theme, w: f32, h: f32) -> El {
                 t.muted
             },
         ))
-        .child(label(bt, 12., 400., t.fg).help("Classic Bluetooth"))
+        .child(tip(s, label(bt, 12., 400., t.fg), "Classic Bluetooth"))
         .child(el().size(1., 13.).fill(t.fg.alpha(0.18)))
         .child(glyph(battery_icon, 18., t.fg));
     if info.and_then(|r| r.charging) == Some(true) {
-        strip = strip.child(
-            glyph('\u{e945}', 13., t.accent)
-                .key("phone-charging")
-                .help("Charging"),
-        );
+        strip = strip.child(tip(
+            s,
+            glyph('\u{e945}', 13., t.accent).key("phone-charging"),
+            "Charging",
+        ));
     }
-    strip = strip.child(label(charge, 13., 600., t.fg).help("Windows CrossDevice battery"));
+    strip = strip.child(tip(
+        s,
+        label(charge, 13., 600., t.fg),
+        "Windows CrossDevice battery",
+    ));
     let preview = el()
         .key("phone-preview")
         .size(pw, ph)
@@ -367,9 +380,9 @@ fn fallback(s: &State, t: Theme, w: f32, h: f32) -> El {
     .into_iter()
     .enumerate()
     {
-        card = card.child(
+        card = card.child(tip(
+            s,
             btn(format!("phone-{key}"), name, t)
-                .help(help)
                 .size(w - 28., step - 2.)
                 .absolute(14., start + i as f32 * step)
                 .radius(5.)
@@ -379,7 +392,8 @@ fn fallback(s: &State, t: Theme, w: f32, h: f32) -> El {
                     glyph('\u{e76c}', 11., t.muted).absolute(w - 52., ((step - 15.) / 2.).round()),
                 )
                 .on_press(move |s: &mut State| s.system(SystemAction::Phone(action))),
-        );
+            help,
+        ));
     }
     card.child(
         label(
@@ -463,30 +477,32 @@ pub(super) fn footer(s: &State, t: Theme, w: f32, h: f32, status: &str) -> El {
         if !s.prefs.bottom_folders[i] {
             continue;
         }
-        bar = bar.child(
+        bar = bar.child(tip(
+            s,
             btn(format!("bottom-{i}"), name, t)
                 .size(hit, 32.)
                 .absolute(x, 10.)
                 .radius(5.)
-                .help(name)
                 .child(glyph(ch, 15., t.fg))
                 .on_secondary_press(customize)
                 .on_press(move |s: &mut State| s.system(SystemAction::Folder(i))),
-        );
+            name,
+        ));
         x += step;
     }
-    bar = bar.child(
+    bar = bar.child(tip(
+        s,
         btn("power", "Power", t)
             .size(hit, 32.)
             .absolute(x, 10.)
             .radius(5.)
-            .help("Power")
             .child(glyph('\u{e7e8}', 15., t.fg))
             .on_secondary_press(customize)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.bottom_menu("Power", w - 180., top + 18., tx)
             }),
-    );
+        "Power",
+    ));
     let space = start - user_width - 24.;
     if need > 0. && space > 45. {
         let mut pill = row()
@@ -498,13 +514,14 @@ pub(super) fn footer(s: &State, t: Theme, w: f32, h: f32, status: &str) -> El {
             .fill(t.field.alpha(0.55))
             .on_secondary_press(customize);
         if space > if retry || undo { 120. } else { 45. } {
-            pill = pill.child(
+            pill = pill.child(tip(
+                s,
                 label(status, 12., 400., t.muted)
                     .role("status")
                     .truncate()
-                    .min_w(0.)
-                    .help(status),
-            )
+                    .min_w(0.),
+                status,
+            ))
         }
         if retry {
             pill = pill.child(
@@ -513,12 +530,13 @@ pub(super) fn footer(s: &State, t: Theme, w: f32, h: f32, status: &str) -> El {
                     .on_press(|s: &mut State| s.save_failed = !s.prefs.retry(&s.apps)),
             )
         } else if undo {
-            pill = pill.child(
+            pill = pill.child(tip(
+                s,
                 tiles::tool("undo", "Undo", t)
                     .on_secondary_press(customize)
-                    .help("Undo · Ctrl+Z")
                     .on_press(|s: &mut State, tx: &mut Tx| s.undo(tx)),
-            )
+                "Undo · Ctrl+Z",
+            ))
         }
         bar = bar.child(pill)
     }

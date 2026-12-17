@@ -9,6 +9,22 @@ use rune::{
     Color, Cx, El, Family, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text, text_input,
 };
 const WHITE: Color = Color::WHITE;
+pub(crate) fn tip(s: &State, el: El, text: impl Into<String>) -> El {
+    let text = text.into();
+    if text.is_empty() {
+        return el;
+    }
+    if !s.split_start() {
+        return el.help(text);
+    }
+    el.on_hover_change(move |s: &mut State, on, tx| {
+        if on {
+            s.schedule_text_tooltip(text.clone(), tx);
+        } else {
+            s.clear_tooltip_if(&text);
+        }
+    })
+}
 fn rgb(n: u32) -> Color {
     Color::srgb(n)
 }
@@ -431,23 +447,26 @@ fn result_row(s: &State, t: Theme, w: f32, hit: Hit) -> El {
     line(s, t, w, hit, name, subtitle, icon)
 }
 fn line(s: &State, t: Theme, w: f32, hit: Hit, name: &str, subtitle: String, icon: El) -> El {
-    let b = hit_button(s, t, hit, hit.key(), name)
-        .size(w - 48., 55.)
-        .radius(8.)
-        .child(icon.absolute(12., 11.))
-        .child(
-            label(name, 15., 600., t.fg)
-                .w(w - 120.)
-                .truncate()
-                .absolute(56., 5.),
-        )
-        .child(
-            label(&subtitle, 13., 400., t.muted)
-                .w(w - 120.)
-                .truncate_middle()
-                .absolute(56., 28.),
-        )
-        .help(format!("{name}\n{subtitle}"));
+    let b = tip(
+        s,
+        hit_button(s, t, hit, hit.key(), name)
+            .size(w - 48., 55.)
+            .radius(8.)
+            .child(icon.absolute(12., 11.))
+            .child(
+                label(name, 15., 600., t.fg)
+                    .w(w - 120.)
+                    .truncate()
+                    .absolute(56., 5.),
+            )
+            .child(
+                label(&subtitle, 13., 400., t.muted)
+                    .w(w - 120.)
+                    .truncate_middle()
+                    .absolute(56., 28.),
+            ),
+        format!("{name}\n{subtitle}"),
+    );
     let action = match hit {
         Hit::App(i) => {
             if !s.can_pin(i) {
@@ -455,19 +474,25 @@ fn line(s: &State, t: Theme, w: f32, hit: Hit, name: &str, subtitle: String, ico
             }
             let pinned = s.prefs.pin_for(&s.apps[i].key).is_some();
             let verb = if pinned { "Unpin" } else { "Pin" };
-            btn(format!("pin-{i}"), format!("{verb} {name}"), t)
-                .help(verb)
-                .child(glyph(
-                    if pinned { '\u{e77a}' } else { '\u{e718}' },
-                    17.,
-                    if pinned { t.accent } else { t.muted },
-                ))
-                .on_press(move |s: &mut State, tx: &mut Tx| s.pin(i, tx))
+            tip(
+                s,
+                btn(format!("pin-{i}"), format!("{verb} {name}"), t)
+                    .child(glyph(
+                        if pinned { '\u{e77a}' } else { '\u{e718}' },
+                        17.,
+                        if pinned { t.accent } else { t.muted },
+                    ))
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.pin(i, tx)),
+                verb,
+            )
         }
-        Hit::File(i) => btn(format!("location-{i}"), "Open file location", t)
-            .help("Open file location")
-            .child(glyph('\u{e8a7}', 16., t.muted))
-            .on_press(move |s: &mut State, tx: &mut Tx| s.activate(hit, true, tx)),
+        Hit::File(i) => tip(
+            s,
+            btn(format!("location-{i}"), "Open file location", t)
+                .child(glyph('\u{e8a7}', 16., t.muted))
+                .on_press(move |s: &mut State, tx: &mut Tx| s.activate(hit, true, tx)),
+            "Open file location",
+        ),
     };
     row()
         .size(w, 55.)
@@ -766,12 +791,85 @@ pub(crate) fn phone_window(s: &State, cx: &mut Cx<State>) -> El {
         && p.title == "Phone Link"
     {
         root = root.child(flyouts::menu(s, t, p, w, h))
-    } else if s.panel.is_none()
+    } else if !s.split_start()
+        && s.panel.is_none()
         && let Some(preview) = companion::preview(s, t)
     {
         root = root.child(preview)
     }
     root
+}
+pub(crate) fn tooltip_window(s: &State, cx: &mut Cx<State>) -> El {
+    let (w, h) = cx.window_size();
+    let t = Theme::new(s.prefs.dark, cx.env().scale);
+    if s.live.locked {
+        return el();
+    }
+    let Some(tip) = &s.shell.tooltip else {
+        return el();
+    };
+    match &tip.kind {
+        crate::taskbar::TooltipKind::AiUsage(lines) => {
+            let mut box_el = col()
+                .size(w, h)
+                .pl(12.)
+                .pr(12.)
+                .pt(9.)
+                .pb(9.)
+                .gap(2.)
+                .radius(8.)
+                .clip_rounded(8.)
+                .fill(t.field.alpha(if s.acrylic() { 0.86 } else { 0.96 }))
+                .border(1. / t.scale, t.fg.alpha(0.14));
+            for (i, line) in lines.iter().enumerate() {
+                box_el = box_el.child(
+                    label(
+                        line,
+                        if i == 0 { 12. } else { 11.5 },
+                        if i == 0 { 600. } else { 400. },
+                        if i == 0 { t.fg } else { t.muted },
+                    )
+                    .w((w - 24.).max(0.))
+                    .truncate(),
+                );
+            }
+            box_el
+        }
+        crate::taskbar::TooltipKind::Text(lines) => {
+            let mut box_el = col()
+                .size(w, h)
+                .pl(10.)
+                .pr(10.)
+                .pt(7.)
+                .pb(7.)
+                .gap(2.)
+                .radius(6.)
+                .clip_rounded(6.)
+                .fill(t.field.alpha(if s.acrylic() { 0.88 } else { 0.97 }))
+                .border(1. / t.scale, t.fg.alpha(0.14));
+            for (i, line) in lines.iter().enumerate() {
+                box_el = box_el.child(
+                    label(
+                        line,
+                        if i == 0 { 12. } else { 11.5 },
+                        if i == 0 && lines.len() > 1 {
+                            600.
+                        } else {
+                            400.
+                        },
+                        if i == 0 { t.fg } else { t.muted },
+                    )
+                    .w((w - 20.).max(0.))
+                    .wrap_anywhere()
+                    .max_lines(4),
+                );
+            }
+            box_el
+        }
+        crate::taskbar::TooltipKind::PhonePreview(i) => companion::preview_card(s, t, *i)
+            .map(|c| c.size(w, h))
+            .unwrap_or_else(el),
+    }
 }
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // A final redraw may precede the queued native hide. Keep that frame clear.
@@ -821,12 +919,12 @@ pub(crate) fn workspace(s: &State, cx: &mut Cx<State>, size: (f32, f32)) -> El {
     let theme_name = if dark { "Light theme" } else { "Dark theme" };
     frame = frame
         .child(search(s, t, usable - 82.).absolute(pad, 16.))
-        .child(
+        .child(tip(
+            s,
             btn("phone-toggle", "Phone panel", t)
                 .size(32., 32.)
                 .radius(5.)
                 .absolute(w - pad - 104., 17.)
-                .help("Toggle phone panel")
                 .role("switch")
                 .checked(phone)
                 .child(glyph('\u{e8ea}', 15., if phone { t.accent } else { t.fg }))
@@ -840,19 +938,21 @@ pub(crate) fn workspace(s: &State, cx: &mut Cx<State>, size: (f32, f32)) -> El {
                     }
                     s.save()
                 }),
-        )
-        .child(
+            "Toggle phone panel",
+        ))
+        .child(tip(
+            s,
             btn("theme", theme_name, t)
                 .size(32., 32.)
                 .radius(5.)
                 .absolute(w - pad - 64., 17.)
-                .help(theme_name)
                 .child(glyph(if dark { '\u{e793}' } else { '\u{e708}' }, 15., t.fg))
                 .on_press(|s: &mut State| {
                     s.prefs.dark = !s.prefs.dark;
                     s.save();
                 }),
-        );
+            theme_name,
+        ));
     if let Some(jump) = &s.editor.jump {
         frame = frame.child(apps::index(t, usable, h - 154., jump).absolute(pad, 62.));
     } else {

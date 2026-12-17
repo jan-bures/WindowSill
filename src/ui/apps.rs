@@ -26,11 +26,11 @@ fn app_grid(s: &State, t: Theme, w: f32, ids: &[usize], detail: bool) -> El {
             } else {
                 format!("app-{i}")
             };
-            line = line.child(
+            line = line.child(tip(
+                s,
                 hit_button(s, quiet(t), Hit::App(i), key, &a.source.name)
                     .size(width, 88.)
                     .radius(7.)
-                    .help(&a.source.name)
                     .child(normal_icon(t, a, 36.).absolute(((width - 36.) / 2.).round(), 7.))
                     .child(
                         label(&a.source.name, 13., 400., t.fg)
@@ -39,7 +39,8 @@ fn app_grid(s: &State, t: Theme, w: f32, ids: &[usize], detail: bool) -> El {
                             .max_lines(2)
                             .absolute(4., 47.),
                     ),
-            );
+                &a.source.name,
+            ));
         }
         grid = grid.child(line);
     }
@@ -54,7 +55,8 @@ pub(super) fn catalog_grid(s: &State, t: Theme, w: f32, height: f32) -> El {
     let sections = catalog::sections(&s.apps);
     let last = sections.keys().next_back().copied();
     for (letter, ids) in sections {
-        let mut section = col().key(format!("bucket-{letter}")).w(w).child(
+        let mut section = col().key(format!("bucket-{letter}")).w(w).child(tip(
+            s,
             btn(
                 format!("all-section-{letter}"),
                 format!("Jump to letter {letter}"),
@@ -64,20 +66,20 @@ pub(super) fn catalog_grid(s: &State, t: Theme, w: f32, height: f32) -> El {
             .min_h(32.)
             .radius(6.)
             .px(10.)
-            .help("Jump to letter")
             .child(label(letter.to_string(), 14., 600., t.fg))
             .child(el().grow(1.))
             .on_press(move |s: &mut State, tx: &mut Tx| s.open_jump(letter, tx)),
-        );
+            "Jump to letter",
+        ));
         if s.prefs.app_view == board::AppView::List {
             for i in ids {
                 let a = &s.apps[i];
-                section = section.child(
+                section = section.child(tip(
+                    s,
                     hit_button(s, quiet(t), Hit::App(i), format!("app-{i}"), &a.source.name)
                         .size(w, 40.)
                         .min_h(40.)
                         .radius(6.)
-                        .help(&a.source.name)
                         .child(normal_icon(t, a, 26.).absolute(10., 7.))
                         .child(
                             label(&a.source.name, 14., 400., t.fg)
@@ -85,7 +87,8 @@ pub(super) fn catalog_grid(s: &State, t: Theme, w: f32, height: f32) -> El {
                                 .w(w - 60.)
                                 .absolute(48., 10.),
                         ),
-                );
+                    &a.source.name,
+                ));
             }
         } else {
             section = section.child(app_grid(s, t, w, &ids, false));
@@ -175,8 +178,12 @@ fn categories(s: &State, t: Theme, w: f32, mut out: El) -> El {
         for &(name, ref ids) in group {
             let title = format!("{name}, {}", count(ids.len()));
             let trigger = |key: String| {
-                btn(&key, &title, quiet(t)).help(&title).on_press(
-                    move |s: &mut State, tx: &mut Tx| s.open_category(name, key.clone(), tx),
+                tip(
+                    s,
+                    btn(&key, &title, quiet(t)).on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.open_category(name, key.clone(), tx)
+                    }),
+                    &title,
                 )
             };
             let mut card = el()
@@ -192,7 +199,8 @@ fn categories(s: &State, t: Theme, w: f32, mut out: El) -> El {
             let (direct, preview) = catalog::category_slots(ids);
             for (slot, &i) in direct.iter().enumerate() {
                 let app = &s.apps[i];
-                card = card.child(
+                card = card.child(tip(
+                    s,
                     hit_button(
                         s,
                         quiet(t),
@@ -202,13 +210,13 @@ fn categories(s: &State, t: Theme, w: f32, mut out: El) -> El {
                     )
                     .size(side, 58.)
                     .radius(7.)
-                    .help(&app.source.name)
                     .absolute(
                         start + side * (slot % 2) as f32,
                         8. + 58. * (slot / 2) as f32,
                     )
                     .child(normal_icon(t, app, 36.)),
-                );
+                    &app.source.name,
+                ));
             }
             if !preview.is_empty() {
                 let mut cluster = trigger(format!("category-{name}"))

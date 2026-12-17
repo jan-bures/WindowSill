@@ -162,6 +162,21 @@ pub(crate) fn snap_start_resize(
     (cols, height)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum TooltipKind {
+    AiUsage(Vec<String>),
+    PhonePreview(usize),
+    Text(Vec<String>),
+}
+struct PendingTooltip {
+    kind: TooltipKind,
+    due: Instant,
+    anchor: Option<(u64, f32)>,
+}
+pub struct Tooltip {
+    pub kind: TooltipKind,
+    pub handle: WindowHandle,
+}
 #[derive(Default)]
 pub struct Shell {
     pub motion: animation::TaskbarMotion,
@@ -198,6 +213,8 @@ pub struct Shell {
     start_resize: Option<StartResize>,
     dock: Rect,
     phone: Option<(Rect, WindowHandle)>,
+    pub tooltip: Option<Tooltip>,
+    pending_tooltip: Option<PendingTooltip>,
     appearance: Option<(bool, bool)>,
 
     scale: f32,
@@ -260,9 +277,16 @@ impl Shell {
             h.update(|_, tx| tx.wake_after(Duration::from_millis(8)));
         }
     }
+    pub fn hide_tooltip(&mut self) {
+        self.pending_tooltip = None;
+        if let Some(tip) = self.tooltip.take() {
+            tip.handle.close();
+        }
+    }
     fn finish_hide(&mut self) {
         self.reset_search_pending = true;
         self.start_resize = None;
+        self.hide_tooltip();
         if let Some((_, phone)) = self.phone.take() {
             phone.close()
         }
@@ -308,6 +332,7 @@ impl Shell {
         true
     }
     pub fn dismiss(&mut self) {
+        self.hide_tooltip();
         self.settings_choice = None;
         self.settings_drag = None;
         self.motion.dismiss();
@@ -928,6 +953,300 @@ impl State {
         } else {
             self.show_surface(id, String::new(), x, kind, tx);
         }
+    }
+    fn tooltip_delay(&self) -> Duration {
+        if self.shell.tooltip.is_some() {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_millis(420)
+        }
+    }
+    pub fn schedule_text_tooltip(&mut self, text: String, tx: &mut Tx) {
+        if !self.split_start()
+            || self.shell.edit_mode
+            || self.shell.drag.is_some()
+            || self.live.locked
+        {
+            self.shell.hide_tooltip();
+            return;
+        }
+        let lines: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if lines.is_empty() {
+            self.shell.hide_tooltip();
+            return;
+        }
+        let kind = TooltipKind::Text(lines);
+        if self.shell.tooltip.as_ref().is_some_and(|t| t.kind == kind) {
+            self.shell.pending_tooltip = None;
+            return;
+        }
+        let delay = self.tooltip_delay();
+        self.shell.pending_tooltip = Some(PendingTooltip {
+            kind,
+            due: Instant::now() + delay,
+            anchor: None,
+        });
+        tx.wake_after(delay);
+    }
+    pub fn clear_tooltip_if(&mut self, text: &str) {
+        let lines: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let kind = TooltipKind::Text(lines);
+        if self
+            .shell
+            .pending_tooltip
+            .as_ref()
+            .is_some_and(|p| p.kind == kind)
+        {
+            self.shell.pending_tooltip = None;
+        }
+        if self.shell.tooltip.as_ref().is_some_and(|t| t.kind == kind) {
+            self.shell.hide_tooltip();
+        }
+    }
+    pub fn schedule_ai_tooltip(&mut self, id: u64, center: f32, lines: Vec<String>, tx: &mut Tx) {
+        if !self.split_start()
+            || self.shell.edit_mode
+            || self.shell.drag.is_some()
+            || self.live.locked
+            || self.shell.popup.is_some()
+            || lines.is_empty()
+        {
+            self.shell.hide_tooltip();
+            return;
+        }
+        let kind = TooltipKind::AiUsage(lines);
+        if self.shell.tooltip.as_ref().is_some_and(|t| t.kind == kind) {
+            self.shell.pending_tooltip = None;
+            return;
+        }
+        let delay = self.tooltip_delay();
+        self.shell.pending_tooltip = Some(PendingTooltip {
+            kind,
+            due: Instant::now() + delay,
+            anchor: Some((id, center)),
+        });
+        tx.wake_after(delay);
+    }
+    pub fn clear_ai_tooltip(&mut self) {
+        if self
+            .shell
+            .pending_tooltip
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, TooltipKind::AiUsage(_)))
+        {
+            self.shell.pending_tooltip = None;
+        }
+        if self
+            .shell
+            .tooltip
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, TooltipKind::AiUsage(_)))
+        {
+            self.shell.hide_tooltip();
+        }
+    }
+    pub fn poll_tooltip(&mut self, tx: &mut Tx) -> bool {
+        if self.live.locked || self.shell.edit_mode || self.shell.drag.is_some() {
+            if self.shell.tooltip.is_some() || self.shell.pending_tooltip.is_some() {
+                self.shell.hide_tooltip();
+                return true;
+            }
+            return false;
+        }
+        let Some(due) = self.shell.pending_tooltip.as_ref().map(|p| p.due) else {
+            return false;
+        };
+        let now = Instant::now();
+        if now < due {
+            tx.wake_after(due - now);
+            return false;
+        }
+        let Some(pending) = self.shell.pending_tooltip.take() else {
+            return false;
+        };
+        match pending.kind {
+            TooltipKind::AiUsage(lines) => {
+                if self.shell.popup.is_some() {
+                    return false;
+                }
+                let Some((id, center)) = pending.anchor else {
+                    return false;
+                };
+                let Some((m, bar)) = desktop::placement(id) else {
+                    return false;
+                };
+                let scale = m.dpi as f32 / 96.;
+                let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(12);
+                let lw = (max_chars as f32 * 6.5 + 24.).clamp(170., 380.);
+                let lh = 18. + lines.len() as f32 * 18.;
+                let (pw, ph) = ((lw * scale).round() as i32, (lh * scale).round() as i32);
+                let pad = (8. * scale).round() as i32;
+                let x = (bar.x + (center * scale).round() as i32 - pw / 2).clamp(
+                    m.bounds.x + pad,
+                    (m.bounds.right - pw - pad).max(m.bounds.x),
+                );
+                let y = (bar.y - ph - pad).max(m.bounds.y + pad);
+                self.open_tooltip(
+                    TooltipKind::AiUsage(lines),
+                    (lw, lh),
+                    Rect {
+                        x,
+                        y,
+                        right: x + pw,
+                        bottom: y + ph,
+                    },
+                    tx,
+                );
+                true
+            }
+            TooltipKind::Text(lines) => {
+                let Some(pt) = desktop::cursor() else {
+                    return false;
+                };
+                let monitors = self.shell.monitors();
+                let Some(m) = monitors
+                    .iter()
+                    .find(|m| m.bounds.contains(pt))
+                    .or_else(|| monitors.first())
+                else {
+                    return false;
+                };
+                let scale = m.dpi as f32 / 96.;
+                let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(8);
+                let lw = (max_chars as f32 * 6.8 + 20.).clamp(56., 340.);
+                let wrap_cols = ((lw - 20.) / 6.8).floor().max(10.) as usize;
+                let visual_lines: usize = lines
+                    .iter()
+                    .map(|l| l.chars().count().max(1).div_ceil(wrap_cols))
+                    .sum();
+                let lh = (14. + visual_lines.min(10) as f32 * 17.).clamp(28., 190.);
+                let (pw, ph) = ((lw * scale).round() as i32, (lh * scale).round() as i32);
+                let pad = (8. * scale).round() as i32;
+                let above = (14. * scale).round() as i32;
+                let below = (22. * scale).round() as i32;
+                let x = (pt[0] - pw / 2).clamp(
+                    m.bounds.x + pad,
+                    (m.bounds.right - pw - pad).max(m.bounds.x),
+                );
+                let y = if pt[1] - ph - above >= m.bounds.y + pad {
+                    pt[1] - ph - above
+                } else {
+                    (pt[1] + below).min(m.bounds.bottom - ph - pad)
+                };
+                self.open_tooltip(
+                    TooltipKind::Text(lines),
+                    (lw, lh),
+                    Rect {
+                        x,
+                        y,
+                        right: x + pw,
+                        bottom: y + ph,
+                    },
+                    tx,
+                );
+                true
+            }
+            TooltipKind::PhonePreview(_) => false,
+        }
+    }
+    fn clear_phone_tooltip(&mut self) {
+        if self
+            .shell
+            .tooltip
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, TooltipKind::PhonePreview(_)))
+        {
+            self.shell.hide_tooltip();
+        }
+    }
+    pub fn sync_phone_tooltip(&mut self, tx: &mut Tx) {
+        if !self.split_start() || self.live.locked || self.panel.is_some() {
+            self.clear_phone_tooltip();
+            return;
+        }
+        let Some(idx) = self.phone.hover.or(self.phone.focus) else {
+            self.clear_phone_tooltip();
+            return;
+        };
+        let Some(p) = self
+            .phone
+            .card
+            .as_ref()
+            .and_then(|c| c.recent.get(idx))
+            .and_then(|r| r.preview.as_ref())
+        else {
+            self.clear_phone_tooltip();
+            return;
+        };
+        let Some((phone_rect, _)) = &self.shell.phone else {
+            self.clear_phone_tooltip();
+            return;
+        };
+        let phone_rect = *phone_rect;
+        let scale = self.shell.scale.max(1.);
+        let heading_lines = (p.heading.chars().count().div_ceil(34)).clamp(1, 2);
+        let body_lines = (p.body.chars().count().div_ceil(38)).clamp(1, 12);
+        let footer = if !p.time.is_empty() || !p.counter.is_empty() {
+            28.
+        } else {
+            0.
+        };
+        let lw = 316.;
+        let lh = (32. + heading_lines as f32 * 21. + 8. + body_lines as f32 * 20. + footer)
+            .clamp(88., 340.);
+        let (pw, ph) = ((lw * scale).round() as i32, (lh * scale).round() as i32);
+        let gap = (12. * scale).round() as i32;
+        let est_row_y = ((330. + idx as f32 * 48.) * scale).round() as i32;
+        let x = (phone_rect.x - pw - gap).max(self.shell.dock.x);
+        let y = (phone_rect.y + est_row_y - ph / 2).clamp(
+            phone_rect.y + gap,
+            (phone_rect.bottom - ph - gap).max(phone_rect.y),
+        );
+        let rect = Rect {
+            x,
+            y,
+            right: x + pw,
+            bottom: y + ph,
+        };
+        self.open_tooltip(TooltipKind::PhonePreview(idx), (lw, lh), rect, tx);
+    }
+    fn open_tooltip(&mut self, kind: TooltipKind, logical: (f32, f32), rect: Rect, tx: &mut Tx) {
+        if self.shell.tooltip.as_ref().is_some_and(|t| t.kind == kind) {
+            return;
+        }
+        self.shell.hide_tooltip();
+        let dark = self.prefs.dark;
+        let on = self.acrylic();
+        self.shell.serial += 1;
+        let spec = SharedWindowSpec::new(
+            format!("tooltip-{}", self.shell.serial),
+            "WindowSill Tooltip",
+            logical,
+            ui::tooltip_window,
+        )
+        .options(card_options(rect))
+        .window_backdrop(backdrop(on))
+        .open_inactive()
+        .on_created(move |h| {
+            style_card(&h, dark, on, true);
+            let _ = h.with_raw_handle(|raw| {
+                if let rune::raw_window_handle::RawWindowHandle::Win32(win) = raw.as_raw() {
+                    unsafe { desktop::tb_click_through(win.hwnd.get() as u64) };
+                }
+            });
+        });
+        let handle = tx.open_shared_window(spec);
+        self.shell.tooltip = Some(Tooltip { kind, handle });
     }
     pub fn show_surface(&mut self, id: u64, key: String, x: f32, kind: Surface, tx: &mut Tx) {
         if self.shell.drag.is_some() || self.live.locked {
