@@ -6394,3 +6394,567 @@ fn compact_drag_pitch_edit_mode_and_reset() {
     assert_eq!(Prefs::load(Some(path)).taskbar.size, TaskbarSize::Normal);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore]
+fn generate_readme_showcase() {
+    use adapters::Status as LiveStatus;
+    use board::TileSize::*;
+    use serde_json::json;
+    use std::sync::Arc;
+    use taskbar::TaskbarModule::*;
+
+    let out = std::path::absolute("target/showcase-preview").unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let dir = out.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Extract real icons from installed Windows 11 apps while keeping all names & content 100% synthetic.
+    let real_entries: Vec<(Entry, Option<windows::Bitmap>)> = windows::in_apartment(|| {
+        let (entries, _, _) = windows::catalog();
+        entries
+            .into_iter()
+            .map(|e| {
+                let icon = e.icon();
+                (e, icon)
+            })
+            .collect()
+    });
+    let find_icon = |needles: &[&str]| -> Option<windows::Bitmap> {
+        for needle in needles {
+            let n = needle.to_ascii_lowercase();
+            if let Some((_, Some(bmp))) = real_entries.iter().find(|(e, b)| {
+                b.is_some()
+                    && (e.name.to_ascii_lowercase() == n
+                        || e.name.to_ascii_lowercase().contains(&n)
+                        || e.identity.to_ascii_lowercase().contains(&n))
+            }) {
+                return Some(windows::Bitmap {
+                    w: bmp.w,
+                    h: bmp.h,
+                    rgba: bmp.rgba.clone(),
+                    advertised: bmp.advertised,
+                });
+            }
+        }
+        None
+    };
+
+    let mut s = State::new(Prefs::load(Some(dir.join("state.json"))), true);
+    s.prefs.initialized = true;
+    s.collapsed = false;
+    s.prefs.show_phone = true;
+    s.prefs.window_cols = Some(6);
+    s.prefs.window_height = Some(776.);
+    s.shell.enabled = true;
+    s.system_accent = 0x0078d4;
+    s.phone.card = Some(phone_card::synthetic().into());
+    s.shell.clock = [14, 38, 16, 12, 2026];
+    s.shell.right = taskbar::right::Right::fixture();
+    s.live.http = Arc::new(FixtureHttp {
+        showcase: true,
+        ..Default::default()
+    });
+    s.live.wake = Some(Arc::new(|| {}));
+
+    // Exact requested taskbar pill composition:
+    // Left: [Weather], [Phone + AI Usage], [Now Playing]
+    // Center: [Apps]
+    // Right: [Tray + Input + Quick], [Clock + Notifications]
+    s.prefs.taskbar.layout = taskbar::TaskbarLayout {
+        left: vec![vec![Weather], vec![Phone, AiUsage], vec![NowPlaying]],
+        center: vec![vec![Apps]],
+        right: vec![
+            vec![Overflow, Input, QuickStatus],
+            vec![Clock, Notifications],
+        ],
+    };
+
+    // Curated non-repetitive app roster with real Windows 11 icons.
+    let specs: &[(&str, &str, i32, &[&str], i32, u32)] = &[
+        // 0..5: Live-capable apps
+        (
+            "Weather",
+            adapters::WEATHER,
+            2,
+            &["bingweather", "weather", "počasí"],
+            104,
+            0x1069b2,
+        ),
+        ("Spotify", adapters::SPOTIFY, 2, &["spotify"], 71, 0x126951),
+        (
+            "Outlook",
+            adapters::OUTLOOK,
+            2,
+            &["outlookforwindows", "outlook"],
+            96,
+            0x0067b9,
+        ),
+        (
+            "Calendar",
+            adapters::CALENDAR,
+            2,
+            &["calendar", "kalendář"],
+            55,
+            0x404c97,
+        ),
+        (
+            "To-do or not to do",
+            "C:\\Fixture\\todo-desktop.exe\n",
+            0,
+            &["to-do or not to do", "microsoft.todos", "to do"],
+            55,
+            0x00675b,
+        ),
+        (
+            "Photos",
+            adapters::PHOTOS,
+            2,
+            &["windows.photos", "photos", "fotky"],
+            72,
+            0x16659e,
+        ),
+        // 6..17: Distinct everyday Windows apps (no duplicates!)
+        (
+            "File Explorer",
+            "Microsoft.Windows.Explorer",
+            2,
+            &["microsoft.windows.explorer", "file explorer", "průzkumník"],
+            3,
+            0xb8860b,
+        ),
+        (
+            "Microsoft Edge",
+            "MSEdge",
+            2,
+            &["msedge", "microsoft edge"],
+            13,
+            0x0078d4,
+        ),
+        (
+            "Visual Studio Code",
+            "Microsoft.VisualStudioCode",
+            2,
+            &["visual studio code", "vscode"],
+            21,
+            0x0066b8,
+        ),
+        (
+            "Discord",
+            "com.squirrel.Discord.Discord",
+            2,
+            &["discord"],
+            77,
+            0x5865f2,
+        ),
+        (
+            "Microsoft Teams",
+            "MSTeams_8wekyb3d8bbwe!MSTeams",
+            2,
+            &["msteams", "microsoft teams"],
+            17,
+            0x4b53bc,
+        ),
+        (
+            "Terminal",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            2,
+            &["windowsterminal", "terminal"],
+            27,
+            0x2b2b2b,
+        ),
+        (
+            "Calculator",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            2,
+            &["windowscalculator", "calculator", "kalkulačka"],
+            15,
+            0x2b579a,
+        ),
+        (
+            "Settings",
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            2,
+            &["immersivecontrolpanel", "settings", "nastavení"],
+            21,
+            0x3b6ea5,
+        ),
+        (
+            "Paint",
+            "Microsoft.Paint_8wekyb3d8bbwe!App",
+            2,
+            &["microsoft.paint", "paint", "malování"],
+            70,
+            0x107c41,
+        ),
+        (
+            "Snipping Tool",
+            "Microsoft.ScreenSketch_8wekyb3d8bbwe!App",
+            2,
+            &["screensketch", "snipping", "výstřižky"],
+            74,
+            0x6b3fa0,
+        ),
+        (
+            "Notepad",
+            "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+            2,
+            &["windowsnotepad", "notepad", "poznámkový"],
+            1,
+            0x0b6a9e,
+        ),
+        (
+            "Microsoft Store",
+            "Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+            2,
+            &["windowsstore", "microsoft store"],
+            14,
+            0x0067b8,
+        ),
+        (
+            "Clock",
+            "Microsoft.WindowsAlarms_8wekyb3d8bbwe!App",
+            2,
+            &["windowsalarms", "clock", "hodiny"],
+            16,
+            0x2f5f98,
+        ),
+        (
+            "Camera",
+            "Microsoft.WindowsCamera_8wekyb3d8bbwe!App",
+            2,
+            &["windowscamera", "camera", "kamera"],
+            74,
+            0x2a6d82,
+        ),
+    ];
+
+    for &(name, identity, kind, needles, stock, fallback_color) in specs {
+        let mut a = App::new(Entry {
+            aliases: vec![],
+            kind,
+            name: name.into(),
+            identity: identity.into(),
+            path: identity.into(),
+        });
+        if let Some(bmp) = find_icon(needles) {
+            a.set_icon(bmp);
+            // Keep rich Metro colors for live tiles & dark icons.
+            if matches!(
+                name,
+                "Weather" | "Spotify" | "Outlook" | "Calendar" | "To-do or not to do" | "Photos"
+            ) {
+                a.color = fallback_color;
+            }
+        } else {
+            sample_icon(&mut a, stock);
+            a.color = fallback_color;
+        }
+        s.apps.push(a);
+    }
+
+    // Configure synthetic live tile grants for Weather, Spotify, Outlook Mail, Calendar, To-Do, Photos.
+    let mut bindings = vec![];
+    for (provider, app) in ["Weather", "Spotify", "Mail", "Calendar", "ToDo", "Photos"]
+        .into_iter()
+        .zip(&s.apps)
+    {
+        let key = adapters::store::new_id().unwrap();
+        let grant = match provider {
+            "Weather" => {
+                json!({"provider":provider,"city":{"name":"Prague","latitude":50.08,"longitude":14.42}})
+            }
+            "Photos" => {
+                let photos = dir.join("landscapes");
+                std::fs::create_dir_all(&photos).unwrap();
+                for i in [0, 1] {
+                    let landscape = image::RgbaImage::from_fn(480, 240, |x, y| {
+                        let (u, v) = (x as f32 / 480., y as f32 / 240.);
+                        image::Rgba(if v > 0.82 + 0.07 * (u * 11.).sin() - u * 0.1 {
+                            [16, 41, 70, 255]
+                        } else if v > 0.69 + 0.07 * (u * 16.).cos() {
+                            [39, 90, 120, 255]
+                        } else if v > 0.53 + 0.11 * (u * 13.).sin() + 0.02 * (u * 90.).sin() {
+                            [90, 128, 154, 255]
+                        } else if (u - 0.66).powi(2) * 4. + (v - 0.32).powi(2) < 0.013 {
+                            [255, 245, 206, 255]
+                        } else {
+                            [
+                                (113. + v * 240.) as u8,
+                                (175. + v * 45.) as u8,
+                                (226. - v * 106.) as u8,
+                                255,
+                            ]
+                        })
+                    });
+                    landscape
+                        .save(photos.join(format!("hills-{i}.png")))
+                        .unwrap();
+                }
+                adapters::photos::fixture(&photos)
+            }
+            "ToDo" => {
+                let file = dir.join("tasks.json");
+                let now = catalog::now();
+                let tasks: Vec<_> = [
+                    "Order art paper",
+                    "Return library books",
+                    "Book train tickets",
+                    "Water the plants",
+                    "Pick up prints",
+                ]
+                .into_iter()
+                .zip([-9, -1, 0, 1, 6])
+                .map(|(title, delta)| {
+                    let [y, m, _, d, ..] =
+                        adapters::http::time(now.checked_add_signed(delta * 86400).unwrap(), true);
+                    json!({"title":title,"due_label":format!("{y:04}-{m:02}-{d:02}"),"overdue":delta<0})
+                })
+                .collect();
+                std::fs::write(
+                    &file,
+                    json!({"schema":"windowsill.todo-summary.v1","generated_at":now,"views":[{"id":"my_day","label":"My Day","open_count":5,"overdue_count":2,"upcoming":tasks}]})
+                        .to_string(),
+                )
+                .unwrap();
+                json!({"provider":provider,"path":file,"view_id":"my_day","show_titles":true})
+            }
+            _ => json!({
+                "provider": provider,
+                "category": "Personal",
+                "account": app.key,
+                "access": match provider {
+                    "Spotify" => "demo-music",
+                    "Mail" => "demo-personal",
+                    _ => "demo-calendar",
+                },
+                "expires": catalog::now() + 3600,
+                "titles": true
+            }),
+        };
+        s.live.store.put(&key, grant).unwrap();
+        bindings.push(match provider {
+            "Weather" => board::AdapterBinding::Weather(key),
+            "Spotify" => board::AdapterBinding::Spotify(key),
+            "Mail" => board::AdapterBinding::Mail(key),
+            "Calendar" => board::AdapterBinding::Calendar(key),
+            "ToDo" => board::AdapterBinding::ToDo(key),
+            _ => board::AdapterBinding::Photos(key),
+        });
+    }
+
+    // Build a flush 12x6 Start board mixing Large, Wide, Medium, Small tiles & Folders — zero repeats!
+    let mut live_ids = vec![];
+    let mut order = 0usize;
+    let mut add_tile = |s: &mut State,
+                        idx: usize,
+                        size: TileSize,
+                        x: u16,
+                        y: u16,
+                        adapter: Option<board::AdapterBinding>| {
+        let mut tile = AppTile::plain(s.apps[idx].key.clone(), order);
+        tile.instance_id = format!("hero-{order}");
+        tile.size = size;
+        tile.anchor = (x, y);
+        tile.badge_mode = BadgeMode::Count;
+        if let Some(binding) = adapter {
+            tile.adapter = binding;
+            live_ids.push(tile.instance_id.clone());
+        }
+        order += 1;
+        s.prefs.first_items_mut().push(BoardItem::App(tile));
+    };
+
+    // Row 0..4: To-Do Large (4x4), Outlook Medium (2x2), Weather Medium (2x2), Spotify Wide (4x2)
+    //           Calendar Wide (4x2), Photos Medium (2x2), 4 Small tiles (Discord, Terminal, Calculator, Settings)
+    add_tile(&mut s, 4, Large, 0, 0, Some(bindings[4].clone()));
+    add_tile(&mut s, 2, Medium, 4, 0, Some(bindings[2].clone()));
+    add_tile(&mut s, 0, Medium, 6, 0, Some(bindings[0].clone()));
+    add_tile(&mut s, 1, Wide, 8, 0, Some(bindings[1].clone()));
+    add_tile(&mut s, 3, Wide, 4, 2, Some(bindings[3].clone()));
+    add_tile(&mut s, 5, Medium, 8, 2, Some(bindings[5].clone()));
+    add_tile(&mut s, 9, Small, 10, 2, None); // Discord
+    add_tile(&mut s, 11, Small, 11, 2, None); // Terminal
+    add_tile(&mut s, 12, Small, 10, 3, None); // Calculator
+    add_tile(&mut s, 13, Small, 11, 3, None); // Settings
+    // Row 4..6: Edge, File Explorer, VS Code, Teams + 2 Folders ("Creative", "Utilities")
+    add_tile(&mut s, 7, Medium, 0, 4, None);
+    add_tile(&mut s, 6, Medium, 2, 4, None);
+    add_tile(&mut s, 8, Medium, 4, 4, None);
+    add_tile(&mut s, 10, Medium, 6, 4, None);
+
+    let make_folder =
+        |label: &str, id: &str, x: u16, y: u16, ord: usize, children: &[usize], apps: &[App]| {
+            BoardItem::Folder(board::FolderTile {
+                color: board::FolderColor::Default,
+                layout: board::Placement {
+                    size: Medium,
+                    order: ord,
+                    anchor: (x, y),
+                    instance_id: id.into(),
+                },
+                label: label.into(),
+                children: children
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, &idx)| {
+                        let mut c = AppTile::plain(apps[idx].key.clone(), ci);
+                        c.instance_id = format!("{id}-c{ci}");
+                        c
+                    })
+                    .collect(),
+                last_focused_child: None,
+            })
+        };
+    let f1 = make_folder(
+        "Creative",
+        "hero-folder-1",
+        8,
+        4,
+        order,
+        &[14, 15, 19, 18],
+        &s.apps,
+    );
+    order += 1;
+    let f2 = make_folder(
+        "Utilities",
+        "hero-folder-2",
+        10,
+        4,
+        order,
+        &[16, 17, 12, 13],
+        &s.apps,
+    );
+    s.prefs.first_items_mut().push(f1);
+    s.prefs.first_items_mut().push(f2);
+
+    // Recent apps row
+    for idx in [8, 6, 7] {
+        let key = s.apps[idx].key.clone();
+        s.prefs.opened(&key);
+    }
+
+    // Center taskbar pins (real Windows 11 icons, distinct & balanced)
+    s.prefs.taskbar.taskbar_pins = [6, 7, 2, 9, 10, 1, 8, 11]
+        .into_iter()
+        .map(|i| s.apps[i].key.clone())
+        .collect();
+    for (hwnd, idx, title, fg) in [
+        (1, 6, "File Explorer", false),
+        (2, 7, "Microsoft Edge", true),
+        (3, 2, "Outlook", false),
+        (4, 9, "Discord", false),
+        (5, 1, "Spotify", false),
+        (6, 8, "Visual Studio Code", false),
+        (7, 11, "Windows Terminal", false),
+    ] {
+        s.shell.windows.push(taskbar::Window {
+            hwnd,
+            pid: hwnd as u32,
+            title: title.into(),
+            aumid: Some(s.apps[idx].source.identity.clone()),
+            monitor_id: 1,
+            is_foreground: fg,
+            ..Default::default()
+        });
+    }
+
+    // Canonical Windows notification badges on taskbar & Start tiles (Outlook=3, Terminal=2, Teams=1, Discord=Dot)
+    s.shell.right.app_badges.insert(
+        adapters::OUTLOOK.to_ascii_lowercase(),
+        attention::Mark::Count(3),
+    );
+    s.shell.right.app_badges.insert(
+        "microsoft.windowsterminal_8wekyb3d8bbwe!app".into(),
+        attention::Mark::Count(2),
+    );
+    s.shell.right.app_badges.insert(
+        "msteams_8wekyb3d8bbwe!msteams".into(),
+        attention::Mark::Count(1),
+    );
+    s.shell
+        .right
+        .app_badges
+        .insert("com.squirrel.discord.discord".into(), attention::Mark::Dot);
+
+    assert!(s.prefs.prepare(&s.apps));
+    s.loading = false;
+    s.live.fake = Some(adapters::spotify::Fake::playing(record_sleeve()));
+
+    let mut spec = spec();
+    spec.view = shell_scene;
+    spec.min_size = None;
+    let mut rt = spec
+        .with_state(s)
+        .headless_runtime((1440., 860.), Env::new(false, 1.5));
+    settle(&mut rt);
+
+    let save_png = |rt: &mut Harness, name: &str| {
+        settle(rt);
+        let im = rt.capture_subtree_pixels("workspace").unwrap();
+        let (w, h) = im.size();
+        image::save_buffer(
+            out.join(format!("{name}.png")),
+            &im.rgba(),
+            w,
+            h,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    };
+
+    // Open Start so all 6 live tiles subscribe and populate Weather + Music pills!
+    click(&mut rt, "task-start");
+    wait_live(&mut rt, |s| {
+        live_ids.iter().all(|id| {
+            s.live
+                .view(s.prefs.app(id).unwrap())
+                .is_some_and(|v| v.status == LiveStatus::Active)
+        })
+    });
+    rt.pointer_move(20., 20.);
+    save_png(&mut rt, "HeroLight");
+
+    rt.update(|s, _| s.prefs.dark = true);
+    save_png(&mut rt, "HeroDark");
+
+    // Redesigned Native Fluent AI Usage flyout (Light & Dark)
+    rt.update(|s, _| {
+        s.prefs.dark = false;
+        s.shell.open = None;
+    });
+    settle(&mut rt);
+    click(&mut rt, "widget-AiUsage");
+    rt.pointer_move(20., 20.);
+    save_png(&mut rt, "AiUsageLight");
+
+    click(&mut rt, "usage-Left");
+    click(&mut rt, "usage-%");
+    rt.update(|s, _| s.prefs.dark = true);
+    rt.pointer_move(20., 20.);
+    save_png(&mut rt, "AiUsageDark");
+    click(&mut rt, "usage-Used");
+    click(&mut rt, "usage-Rings");
+
+    // Calendar, Notifications & Taskbar Settings (Dark mode) with the same real-icon taskbar!
+    rt.update(|s, _| {
+        s.prefs.dark = true;
+        s.shell.dismiss();
+    });
+    settle(&mut rt);
+    click(&mut rt, "calendar");
+    rt.pointer_move(20., 20.);
+    save_png(&mut rt, "CalendarDark");
+
+    click(&mut rt, "notifications");
+    rt.pointer_move(20., 20.);
+    save_png(&mut rt, "NotificationsDark");
+
+    context(&mut rt, "task-start");
+    click(&mut rt, "menu-Taskbar settings");
+    rt.pointer_move(20., 20.);
+    save_png(&mut rt, "SettingsDark");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

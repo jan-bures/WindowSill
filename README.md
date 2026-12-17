@@ -2,8 +2,32 @@
 
 A fast, native Windows 11 desktop shell replacement written in Rust and [Rune](https://github.com/anomalyco/rune) — combining a composable floating Neutral Acrylic pill taskbar with a resizable Start menu inspired by Windows Phone / Metro live tiles.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.png">
+    <img alt="WindowSill — floating Neutral Acrylic taskbar and Metro live-tile Start menu" src="docs/images/hero-dark.png" width="100%">
+  </picture>
+</p>
+
 - **No Explorer patching, no DLL injection, no admin rights.** WindowSill uses canonical Win32, DWM, UI Automation, and WinRT APIs.
 - **Safe desktop recovery.** Shell replacement starts only after a detached `--restore-guard` recovery process is armed; exiting or crashing restores Windows' native taskbar and original auto-hide state automatically.
+
+---
+
+## Screenshots
+
+| Light Mode | Dark Mode |
+|---|---|
+| ![WindowSill Light Mode](docs/images/hero-light.png) | ![WindowSill Dark Mode](docs/images/hero-dark.png) |
+
+| Native Fluent AI Usage Flyout | Composable Taskbar Settings |
+|---|---|
+| ![AI Usage Flyout](docs/images/ai-usage-dark.png) | ![Taskbar Settings](docs/images/settings-dark.png) |
+
+| Grouped Notifications (Swipe to Dismiss) | Calendar & Agenda |
+|---|---|
+| ![Notifications Flyout](docs/images/notifications-dark.png) | ![Calendar Flyout](docs/images/calendar-dark.png) |
 
 ---
 
