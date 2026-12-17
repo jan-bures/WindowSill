@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn fm_check_art(path: *const u16) -> i32;
     fn fm_icon(kind: i32, path: *const u16, rgba: *mut u8, cap: i32, advertised: *mut i32) -> i32;
     fn fm_launch(kind: i32, path: *const u16, expected: *const u16) -> i32;
+    fn fm_launch_aumid(value: *const u16) -> i32;
     fn fm_search(terms: *const u16, emit: Emit, ctx: *mut c_void) -> i32;
     fn fm_open(path: *const u16, mode: i32) -> i32;
 }
@@ -119,6 +120,12 @@ pub fn link_aumid(path: &str) -> Option<String> {
         }
     }
     None
+}
+pub fn launch_aumid(aumid: &str) -> bool {
+    if cfg!(test) || aumid.is_empty() || aumid.contains('\0') {
+        return false;
+    }
+    unsafe { fm_launch_aumid(wide(aumid).as_ptr()) == 1 }
 }
 pub fn catalog() -> (Vec<Entry>, [usize; 3], i32) {
     let mut entries = Vec::new();

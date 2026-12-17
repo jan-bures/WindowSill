@@ -1148,12 +1148,31 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
 const ROW: f32 = 26.;
 const GAP: f32 = 6.;
 const BOTTOM: f32 = 14.;
-fn card_height(id: Source) -> f32 {
-    if matches!(id, Source::Phone(_)) {
-        115.
-    } else {
-        95.
+fn wrapped_lines(text: &str, cols: usize, max: usize) -> usize {
+    if text.trim().is_empty() {
+        return 0;
     }
+    let cols = cols.max(1);
+    text.lines()
+        .map(|l| l.chars().count().max(1).div_ceil(cols))
+        .sum::<usize>()
+        .clamp(1, max)
+}
+fn card_metrics(item: &Notice, expanded: bool, left: f32) -> (f32, f32) {
+    let phone = matches!(item.id, Source::Phone(_));
+    let base = if phone { 115. } else { 95. };
+    if !expanded {
+        return (base, 51.);
+    }
+    let avail = (307. - left).max(120.);
+    let title_cols = (avail / 7.8).floor() as usize;
+    let body_cols = (avail / 6.7).floor() as usize;
+    let title_lines = wrapped_lines(&item.title, title_cols, 4).max(1);
+    let body_lines = wrapped_lines(&item.body, body_cols, 14);
+    let body_y = 29. + title_lines as f32 * 19. + 4.;
+    let body_h = body_lines as f32 * 17.;
+    let footer = if phone { 30. } else { 14. };
+    ((body_y + body_h + footer).clamp(base, 340.), body_y)
 }
 struct NoticeLayout {
     groups: Vec<Vec<usize>>,
@@ -1171,7 +1190,13 @@ impl NoticeLayout {
             }
             let expanded = r.expanded.contains(&items[group[0]].app);
             for &i in group.iter().take(if expanded { group.len() } else { 1 }) {
-                content += card_height(items[i].id) + GAP;
+                let left = if matches!(items[i].id, Source::Phone(_)) {
+                    56.
+                } else {
+                    13.
+                };
+                let (h, _) = card_metrics(&items[i], r.expanded_cards.contains(&items[i].id), left);
+                content += h + GAP;
             }
         }
         Self {
@@ -1244,6 +1269,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.shell.right.dismiss(&ids);
                 s.shell.right.expanded.clear();
+                s.shell.right.expanded_cards.clear();
                 s.fit_notifications();
                 s.poll_motion(tx);
             }),
@@ -1371,17 +1397,39 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
             } else {
                 item.time.clone()
             };
-            let height = card_height(id);
             let left = if phone && phone_icon.is_some() {
                 56.
             } else {
                 13.
             };
+            let card_expanded = r.expanded_cards.contains(&id);
+            let (height, body_y) = card_metrics(item, card_expanded, left);
             let (card_dx, card_opacity) = r.notice_offset(id);
             let (dx, opacity) = if group_dx > 0. {
                 (group_dx, group_opacity)
             } else {
                 (card_dx, card_opacity)
+            };
+            let notice_click = item.clone();
+            let mut title_el = label(&item.title, 14., 620., t.fg)
+                .w(307. - left)
+                .absolute(left, 29.);
+            title_el = if card_expanded {
+                title_el.wrap_anywhere().max_lines(4)
+            } else {
+                title_el.truncate()
+            };
+            let mut body_el = label(&item.body, 12.5, 440., t.muted)
+                .w(307. - left)
+                .max_lines(if card_expanded { 14 } else { 2 })
+                .absolute(left, body_y);
+            if card_expanded {
+                body_el = body_el.wrap_anywhere();
+            }
+            let expand_label = if card_expanded {
+                "Collapse notification"
+            } else {
+                "Expand notification"
             };
             let mut card = el()
                 .key(format!("notice-{id:?}"))
@@ -1392,6 +1440,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                 .frame_motion(rune::Curve::tween(0.16, rune::Easing::EASE_OUT))
                 .radius(7.)
                 .fill(t.field.alpha(0.74))
+                .hover_fill(t.hot.alpha(0.65))
                 .border(1. / t.scale, t.fg.alpha(0.11))
                 .child(
                     label(stamp, 11., 450., t.muted)
@@ -1399,19 +1448,8 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                         .truncate()
                         .absolute(13., 8.),
                 )
-                .child(glyph('\u{e70d}', 10., t.muted).absolute(266., 11.))
-                .child(
-                    label(&item.title, 14., 620., t.fg)
-                        .w(307. - left)
-                        .truncate()
-                        .absolute(left, 29.),
-                )
-                .child(
-                    label(&item.body, 12.5, 440., t.muted)
-                        .w(307. - left)
-                        .max_lines(2)
-                        .absolute(left, 51.),
-                )
+                .child(title_el)
+                .child(body_el)
                 .on_hover_change(move |s: &mut State, on, _| {
                     if on {
                         s.shell.right.hover = Some(id)
@@ -1428,34 +1466,66 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                             .pixels(im),
                     );
                 }
-                card = card.child(label("via Phone Link", 11., 450., t.muted).absolute(left, 90.))
+                card = card
+                    .child(label("via Phone Link", 11., 450., t.muted).absolute(left, height - 25.))
             }
-            card = card.child(
-                btn(format!("dismiss-{i}"), "Dismiss notification", t)
-                    .size(26., 26.)
-                    .absolute(287., 3.)
-                    .radius(4.)
-                    .child(glyph(
-                        '\u{e711}',
-                        11.,
-                        if r.hover == Some(id) {
-                            t.fg
-                        } else {
-                            t.fg.alpha(0.)
-                        },
-                    ))
+            card = card
+                .child(
+                    tip(
+                        s,
+                        btn(format!("expand-card-{i}"), expand_label, t)
+                            .size(26., 26.)
+                            .absolute(258., 3.)
+                            .radius(4.)
+                            .child(glyph(
+                                if card_expanded {
+                                    '\u{e70e}'
+                                } else {
+                                    '\u{e70d}'
+                                },
+                                10.,
+                                t.muted,
+                            )),
+                        expand_label,
+                    )
                     .on_press(move |s: &mut State| {
-                        s.shell.right.dismiss(&[id]);
+                        s.shell.right.toggle_card(id);
                         s.fit_notifications()
                     }),
-            );
+                )
+                .child(
+                    btn(format!("dismiss-{i}"), "Dismiss notification", t)
+                        .size(26., 26.)
+                        .absolute(287., 3.)
+                        .radius(4.)
+                        .child(glyph(
+                            '\u{e711}',
+                            11.,
+                            if r.hover == Some(id) {
+                                t.fg
+                            } else {
+                                t.fg.alpha(0.)
+                            },
+                        ))
+                        .on_press(move |s: &mut State| {
+                            s.shell.right.dismiss(&[id]);
+                            s.fit_notifications()
+                        }),
+                );
             // Capture on the stationary row. The moving card can leave
             // its clip entirely without changing the drag origin.
             list = list.child(
                 el().key(format!("notice-row-{id:?}"))
+                    .role("button")
+                    .label(format!("{}: {}", item.app, item.title))
                     .size(NOTICE_WIDTH, height)
                     .min_h(height)
                     .clip_rounded(0.)
+                    .on_press(move |s: &mut State| {
+                        if !s.shell.right.consume_notice_click_suppress() {
+                            s.activate_notice(&notice_click);
+                        }
+                    })
                     .on_drag(move |s: &mut State, d, tx| {
                         let r = &mut s.shell.right;
                         if !d.cancelled()

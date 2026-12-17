@@ -537,6 +537,35 @@ extern "C" int fm_launch(int kind,const wchar_t* value,const wchar_t* expected) 
     return execute(kind,path);
 }catch(...){return 0;}
 
+extern "C" int fm_launch_aumid(const wchar_t* value) noexcept try{
+    if(!value || !*value)return 0;
+    Apartment com;
+    if(FAILED(com.hr))return 0;
+    wstring id=value;
+    if(id.find(L"..")!=wstring::npos || id.find(L'"')!=wstring::npos)return 0;
+    if(shell_app(id))return open_literal((known(FOLDERID_Windows)+L"\\explorer.exe").c_str());
+    if(package(id)){
+        ComPtr<IApplicationActivationManager> manager;
+        if(SUCCEEDED(CoCreateInstance(CLSID_ApplicationActivationManager,nullptr,CLSCTX_LOCAL_SERVER,IID_PPV_ARGS(&manager)))){
+            DWORD pid=0;
+            if(SUCCEEDED(manager->ActivateApplication(id.c_str(),nullptr,AO_NONE,&pid)))return 1;
+        }
+    }
+    wstring parse=L"shell:AppsFolder\\"+id;
+    ComPtr<IShellItem> item;
+    if(FAILED(SHCreateItemFromParsingName(parse.c_str(),nullptr,IID_PPV_ARGS(&item))))return 0;
+    PIDLIST_ABSOLUTE pidl=nullptr;
+    if(FAILED(SHGetIDListFromObject(item.Get(),&pidl)))return 0;
+    SHELLEXECUTEINFOW se{sizeof(se)};
+    se.fMask=SEE_MASK_IDLIST|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
+    se.lpVerb=L"open";
+    se.lpIDList=pidl;
+    se.nShow=SW_SHOWNORMAL;
+    bool ok=ShellExecuteExW(&se)!=FALSE;
+    CoTaskMemFree(pidl);
+    return ok;
+}catch(...){return 0;}
+
 // Verification uses an isolated shortcut to this same GUI-subsystem executable.
 // No installed application, real Start directory or terminal window is touched.
 extern "C" int fm_probe(const wchar_t* folder) noexcept try{

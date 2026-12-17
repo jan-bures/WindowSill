@@ -156,8 +156,12 @@ pub struct Right {
     pub hover: Option<Source>,
     pub hover_group: Option<String>,
     pub(super) notice_drag: Option<NoticeDrag>,
+    suppress_notice_click: Option<Instant>,
     pub expanded: HashSet<String>,
+    pub expanded_cards: HashSet<Source>,
     pub scrollbar: ui::scrollbar::Overlay,
+    #[cfg(test)]
+    pub last_notice_launch: Option<String>,
     pub seconds: u16,
     toasts: Vec<Notice>,
     hidden: HashSet<u64>,
@@ -257,14 +261,19 @@ impl Right {
             w.tray(item.clone())
         }
     }
+    fn phone_notice_id(item: &phone_card::RecentItem) -> Option<u64> {
+        let p = item.preview.as_ref()?;
+        let mut hash = DefaultHasher::new();
+        // Phone Link refreshes relative times and counters independently of content.
+        (&item.url, &item.title, &p.heading, &p.body).hash(&mut hash);
+        Some(hash.finish())
+    }
     fn merged(&self, card: Option<&phone_card::PhoneCard>) -> Vec<Notice> {
         let mut list = self.toasts.clone();
         for item in card.into_iter().flat_map(|c| &c.recent) {
-            let Some(p) = &item.preview else { continue };
-            let mut hash = DefaultHasher::new();
-            // Phone Link refreshes relative times and counters independently of content.
-            (&item.url, &item.title, &p.heading, &p.body).hash(&mut hash);
-            let id = hash.finish();
+            let (Some(p), Some(id)) = (&item.preview, Self::phone_notice_id(item)) else {
+                continue;
+            };
             if !self.hidden.contains(&id) && !list.iter().any(|n| n.id == Source::Phone(id)) {
                 list.push(Notice {
                     id: Source::Phone(id),
@@ -313,12 +322,24 @@ impl Right {
         }
     }
     pub fn finish_notice_drag(&mut self, id: Source) {
-        if let Some(NoticeDrag::Swipe(key, dx)) = self.notice_drag.take()
+        let drag = self.notice_drag.take();
+        if drag.is_some() {
+            self.suppress_notice_click = Some(Instant::now());
+        }
+        if let Some(NoticeDrag::Swipe(key, dx)) = drag
             && key == id
             && dx >= NOTICE_WIDTH * 0.35
         {
             self.dismiss(&[id]);
         }
+    }
+    pub fn consume_notice_click_suppress(&mut self) -> bool {
+        if self.notice_drag.is_some() {
+            return true;
+        }
+        self.suppress_notice_click
+            .take()
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(160))
     }
     pub fn drag_group(&mut self, app: &str, dx: f32, dy: f32) -> Option<f32> {
         if self.notice_drag.is_none() {
@@ -358,6 +379,9 @@ impl Right {
             }
         }
         self.toasts.retain(|t| !ids.contains(&t.id));
+        for id in ids {
+            self.expanded_cards.remove(id);
+        }
         self.hover = None;
         self.hover_group = None;
         if let Some(w) = &self.worker
@@ -369,6 +393,11 @@ impl Right {
     pub fn toggle_group(&mut self, app: &str) {
         if !self.expanded.remove(app) {
             self.expanded.insert(app.to_owned());
+        }
+    }
+    pub fn toggle_card(&mut self, id: Source) {
+        if !self.expanded_cards.remove(&id) {
+            self.expanded_cards.insert(id);
         }
     }
     pub fn grouped(items: &[Notice]) -> Vec<Vec<usize>> {
@@ -738,6 +767,149 @@ impl State {
         }
         self.shell.right.merged(self.phone.card.as_deref())
     }
+    fn match_notice_app(&self, notice: &Notice) -> Option<usize> {
+        if !notice.aumid.is_empty()
+            && let Some(i) = self.apps.iter().position(|a| {
+                a.aumid
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&notice.aumid))
+                    || (a.source.kind == 2
+                        && a.source
+                            .identity
+                            .split('\n')
+                            .next()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(&notice.aumid)))
+            })
+        {
+            return Some(i);
+        }
+        if !notice.app.is_empty() {
+            return self
+                .apps
+                .iter()
+                .position(|a| app_matches_notice(&a.source.name, &notice.app));
+        }
+        None
+    }
+    fn match_notice_window(&self, notice: &Notice, app_idx: Option<usize>) -> Option<Window> {
+        let pick = |iter: Vec<&Window>| -> Option<Window> {
+            iter.iter()
+                .find(|w| !w.is_minimized)
+                .or_else(|| iter.first())
+                .map(|w| (*w).clone())
+        };
+        if !notice.aumid.is_empty() {
+            let direct: Vec<&Window> = self
+                .shell
+                .windows
+                .iter()
+                .filter(|w| {
+                    w.aumid
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&notice.aumid))
+                })
+                .collect();
+            if let Some(w) = pick(direct) {
+                return Some(w);
+            }
+        }
+        if let Some(app) = app_idx.and_then(|i| self.apps.get(i)) {
+            let target = app.source.identity.split('\n').next().unwrap_or_default();
+            let by_app: Vec<&Window> = self
+                .shell
+                .windows
+                .iter()
+                .filter(|w| {
+                    let aumid_match = w.aumid.as_deref().is_some_and(|wid| {
+                        app.aumid
+                            .as_deref()
+                            .is_some_and(|aid| wid.eq_ignore_ascii_case(aid))
+                            || (app.source.kind == 2 && wid.eq_ignore_ascii_case(target))
+                    });
+                    let exe_match = !target.is_empty()
+                        && !w.exe_path.is_empty()
+                        && (w.exe_path.eq_ignore_ascii_case(target)
+                            || (target.to_ascii_lowercase().ends_with(".exe")
+                                && exe_stem(target).eq_ignore_ascii_case(exe_stem(&w.exe_path))));
+                    aumid_match || exe_match
+                })
+                .collect();
+            if let Some(w) = pick(by_app) {
+                return Some(w);
+            }
+        }
+        if !notice.app.is_empty() {
+            let by_name: Vec<&Window> = self
+                .shell
+                .windows
+                .iter()
+                .filter(|w| {
+                    app_matches_notice(exe_stem(&w.exe_path), &notice.app)
+                        || app_matches_notice(&w.title, &notice.app)
+                })
+                .collect();
+            if let Some(w) = pick(by_name) {
+                return Some(w);
+            }
+        }
+        None
+    }
+    pub fn activate_notice(&mut self, notice: &Notice) {
+        if self.live.locked {
+            return;
+        }
+        self.shell.right.dismiss(&[notice.id]);
+        self.shell.dismiss();
+        match notice.id {
+            Source::Phone(hash) => {
+                let link = self
+                    .phone
+                    .card
+                    .as_ref()
+                    .and_then(|c| {
+                        c.recent
+                            .iter()
+                            .position(|item| Right::phone_notice_id(item) == Some(hash))
+                    })
+                    .map_or(phone_card::Link::Hero, phone_card::Link::Recent);
+                self.open_phone(link);
+            }
+            Source::Toast(_) => {
+                let app_idx = self.match_notice_app(notice);
+                if let Some(w) = self.match_notice_window(notice, app_idx) {
+                    self.window_action(&w, 0);
+                    return;
+                }
+                if let Some(app) = app_idx.and_then(|i| self.apps.get(i)) {
+                    #[cfg(test)]
+                    {
+                        self.shell.right.last_notice_launch = Some(app.source.name.clone());
+                    }
+                    if self.interactive
+                        && self.shell.enabled
+                        && !self.private_test
+                        && !cfg!(test)
+                        && let Some(w) = &self.workers
+                    {
+                        let _ = w.launch.send(Target::App(app.source.clone()));
+                    }
+                    return;
+                }
+                if !notice.aumid.is_empty() {
+                    #[cfg(test)]
+                    {
+                        self.shell.right.last_notice_launch = Some(notice.aumid.clone());
+                    }
+                    if self.interactive && self.shell.enabled && !self.private_test && !cfg!(test) {
+                        let aumid = notice.aumid.clone();
+                        std::thread::spawn(move || {
+                            let _ = windows::launch_aumid(&aumid);
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1015,5 +1187,198 @@ mod tests {
         r.choose(true, "cs");
         assert!(r.controls.layouts[1].selected && !r.controls.layouts[0].selected);
         assert!(r.worker.is_none());
+    }
+    #[test]
+    fn activating_notifications_focuses_windows_launches_apps_and_opens_phone() {
+        let mut s = State::new(Prefs::default(), true);
+        s.shell.popup = Some(Popup::new(Surface::Notifications, 1, String::new()));
+        s.shell.windows.push(Window {
+            hwnd: 101,
+            pid: 10,
+            monitor_id: 1,
+            title: "Discord".into(),
+            exe_path: r"C:\Users\u\AppData\Local\Discord\Discord.exe".into(),
+            aumid: Some("com.squirrel.Discord.Discord".into()),
+            is_minimized: true,
+            ..Default::default()
+        });
+        s.shell.windows.push(Window {
+            hwnd: 102,
+            pid: 10,
+            monitor_id: 1,
+            title: "Discord - General".into(),
+            exe_path: r"C:\Users\u\AppData\Local\Discord\Discord.exe".into(),
+            aumid: Some("com.squirrel.Discord.Discord".into()),
+            is_minimized: false,
+            ..Default::default()
+        });
+        s.apps.push(catalog::App::new(windows::Entry {
+            aliases: vec![],
+            kind: 2,
+            name: "Outlook (new)".into(),
+            path: "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows".into(),
+            identity: "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"
+                .into(),
+        }));
+        let running = Notice {
+            id: Source::Toast(1),
+            app: "Discord".into(),
+            aumid: "com.squirrel.Discord.Discord".into(),
+            title: "New message".into(),
+            body: "Hello".into(),
+            epoch: 0,
+            time: "Now".into(),
+        };
+        let catalog_only = Notice {
+            id: Source::Toast(2),
+            app: "Outlook".into(),
+            aumid: "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows".into(),
+            title: "Mail".into(),
+            body: "Subject".into(),
+            epoch: 0,
+            time: "Now".into(),
+        };
+        let aumid_only = Notice {
+            id: Source::Toast(3),
+            app: "Unknown App".into(),
+            aumid: "Contoso.App_12345!App".into(),
+            title: "Alert".into(),
+            body: "Body".into(),
+            epoch: 0,
+            time: "Now".into(),
+        };
+        s.shell.right.toasts = vec![running.clone(), catalog_only.clone(), aumid_only.clone()];
+        s.shell.right.toggle_card(running.id);
+        assert!(s.shell.right.expanded_cards.contains(&running.id));
+
+        // Running window match prefers non-minimized window 102, dismisses toast, closes popup.
+        s.activate_notice(&running);
+        assert_eq!(s.shell.last_window_action, Some((102, 0)));
+        assert!(s.shell.popup.is_none());
+        assert!(!s.shell.right.toasts.iter().any(|n| n.id == running.id));
+        assert!(!s.shell.right.expanded_cards.contains(&running.id));
+
+        // Catalog app fallback when no window is running.
+        s.shell.last_window_action = None;
+        s.shell.right.last_notice_launch = None;
+        s.activate_notice(&catalog_only);
+        assert_eq!(s.shell.last_window_action, None);
+        assert_eq!(
+            s.shell.right.last_notice_launch.as_deref(),
+            Some("Outlook (new)")
+        );
+        assert!(!s.shell.right.toasts.iter().any(|n| n.id == catalog_only.id));
+
+        // AUMID fallback when neither running window nor catalog app exists.
+        s.shell.right.last_notice_launch = None;
+        s.activate_notice(&aumid_only);
+        assert_eq!(
+            s.shell.right.last_notice_launch.as_deref(),
+            Some("Contoso.App_12345!App")
+        );
+        assert!(s.shell.right.toasts.is_empty());
+
+        // Phone Link notification dismisses and hides from merged feed.
+        let card = phone_card::synthetic();
+        s.phone.card = Some(std::sync::Arc::new(card));
+        let phone_notice = s
+            .notices()
+            .into_iter()
+            .find(|n| matches!(n.id, Source::Phone(_)))
+            .expect("synthetic phone notice");
+        s.activate_notice(&phone_notice);
+        assert!(!s.notices().iter().any(|n| n.id == phone_notice.id));
+    }
+    #[test]
+    fn notification_card_click_expand_dismiss_and_swipe_work_cleanly() {
+        let setup = |toasts: Vec<Notice>| {
+            let mut s = State::new(Prefs::default(), true);
+            s.shell.popup = Some(Popup::new(Surface::Notifications, 1, String::new()));
+            s.shell.windows.push(Window {
+                hwnd: 55,
+                pid: 5,
+                monitor_id: 1,
+                title: "Outlook".into(),
+                exe_path: r"C:\Apps\olk.exe".into(),
+                aumid: Some("Microsoft.Outlook!App".into()),
+                ..Default::default()
+            });
+            s.shell.right.toasts = toasts;
+            let mut rt = rune::AppSpec::new(
+                "Test",
+                (348., 420.),
+                || State::new(Prefs::default(), true),
+                crate::ui::taskbar::flyout,
+            )
+            .with_state(s)
+            .headless_runtime((348., 420.), rune::Env::new(false, 1.));
+            rt.frame(0.);
+            rt
+        };
+        let make = |id: u32| {
+            Notice {
+            id: Source::Toast(id),
+            app: "Outlook".into(),
+            aumid: "Microsoft.Outlook!App".into(),
+            title: "Quarterly roadmap review and architecture handoff notes".into(),
+            body: "Line one of a longer notification body that should expand cleanly when toggled by the chevron button in the top right corner.".into(),
+            time: "10:15".into(),
+            epoch: 0,
+        }
+        };
+
+        // 1. Clicking chevron expands card without activating/dismissing.
+        let mut rt = setup(vec![make(1)]);
+        rt.click("expand-card-0");
+        rt.frame(0.032);
+        assert!(
+            rt.state
+                .shell
+                .right
+                .expanded_cards
+                .contains(&Source::Toast(1))
+        );
+        assert_eq!(rt.state.shell.last_window_action, None);
+        assert_eq!(rt.state.shell.right.toasts.len(), 1);
+
+        // 2. Clicking card body activates the matching window, dismisses toast, and closes popup.
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("notice-Toast(1)"))
+            .expect("notice card");
+        let (cx, cy) = (card.rect[0] + 80., card.rect[1] + 50.);
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.064);
+        assert_eq!(rt.state.shell.last_window_action, Some((55, 0)));
+        assert!(rt.state.shell.right.toasts.is_empty());
+        assert!(rt.state.shell.popup.is_none());
+
+        // 3. Clicking dismiss button dismisses without activating the window.
+        let mut rt = setup(vec![make(2)]);
+        rt.click("dismiss-0");
+        rt.frame(0.032);
+        assert_eq!(rt.state.shell.last_window_action, None);
+        assert!(rt.state.shell.right.toasts.is_empty());
+
+        // 4. Swiping right across the card dismisses without activating the window.
+        let mut rt = setup(vec![make(3)]);
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("notice-Toast(3)"))
+            .expect("notice card");
+        let (sx, sy) = (card.rect[0] + 40., card.rect[1] + 50.);
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.frame(0.048);
+        rt.pointer_move(sx + 160., sy);
+        rt.frame(0.080);
+        rt.pointer_up(sx + 160., sy);
+        rt.frame(0.112);
+        assert_eq!(rt.state.shell.last_window_action, None);
+        assert!(rt.state.shell.right.toasts.is_empty());
     }
 }
