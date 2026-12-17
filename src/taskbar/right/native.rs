@@ -675,7 +675,7 @@ impl Workers {
             notices: NoticeFeed::spawn(wake),
             icons: {
                 let mut cache = IconScanCache::default();
-                Feed::spawn(wake, 6, move |batch| scan(batch, &mut cache))
+                Feed::spawn(wake, 3, move |batch| scan(batch, &mut cache))
             },
         }
     }

@@ -398,16 +398,22 @@ extern "C" void tb_taskbar_badges(BadgeEmit emit, void *ctx) noexcept {
         if (!seen.insert(appid).second)
           continue;
         auto help = property(btn.Get(), UIA_HelpTextPropertyId);
-        if (help.empty())
-          continue;
-        bool has_overlay = false;
+        bool has_badge = false;
+        std::wstring badge_text;
         ComPtr<IUIAutomationElement> child;
         if (SUCCEEDED(raw->GetFirstChildElement(btn.Get(), &child))) {
           while (child) {
-            if (property(child.Get(), UIA_AutomationIdPropertyId) ==
-                L"OverlayIcon") {
-              has_overlay = true;
-              break;
+            auto cid = property(child.Get(), UIA_AutomationIdPropertyId);
+            auto cls = property(child.Get(), UIA_ClassNamePropertyId);
+            if (cid == L"OverlayIcon" ||
+                cid.find(L"Badge") != std::wstring::npos ||
+                cls == L"TextBlock") {
+              has_badge = true;
+              if (cls == L"TextBlock" && badge_text.empty()) {
+                auto name = property(child.Get(), UIA_NamePropertyId);
+                if (!name.empty())
+                  badge_text = std::move(name);
+              }
             }
             ComPtr<IUIAutomationElement> next;
             if (FAILED(raw->GetNextSiblingElement(child.Get(), &next)))
@@ -415,8 +421,11 @@ extern "C" void tb_taskbar_badges(BadgeEmit emit, void *ctx) noexcept {
             child = next;
           }
         }
-        if (has_overlay)
-          emit(ctx, appid.c_str(), help.c_str());
+        if (has_badge) {
+          const auto &text = !help.empty() ? help : badge_text;
+          if (!text.empty())
+            emit(ctx, appid.c_str(), text.c_str());
+        }
       }
       if (!seen.empty())
         break;

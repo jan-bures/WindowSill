@@ -315,17 +315,31 @@ fn home(s: &State, t: Theme, w: f32, height: f32, reduced: bool) -> El {
         content = content.child(tiles::canvas(s, t, w, reduced))
     }
     if !s.prefs.recovery.is_empty() {
+        let count = s.prefs.recovery.len();
+        let text = if count == 1 {
+            "1 unavailable pin saved for recovery".to_owned()
+        } else {
+            format!("{count} unavailable pins saved for recovery")
+        };
         content = content.child(
-            label(
-                format!(
-                    "{} unavailable pins saved for recovery",
-                    s.prefs.recovery.len()
+            row()
+                .w(w)
+                .center_y()
+                .gap(8.)
+                .child(label(text, 13., 400., t.muted).role("status"))
+                .child(
+                    btn("clear-recovery", "Clear unavailable pins", t)
+                        .h(24.)
+                        .pl(8.)
+                        .pr(8.)
+                        .radius(4.)
+                        .child(label("Clear", 12., 500., t.accent))
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let mut next = s.prefs.board.clone();
+                            next.recovery.clear();
+                            s.commit(next, "Cleared unavailable pins", tx);
+                        }),
                 ),
-                13.,
-                400.,
-                t.muted,
-            )
-            .role("status"),
         );
     }
     if !recent.is_empty() {

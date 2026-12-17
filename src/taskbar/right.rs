@@ -634,22 +634,6 @@ impl State {
         }
         best
     }
-    fn count_notices(&self, appids: &[&str], app_name: &str) -> u32 {
-        self.notices()
-            .iter()
-            .filter(|n| {
-                if !n.aumid.is_empty() {
-                    appids
-                        .iter()
-                        .any(|id| !id.is_empty() && id.eq_ignore_ascii_case(&n.aumid))
-                        || app_matches_notice(app_name, &n.app)
-                } else {
-                    app_matches_notice(app_name, &n.app)
-                }
-            })
-            .count()
-            .min(u32::MAX as usize) as u32
-    }
     pub fn app_badge_for_app(&self, app: &catalog::App) -> Option<attention::Mark> {
         if self.live.locked {
             return None;
@@ -686,12 +670,7 @@ impl State {
                 }
             }
         }
-        let shell_mark = self.lookup_shell_badge(&appids, &exes);
-        let notices = self.count_notices(&appids, &app.source.name);
-        combine_marks(
-            shell_mark,
-            (notices > 0).then_some(attention::Mark::Count(notices)),
-        )
+        self.lookup_shell_badge(&appids, &exes)
     }
     pub fn app_badge_for_group(&self, g: &Group) -> Option<attention::Mark> {
         if self.live.locked {
@@ -699,11 +678,9 @@ impl State {
         }
         let mut appids: Vec<&str> = Vec::new();
         let mut exes: Vec<&str> = Vec::new();
-        let mut name = g.name(self);
         if let Some(i) = g.app
             && let Some(app) = self.apps.get(i)
         {
-            name = app.source.name.clone();
             let target = app.source.identity.split('\n').next().unwrap_or_default();
             if let Some(id) = app.aumid.as_deref() {
                 appids.push(id);
@@ -727,19 +704,7 @@ impl State {
                 exes.push(&w.exe_path);
             }
         }
-        let shell_mark = self.lookup_shell_badge(&appids, &exes);
-        let notices = self.count_notices(&appids, &name);
-        combine_marks(
-            shell_mark,
-            (notices > 0).then_some(attention::Mark::Count(notices)),
-        )
-    }
-    #[cfg(test)]
-    pub fn app_notice_count(&self, app_name: &str) -> u32 {
-        if self.live.locked || app_name.trim().is_empty() {
-            return 0;
-        }
-        self.count_notices(&[], app_name)
+        self.lookup_shell_badge(&appids, &exes)
     }
     pub fn today(&self) -> Day {
         let [_, _, d, m, y] = self.shell.clock;
@@ -1147,6 +1112,20 @@ mod tests {
             pinned: true,
         };
         assert_eq!(s.app_badge_for_group(&group), Some(Mark::Dot));
+        // Clearing Explorer's canonical badges must immediately clear taskbar and tile badges,
+        // even if Action Center toasts or Phone Link recent notifications still exist.
+        s.shell.right.app_badges.clear();
+        s.shell.right.toasts.push(Notice {
+            id: Source::Toast(1),
+            app: "Discord".into(),
+            aumid: "com.squirrel.Discord.Discord".into(),
+            title: "Old toast".into(),
+            body: "Already read in app".into(),
+            epoch: 0,
+            time: "10:00".into(),
+        });
+        assert_eq!(s.app_badge_for_app(&discord), None);
+        assert_eq!(s.app_badge_for_group(&group), None);
     }
     #[test]
     fn app_notice_matching_handles_channel_and_microsoft_prefixes() {
@@ -1156,13 +1135,6 @@ mod tests {
         assert!(app_matches_notice("Discord", "discord"));
         assert!(!app_matches_notice("Visual Studio Code", "T3 Code"));
         assert!(!app_matches_notice("", "Outlook"));
-        let mut s = State::new(Prefs::default(), true);
-        s.shell.right = Right::fixture();
-        assert_eq!(s.app_notice_count("Outlook (new)"), 1);
-        assert_eq!(s.app_notice_count("OneDrive"), 1);
-        assert_eq!(s.app_notice_count("Discord"), 0);
-        s.live.locked = true;
-        assert_eq!(s.app_notice_count("Outlook (new)"), 0);
     }
     #[test]
     fn controls_clamp_and_reject_missing_destinations() {
