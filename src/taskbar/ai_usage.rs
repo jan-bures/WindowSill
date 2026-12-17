@@ -190,6 +190,7 @@ fn parse(bytes: &[u8], today: [u16; 5]) -> Option<Vec<Provider>> {
             "antigravity" => "Antigravity",
             "opencode-go" | "opencode_go" | "opencode go" | "opencode" => "OpenCode Go",
             "devin" => "Devin",
+            "grok" | "grok-build" | "grok_build" | "grok build" | "xai" => "Grok Build",
             _ => {
                 providers.push(Provider {
                     name: id.to_owned(),
@@ -556,6 +557,14 @@ mod tests {
         // Devin: Monthly only
         assert_eq!(u.providers[3].longest_window_index(), Some(0));
         assert_eq!(u.providers[3].concentric_order(), vec![0]);
+        // Grok Build alias parses cleanly
+        let grok = parse(
+            br#"[{"provider":"grok-build","status":"known","windows":[{"window":"weekly","used_percent":45.135,"remaining_seconds":114975,"reset_local":"2026-12-18T17:44:40+01:00"}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(grok[0].name, "Grok Build");
+        assert_eq!(grok[0].windows[0].name, "Weekly");
+        assert_eq!(grok[0].windows[0].used, 45);
     }
 }
 

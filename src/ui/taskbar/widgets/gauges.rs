@@ -8,6 +8,7 @@ enum Mark {
     Prism,
     Go,
     Devin,
+    Grok,
     Generic,
 }
 fn mark(name: &str) -> Mark {
@@ -17,6 +18,7 @@ fn mark(name: &str) -> Mark {
         "Antigravity" => Mark::Prism,
         "OpenCode Go" => Mark::Go,
         "Devin" => Mark::Devin,
+        "Grok Build" | "Grok" => Mark::Grok,
         _ => Mark::Generic,
     }
 }
@@ -42,6 +44,7 @@ fn logo(mark: Mark, dark: bool) -> Option<&'static image::RgbaImage> {
         Mark::Go if dark => png!("opencode_dark"),
         Mark::Go => png!("opencode_light"),
         Mark::Devin => png!("devin"),
+        Mark::Grok => png!("grok"),
         Mark::Generic => return None,
     })
 }
@@ -133,11 +136,8 @@ fn raster((mark, count, rings, dark, n): Key) -> Vec<u8> {
     let inner_bound = layout.last().map_or(2.0, |&(r, half_w)| r - half_w);
     let px = 2. / n as f32;
     let src = logo(mark, dark);
-    let tint = matches!(mark, Mark::Codex | Mark::Devin | Mark::Generic).then_some(if dark {
-        0xf5f5f5
-    } else {
-        0x1a1a1a
-    });
+    let tint = matches!(mark, Mark::Codex | Mark::Devin | Mark::Grok | Mark::Generic)
+        .then_some(if dark { 0xf5f5f5 } else { 0x1a1a1a });
     let track_rgb = if dark { 0xf5f5f5 } else { 0x1a1a1a };
     let track_alpha = if dark { 52. } else { 36. };
     for y in 0..n {
@@ -225,7 +225,14 @@ pub(super) fn icon(name: &str, rings: &[(u32, bool)], dark: bool, size: f32, sca
 #[test]
 fn deterministic_antialiased_rings_and_distinct_icons() {
     let mut seen = std::collections::HashSet::new();
-    for name in ["Claude", "Codex", "Antigravity", "OpenCode Go", "Devin"] {
+    for name in [
+        "Claude",
+        "Codex",
+        "Antigravity",
+        "OpenCode Go",
+        "Devin",
+        "Grok Build",
+    ] {
         let key = (
             mark(name),
             1,
@@ -286,6 +293,7 @@ fn official_sources_and_theme_colors() {
         Mark::Prism,
         Mark::Go,
         Mark::Devin,
+        Mark::Grok,
     ] {
         let mut themes = vec![];
         for dark in [false, true] {
@@ -294,7 +302,7 @@ fn official_sources_and_theme_colors() {
             assert!(std::ptr::eq(src, logo(m, dark).unwrap()));
             let pixels = raster((m, 0, [(0, false); 3], dark, 31));
             assert!(pixels.chunks_exact(4).any(|p| (1..255).contains(&p[3])));
-            if matches!(m, Mark::Codex | Mark::Devin) {
+            if matches!(m, Mark::Codex | Mark::Devin | Mark::Grok) {
                 let ink = if dark { [245; 3] } else { [26; 3] };
                 assert!(
                     pixels
