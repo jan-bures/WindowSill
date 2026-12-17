@@ -26,6 +26,13 @@ unsafe extern "C" {
     fn fm_icon(kind: i32, path: *const u16, rgba: *mut u8, cap: i32, advertised: *mut i32) -> i32;
     fn fm_launch(kind: i32, path: *const u16, expected: *const u16) -> i32;
     fn fm_launch_aumid(value: *const u16) -> i32;
+    fn fm_aumid_info(
+        value: *const u16,
+        name: *mut u16,
+        name_cap: i32,
+        rgba: *mut u8,
+        cap: i32,
+    ) -> i32;
     fn fm_search(terms: *const u16, emit: Emit, ctx: *mut c_void) -> i32;
     fn fm_open(path: *const u16, mode: i32) -> i32;
 }
@@ -126,6 +133,49 @@ pub fn launch_aumid(aumid: &str) -> bool {
         return false;
     }
     unsafe { fm_launch_aumid(wide(aumid).as_ptr()) == 1 }
+}
+pub fn aumid_info(aumid: &str) -> (Option<String>, Option<Bitmap>) {
+    if cfg!(test) || aumid.is_empty() || aumid.contains('\0') {
+        return (None, None);
+    }
+    let mut name_buf = vec![0u16; 256];
+    let mut rgba = vec![0u8; 256 * 256 * 4];
+    let packed = unsafe {
+        fm_aumid_info(
+            wide(aumid).as_ptr(),
+            name_buf.as_mut_ptr(),
+            name_buf.len() as i32,
+            rgba.as_mut_ptr(),
+            rgba.len() as i32,
+        )
+    };
+    if packed == 0 {
+        return (None, None);
+    }
+    let len = name_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(name_buf.len());
+    let name = String::from_utf16_lossy(&name_buf[..len]).trim().to_owned();
+    let name = (!name.is_empty()).then_some(name);
+    let icon = if packed > 0 {
+        let p = packed as u32;
+        let (w, h) = (p >> 16, p & 0xffff);
+        if w > 0 && h > 0 && w <= 256 && h <= 256 {
+            rgba.truncate((w * h * 4) as usize);
+            Some(Bitmap {
+                w,
+                h,
+                rgba,
+                advertised: false,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (name, icon)
 }
 pub fn catalog() -> (Vec<Entry>, [usize; 3], i32) {
     let mut entries = Vec::new();

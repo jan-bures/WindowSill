@@ -1120,3 +1120,70 @@ fn distinct_edge_profile_aumids_stay_separate_like_native_taskbar() {
             && list[1].windows.len() == 2
     );
 }
+
+#[test]
+fn secondary_tile_aumid_can_pin_persist_group_and_display_shell_name() {
+    let tile = "MicrosoftCorporationII.Windows365_8wekyb3d8bbwe!Windows365:da65eb6c-dd06-4892-ba91-67671a6820a5";
+    assert!(shell_aumid(tile));
+    assert!(pinnable_key(tile));
+    for bad in [
+        "",
+        "window:123",
+        "NoBangHere",
+        "!MissingFamily",
+        "MissingApp!",
+        "Pkg!App\\..\\evil",
+        "Pkg!App/bad",
+        "Pkg!App with space",
+        "Pkg!App\"quote",
+    ] {
+        assert!(!shell_aumid(bad), "should reject {bad:?}");
+    }
+
+    let mut prefs = Prefs::default();
+    prefs.taskbar.toggle(tile);
+    assert_eq!(prefs.taskbar.taskbar_pins, vec![tile.to_owned()]);
+    let dir = std::env::temp_dir().join(adapters::store::new_id().unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("state.json");
+    let mut stored = Prefs::load(Some(path.clone()));
+    assert!(stored.prepare_catalog(&[], false));
+    stored.taskbar.toggle(tile);
+    assert!(stored.save());
+    let reloaded = Prefs::load(Some(path));
+    assert_eq!(reloaded.taskbar.taskbar_pins, vec![tile.to_owned()]);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // Live msrdc window with that secondary-tile AUMID attaches to the pinned slot.
+    let w = Window {
+        hwnd: 901,
+        pid: 42,
+        monitor_id: 1,
+        title: "testdevbox".into(),
+        exe_path: r"C:\Program Files\WindowsApps\MicrosoftCorporationII.Windows365_2.0.1750.0_x64__8wekyb3d8bbwe\msrdc\msrdc.exe".into(),
+        aumid: Some(tile.into()),
+        ..Default::default()
+    };
+    let list = groups(&[], &[w.clone()], &reloaded.taskbar, &[], 1);
+    assert_eq!(list.len(), 1);
+    assert!(list[0].pinned && list[0].key == tile && list[0].windows.len() == 1);
+
+    let mut s = State::new(reloaded, true);
+    s.shell
+        .pin_names
+        .insert(tile.to_ascii_lowercase(), "testdevbox".into());
+    assert_eq!(list[0].name(&s), "testdevbox");
+
+    // Dragging an unpinned secondary-tile window into the pinned region pins it.
+    let mut drag_prefs = TaskbarPrefs::default();
+    drag_prefs.toggle(r"C:\Apps\Alpha.exe");
+    let unpinned_list = groups(&[], &[w], &drag_prefs, &[], 1);
+    assert_eq!(unpinned_list.len(), 2);
+    assert!(!unpinned_list[1].pinned);
+    let mut order = Vec::new();
+    reorder(&mut drag_prefs, &mut order, unpinned_list, 1, 0);
+    assert_eq!(
+        drag_prefs.taskbar_pins,
+        vec![tile.to_owned(), r"C:\Apps\Alpha.exe".to_owned()]
+    );
+}

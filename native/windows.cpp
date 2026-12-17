@@ -566,6 +566,44 @@ extern "C" int fm_launch_aumid(const wchar_t* value) noexcept try{
     return ok;
 }catch(...){return 0;}
 
+extern "C" int fm_aumid_info(const wchar_t* value,wchar_t* name,int name_cap,BYTE* rgba,int capacity) noexcept try{
+    if(!value || !*value)return 0;
+    Apartment com;
+    if(FAILED(com.hr))return 0;
+    wstring id=value;
+    if(id.find(L"..")!=wstring::npos || id.find(L'"')!=wstring::npos || id.find(L'/')!=wstring::npos || id.find(L'\\')!=wstring::npos)return 0;
+    wstring parse=L"shell:AppsFolder\\"+id;
+    ComPtr<IShellItem> item;
+    if(FAILED(SHCreateItemFromParsingName(parse.c_str(),nullptr,IID_PPV_ARGS(&item))))return 0;
+    if(name && name_cap>0){
+        wstring label=display(item.Get(),SIGDN_NORMALDISPLAY);
+        wcsncpy_s(name,static_cast<size_t>(name_cap),label.c_str(),_TRUNCATE);
+    }
+    if(!rgba || capacity<=0)return -1;
+    ComPtr<IShellItemImageFactory> factory;
+    if(FAILED(item.As(&factory)))return -1;
+    std::vector<BYTE> best;
+    int chosen=0;
+    for(int edge:{192,64,48}){
+        HBITMAP image=nullptr;
+        if(FAILED(factory->GetImage({edge,edge},SIIGBF_ICONONLY,&image)) &&
+           FAILED(factory->GetImage({edge,edge},SIIGBF_RESIZETOFIT,&image)))continue;
+        int size=bitmap_pixels(image,rgba,capacity);
+        if(!size)continue;
+        int tight=tight_shell(rgba,size);
+        if(tight==size && !chosen)return size;
+        if(tight>chosen){
+            chosen=tight;
+            best.assign(rgba,rgba+4*(tight>>16)*(tight&65535));
+        }
+    }
+    if(chosen){
+        memcpy(rgba,best.data(),best.size());
+        return chosen;
+    }
+    return -1;
+}catch(...){return 0;}
+
 // Verification uses an isolated shortcut to this same GUI-subsystem executable.
 // No installed application, real Start directory or terminal window is touched.
 extern "C" int fm_probe(const wchar_t* folder) noexcept try{

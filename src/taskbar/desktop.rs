@@ -146,6 +146,7 @@ fn window_meta(w: &Window) -> WindowMeta {
 pub enum Update {
     List(Vec<Window>),
     Pin(String, Pixels),
+    PinName(String, String),
 }
 pub struct Tracker {
     pub rx: Receiver<Update>,
@@ -161,9 +162,29 @@ impl Tracker {
                     unsafe { tb_icon(hwnd, pid, path.as_ptr(), data.as_mut_ptr()) }
                         .then(|| Pixels::from_rgba(48, 48, data))
                 };
-                for pin in pins.into_iter().filter(|k| local_exe(k)) {
-                    if let Some(im) = icon(0, 0, &pin) {
-                        let _ = send.send(Update::Pin(pin, im));
+                let mut resolved_aumids = std::collections::HashSet::<String>::new();
+                let mut resolve_aumid = |id: &str| {
+                    if !shell_aumid(id) || !resolved_aumids.insert(id.to_ascii_lowercase()) {
+                        return;
+                    }
+                    let (name, bmp) = windows::aumid_info(id);
+                    if let Some(name) = name {
+                        let _ = send.send(Update::PinName(id.to_owned(), name));
+                    }
+                    if let Some(bmp) = bmp {
+                        let _ = send.send(Update::Pin(
+                            id.to_owned(),
+                            Pixels::from_rgba(bmp.w, bmp.h, bmp.rgba),
+                        ));
+                    }
+                };
+                for pin in pins {
+                    if local_exe(&pin) {
+                        if let Some(im) = icon(0, 0, &pin) {
+                            let _ = send.send(Update::Pin(pin, im));
+                        }
+                    } else if shell_aumid(&pin) {
+                        resolve_aumid(&pin);
                     }
                 }
                 unsafe { tb_hooks(true) };
@@ -180,6 +201,9 @@ impl Tracker {
                                 .entry((w.hwnd, w.pid))
                                 .or_insert_with(|| icon(w.hwnd, w.pid, &w.exe_path))
                                 .clone();
+                            if let Some(id) = w.aumid.as_deref() {
+                                resolve_aumid(id);
+                            }
                         }
                         if send.send(Update::List(list)).is_err() {
                             break;

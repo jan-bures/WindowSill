@@ -479,7 +479,7 @@ impl TaskbarPrefs {
         if let Some(v) = fields.remove("taskbar_pins") {
             for id in v.as_array()? {
                 let key = id.as_str()?;
-                if !board::catalog_key(key) && !local_exe(key) {
+                if !pinnable_key(key) {
                     return None;
                 }
                 if !prefs.taskbar_pins.iter().any(|k| k == key) {
@@ -679,9 +679,13 @@ impl TaskbarPrefs {
         v["pen_ink"] = json!(format!("{:?}", self.pen_ink));
     }
     pub fn toggle(&mut self, key: &str) {
-        if let Some(i) = self.taskbar_pins.iter().position(|k| k == key) {
+        if let Some(i) = self
+            .taskbar_pins
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(key))
+        {
             self.taskbar_pins.remove(i);
-        } else if board::catalog_key(key) || local_exe(key) {
+        } else if pinnable_key(key) {
             self.taskbar_pins.push(key.to_owned())
         }
     }
@@ -692,6 +696,22 @@ pub fn local_exe(p: &str) -> bool {
         && p.to_ascii_lowercase().ends_with(".exe")
         && !p[3..].contains([':', '"', '\0', '/'])
         && !p.split('\\').any(|s| s == "..")
+}
+pub fn shell_aumid(p: &str) -> bool {
+    if p.is_empty() || p.len() > 260 || p.starts_with("window:") || p.contains("..") {
+        return false;
+    }
+    let Some((family, app)) = p.split_once('!') else {
+        return false;
+    };
+    !family.is_empty()
+        && !app.is_empty()
+        && !p
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '/' | '\\'))
+}
+pub fn pinnable_key(key: &str) -> bool {
+    board::catalog_key(key) || local_exe(key) || shell_aumid(key)
 }
 #[derive(Clone, Default)]
 pub struct Window {
@@ -718,6 +738,9 @@ impl Group {
         if let Some(i) = self.app {
             return s.apps[i].source.name.clone();
         }
+        if let Some(name) = s.shell.pin_names.get(&self.key.to_ascii_lowercase()) {
+            return name.clone();
+        }
         let path = self
             .windows
             .first()
@@ -725,13 +748,27 @@ impl Group {
         if path.is_empty() || path.starts_with("window:") {
             return "Application".into();
         }
+        if shell_aumid(path) {
+            return path
+                .split_once('!')
+                .map_or(path, |(_, app)| app.split(':').next().unwrap_or(app))
+                .to_owned();
+        }
         stem(path).to_owned()
     }
     pub fn icon(&self, s: &State, size: f32) -> Option<Pixels> {
         self.app
             .and_then(|i| s.apps[i].icon.as_ref().map(|p| p.at(size)))
             .or_else(|| self.windows.iter().find_map(|w| w.icon.clone()))
-            .or_else(|| s.shell.pin_icons.get(&self.key).cloned())
+            .or_else(|| {
+                s.shell.pin_icons.get(&self.key).cloned().or_else(|| {
+                    s.shell
+                        .pin_icons
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&self.key))
+                        .map(|(_, im)| im.clone())
+                })
+            })
     }
 }
 fn stem(p: &str) -> &str {
@@ -888,7 +925,8 @@ pub fn reorder(
         return;
     }
     let mut item = slots.remove(from);
-    if to < p.taskbar_pins.len() && !item.pinned && (local_exe(&item.key) || item.app.is_some()) {
+    if to < p.taskbar_pins.len() && !item.pinned && (pinnable_key(&item.key) || item.app.is_some())
+    {
         item.pinned = true;
     }
     slots.insert(to, item);

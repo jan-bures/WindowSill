@@ -777,10 +777,12 @@ pub fn popup_size(
                 216.
             } else if p.key.starts_with("module-") {
                 edit::menu_height(s, &p.key)
-            } else if group.is_some() {
+            } else if let Some(g) = group {
+                let can_pin = g.pinned || crate::taskbar::pinnable_key(&g.key);
                 jump_height(p)
                     + if p.jumps.is_empty() { 0. } else { 9. }
-                    + if count > 0 { 148. } else { 80. }
+                    + if count > 0 { 114. } else { 46. }
+                    + if can_pin { 34. } else { 0. }
             } else {
                 250.
             },
@@ -1034,18 +1036,28 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
                 .on_press(move |s: &mut State| s.new_instance(&target)),
         );
         y += 34.;
-        let key = g.key.clone();
-        let (pin, icon) = if g.pinned {
-            ("Unpin from taskbar", '\u{e77a}')
-        } else {
-            ("Pin to taskbar", '\u{e718}')
-        };
-        panel = panel.child(line(pin, icon, y).on_press(move |s: &mut State| {
-            s.prefs.taskbar.toggle(&key);
-            s.shell.dismiss();
-            s.save();
-        }));
-        y += 34.;
+        let can_pin = g.pinned || crate::taskbar::pinnable_key(&g.key);
+        if can_pin {
+            let key = g.key.clone();
+            let fallback_icon = g.windows.iter().find_map(|w| w.icon.clone());
+            let (pin, icon) = if g.pinned {
+                ("Unpin from taskbar", '\u{e77a}')
+            } else {
+                ("Pin to taskbar", '\u{e718}')
+            };
+            panel = panel.child(line(pin, icon, y).on_press(move |s: &mut State| {
+                if let Some(im) = &fallback_icon {
+                    s.shell
+                        .pin_icons
+                        .entry(key.clone())
+                        .or_insert_with(|| im.clone());
+                }
+                s.prefs.taskbar.toggle(&key);
+                s.shell.dismiss();
+                s.save();
+            }));
+            y += 34.;
+        }
         if n > 0 {
             let target = g.clone();
             panel = panel.child(

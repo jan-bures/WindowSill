@@ -207,6 +207,7 @@ pub struct Shell {
     pub windows: Vec<Window>,
     pub order: Vec<String>,
     pub pin_icons: HashMap<String, Pixels>,
+    pub pin_names: HashMap<String, String>,
     pub open: Option<u64>,
     pub reset_search_pending: bool,
     start_anim: StartAnim,
@@ -1544,6 +1545,11 @@ impl State {
                     .creation_flags(0x08000000)
                     .spawn();
             });
+        } else if shell_aumid(&g.key) {
+            let aumid = g.key.clone();
+            std::thread::spawn(move || {
+                let _ = windows::launch_aumid(&aumid);
+            });
         }
     }
     pub fn poll_shell(&mut self, tx: &mut Tx) -> bool {
@@ -1659,10 +1665,23 @@ impl State {
             match update {
                 List(windows) => {
                     for w in &windows {
-                        if let Some(i) = &w.icon
-                            && self.prefs.taskbar.taskbar_pins.contains(&w.exe_path)
-                        {
-                            shell.pin_icons.insert(w.exe_path.clone(), i.clone());
+                        if let Some(i) = &w.icon {
+                            if self.prefs.taskbar.taskbar_pins.contains(&w.exe_path) {
+                                shell.pin_icons.insert(w.exe_path.clone(), i.clone());
+                            }
+                            if let Some(id) = w.aumid.as_deref()
+                                && self
+                                    .prefs
+                                    .taskbar
+                                    .taskbar_pins
+                                    .iter()
+                                    .any(|k| k.eq_ignore_ascii_case(id))
+                            {
+                                shell
+                                    .pin_icons
+                                    .entry(id.to_owned())
+                                    .or_insert_with(|| i.clone());
+                            }
                         }
                     }
                     shell.windows = windows;
@@ -1686,6 +1705,9 @@ impl State {
                 }
                 Pin(key, im) => {
                     shell.pin_icons.insert(key, im);
+                }
+                PinName(key, name) => {
+                    shell.pin_names.insert(key.to_ascii_lowercase(), name);
                 }
             }
             dirty = true;
