@@ -465,7 +465,7 @@ fn zones(s: &State, id: u64, w: f32, count: usize) -> [Zone; 3] {
                     }
                     let width = match m {
                         Widget::Apps => start_w + metrics.pitch * count as f32,
-                        _ if m.home() == Section::Left => widgets::width(s, m, mode.min(2)),
+                        _ if m.is_widget() => widgets::width(s, m, mode.min(2)),
                         _ => right::width(s, m, mode == 3),
                     };
                     if width == 0. {
@@ -631,10 +631,11 @@ pub fn strip(s: &State, id: u64, w: f32, scale: f32) -> El {
             let left = z.x + x;
             let mut face = match m {
                 Widget::Apps => apps(s, t, id, left, n, &list),
-                _ if m.home() == Section::Left => widgets::item(s, t, id, m, left + n / 2., n),
+                _ if m.is_widget() => widgets::item(s, t, id, m, left + n / 2., n),
                 _ => right::status(s, t, id, m, left, n),
             };
-            if index > 0 && z.slots[index - 1].0 == p && m.home() == Section::Left {
+            if index > 0 && z.slots[index - 1].0 == p && m.is_widget() && z.section == Section::Left
+            {
                 let h = metrics.pill_h / 2.;
                 pill = pill.child(
                     el().size(1., h)
@@ -1239,7 +1240,8 @@ fn fits_the_left_budget() {
                         l.x + l.width <= c.x && c.x + c.width <= r.x,
                         "{style:?}, w={w}, {l:?} {c:?} {r:?}"
                     );
-                    assert_eq!(l.slots.len(), if edit { 4 } else { 3 });
+                    assert_eq!(l.slots.len(), if edit { 3 } else { 2 });
+                    assert_eq!(r.slots.len(), 6);
                     for zone in [l, c, r] {
                         for (_, _, x, n) in zone.slots {
                             assert!(x + n <= zone.width)

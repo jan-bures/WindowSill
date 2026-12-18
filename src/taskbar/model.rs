@@ -125,7 +125,6 @@ impl TaskbarModule {
         use TaskbarModule::*;
         [
             Weather,
-            Phone,
             AiUsage,
             NowPlaying,
             Apps,
@@ -133,6 +132,7 @@ impl TaskbarModule {
             Input,
             QuickStatus,
             Clock,
+            Phone,
             Notifications,
         ]
     };
@@ -142,10 +142,14 @@ impl TaskbarModule {
     pub fn home(self) -> Section {
         use TaskbarModule::*;
         match self {
-            Weather | Phone | AiUsage | NowPlaying => Section::Left,
+            Weather | AiUsage | NowPlaying => Section::Left,
             Apps => Section::Center,
             _ => Section::Right,
         }
+    }
+    pub fn is_widget(self) -> bool {
+        use TaskbarModule::*;
+        matches!(self, Weather | Phone | AiUsage | NowPlaying)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,7 +778,7 @@ impl TaskbarPrefs {
                 .left
                 .iter()
                 .flatten()
-                .filter(|m| m.home() == Section::Left)
+                .filter(|m| m.is_widget())
                 .map(|m| format!("{m:?}"))
                 .collect::<Vec<_>>()
         );

@@ -5844,9 +5844,9 @@ fn v16_scenes(out: &Path) {
         Some(taskbar::Surface::Settings)
     ));
     capture(&mut rt, out, "TaskbarFlyoutSettings");
-    scroll_to(&mut rt, "reorder-Phone");
+    scroll_to(&mut rt, "reorder-AiUsage");
     let (x, y) = rt.find("reorder-Weather").unwrap();
-    let (_, to) = rt.find("reorder-Phone").unwrap();
+    let (_, to) = rt.find("reorder-AiUsage").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_move(x, to + 8.);
     rt.frame(0.02);
@@ -5856,7 +5856,7 @@ fn v16_scenes(out: &Path) {
     settle(&mut rt);
     assert_eq!(
         rt.state.prefs.taskbar.layout.left[0][0],
-        taskbar::TaskbarModule::Phone
+        taskbar::TaskbarModule::AiUsage
     );
     scroll_to(&mut rt, "enable-AiUsage");
     click(&mut rt, "enable-AiUsage");
@@ -6122,7 +6122,7 @@ fn v18_scenes(out: &Path) {
     click(&mut rt, "menu-Split into own pill");
     settle(&mut rt);
     assert_eq!(
-        rt.state.prefs.taskbar.layout.left.last(),
+        rt.state.prefs.taskbar.layout.right.last(),
         Some(&vec![Phone])
     );
     click(&mut rt, "edit-done");
@@ -6132,7 +6132,7 @@ fn v18_scenes(out: &Path) {
     context(&mut rt, "drag-Phone");
     click(&mut rt, "menu-Merge with left pill");
     settle(&mut rt);
-    assert_eq!(rt.state.prefs.taskbar.layout.left.len(), 1);
+    assert_eq!(rt.state.prefs.taskbar.layout.right.len(), 1);
     click(&mut rt, "edit-done");
     rt.update(|s, _| {
         s.prefs.taskbar.reset_layout();

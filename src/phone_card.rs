@@ -79,6 +79,26 @@ pub enum Link {
     Overflow(usize),
 }
 impl PhoneCard {
+    pub fn notification_count(&self) -> u32 {
+        self.recent
+            .iter()
+            .filter_map(|r| {
+                let p = r.preview.as_ref()?;
+                let from_counter = p
+                    .counter
+                    .rsplit_once(" of ")
+                    .and_then(|(_, total)| total.trim().parse::<u32>().ok())
+                    .filter(|&n| n > 0);
+                let from_subtitle = r
+                    .subtitle
+                    .strip_prefix("New notifications:")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|tok| tok.parse::<u32>().ok())
+                    .filter(|&n| n > 0);
+                Some(from_counter.or(from_subtitle).unwrap_or(1))
+            })
+            .sum()
+    }
     pub fn url(&self, link: Link) -> Option<&str> {
         Some(match link {
             Link::Hero => self.hero_url.as_deref()?,

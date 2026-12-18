@@ -987,21 +987,28 @@ fn split_merge_reorder_and_prune() {
     use Section::*;
     use TaskbarModule::*;
     let mut a = TaskbarLayout::default();
-    a.split_pill(Phone);
-    a.split_pill(AiUsage);
     assert_eq!(
-        a.left,
-        [vec![Weather, NowPlaying], vec![AiUsage], vec![Phone]]
+        a.right,
+        [vec![
+            Overflow,
+            Input,
+            QuickStatus,
+            Clock,
+            Phone,
+            Notifications
+        ]]
     );
-    a.insert_into_pill(AiUsage, Left, 2, 1);
-    assert_eq!(a.left[1], [Phone, AiUsage]);
-    a.merge_with_prev(Phone);
-    a.insert_into_pill(NowPlaying, Left, 0, 4);
-    assert_eq!(a.left[0], [Weather, Phone, AiUsage, NowPlaying]);
+    a.split_pill(AiUsage);
+    a.split_pill(NowPlaying);
+    assert_eq!(a.left, [vec![Weather], vec![NowPlaying], vec![AiUsage]]);
+    a.insert_into_pill(NowPlaying, Left, 2, 1);
+    assert_eq!(a.left[1], [AiUsage, NowPlaying]);
+    a.merge_with_prev(AiUsage);
+    assert_eq!(a.left[0], [Weather, AiUsage, NowPlaying]);
     a.set_separate_preset();
     assert_eq!(a.grouping_mode(), PillGrouping::Separate);
     a.merge_with_next(Weather);
-    assert_eq!(a.left[0], [Weather, Phone]);
+    assert_eq!(a.left[0], [Weather, AiUsage]);
     a.set_grouped_preset();
     assert_eq!(a, TaskbarLayout::default());
     a.insert_new_pill(Apps, Left, 0);
@@ -1384,6 +1391,9 @@ fn notification_badge_color_defaults_red_persists_resets_and_renders_both_surfac
         "com.squirrel.discord.discord".into(),
         attention::Mark::Count(3),
     );
+    let phone_card = crate::phone_card::synthetic();
+    assert_eq!(phone_card.notification_count(), 2);
+    s.phone.card = Some(phone_card.into());
     let mut rt = rune::AppSpec::new(
         "Bar",
         (1400., 54.),
@@ -1395,6 +1405,14 @@ fn notification_badge_color_defaults_red_persists_resets_and_renders_both_surfac
     rt.frame(0.);
     assert!(rt.find("task-badge-com.squirrel.Discord.Discord").is_some());
     assert!(rt.find("notifications-badge").is_some());
+    assert!(rt.find("phone-badge").is_some());
+    let (clock_x, _) = rt.find("calendar").unwrap();
+    let (phone_x, _) = rt.find("widget-Phone").unwrap();
+    let (notif_x, _) = rt.find("notifications").unwrap();
+    assert!(
+        clock_x < phone_x && phone_x < notif_x,
+        "Phone Link should sit between Clock ({clock_x}) and Notifications ({notif_x}), got {phone_x}"
+    );
     rt.update(|s, _| s.shell.right.dnd = true);
     rt.frame(0.016);
     assert!(rt.find("notifications-badge").is_none());

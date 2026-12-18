@@ -30,6 +30,20 @@ pub(super) fn source(s: &State, widget: Widget) -> Option<(&AdapterBinding, &Til
         }
     })
 }
+fn phone_badge_count(s: &State) -> u32 {
+    s.phone.card.as_ref().map_or(0, |c| c.notification_count())
+}
+fn phone_badge_extra(count: u32, size: TaskbarSize) -> f32 {
+    if count == 0 {
+        0.
+    } else if count > 99 {
+        size.pick(12., 10.)
+    } else if count >= 10 {
+        size.pick(9., 7.5)
+    } else {
+        size.pick(6., 5.)
+    }
+}
 fn battery(s: &State) -> String {
     let raw = s
         .phone
@@ -296,12 +310,14 @@ pub(super) fn width(s: &State, w: Widget, mode: u8) -> f32 {
         }
         (_, Phone) => {
             let text = battery(s);
+            let badge_extra = phone_badge_extra(phone_badge_count(s), size);
             (size.pick(16., 12.)
                 + size.pick(18., 16.)
+                + badge_extra
                 + size.pick(5., 4.)
                 + text_width(&text, font))
             .ceil()
-            .clamp(size.pick(46., 40.), size.pick(78., 68.))
+            .clamp(size.pick(46., 40.), size.pick(88., 76.))
         }
         (1, NowPlaying) => size.pick(72., 60.),
         (_, NowPlaying) => {
@@ -340,7 +356,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
     let mut title = String::new();
     let mut art = None;
     let mut controls = 0.;
-    let mut dot = None;
+    let mut badge_count = 0u32;
     match widget {
         Weather => {
             if let Some((_, v)) = source(s, Weather)
@@ -357,13 +373,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
         }
         Phone => {
             title = battery(s);
-            if s.phone
-                .card
-                .as_ref()
-                .is_some_and(|c| c.recent.iter().any(|r| r.preview.is_some()))
-            {
-                dot = Some(rgb(0x2187ef))
-            }
+            badge_count = phone_badge_count(s);
         }
         AiUsage => {}
         NowPlaying => {
@@ -413,19 +423,39 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
         });
     if widget == AiUsage {
         face = usage_face(s, t, id, center, n, face);
-    } else if let Some(color) = dot {
+    } else if badge_count > 0 {
         let icon_s = size.pick(18., 16.);
+        let extra = phone_badge_extra(badge_count, size);
+        let icon_w = icon_s + extra;
+        let (badge_fill, badge_ink) = super::notification_badge_palette(s);
+        let text = if badge_count > 99 {
+            "99+".into()
+        } else {
+            badge_count.to_string()
+        };
+        let bh = size.pick(15., 13.);
+        let bw = if text.len() > 2 {
+            size.pick(22., 19.)
+        } else if text.len() > 1 {
+            size.pick(18., 15.5)
+        } else {
+            bh
+        };
         face = face.child(
-            el().size(icon_s, icon_s)
-                .min_w(icon_s)
-                .child(glyph(icon, icon_s, tint))
+            el().size(icon_w, icon_s)
+                .min_w(icon_w)
+                .child(glyph(icon, icon_s, tint).absolute(0., 0.))
                 .child(
-                    el().size(7., 7.)
-                        .absolute(icon_s - 5., -1.)
-                        .radius(4.)
-                        .fill(color)
+                    row()
+                        .key("phone-badge")
+                        .size(bw, bh)
+                        .absolute(icon_w - bw, -4.)
+                        .center()
+                        .radius(bh / 2.)
+                        .fill(badge_fill)
                         .border(1., t.field)
-                        .inert(),
+                        .inert()
+                        .child(label(text, size.pick(9.5, 8.5), 650., badge_ink)),
                 ),
         );
     } else {

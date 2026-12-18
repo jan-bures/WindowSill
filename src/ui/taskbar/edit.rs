@@ -898,7 +898,7 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
                 t,
                 '\u{ea8f}',
                 "Notification badges",
-                "Taskbar app & bell color",
+                "Apps, bell & Phone Link",
             )
             .child(
                 row()
@@ -1160,7 +1160,7 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
 fn gaps_and_edges_create_pills_while_inside_targets_a_slot() {
     let mut s = State::new(Prefs::default(), true);
     s.shell.edit_mode = true;
-    s.prefs.taskbar.layout.split_pill(Widget::Phone);
+    s.prefs.taskbar.layout.split_pill(Widget::AiUsage);
     let zones = zones(&s, 1, 1600., 4);
     let z = &zones[0];
     let last = z.slots.last().unwrap();
