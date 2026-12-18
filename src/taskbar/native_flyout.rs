@@ -115,6 +115,9 @@ impl Shell {
     }
     fn close_native(&mut self, kind: Surface, hwnd: u64) {
         self.native_highlight(kind, false);
+        if kind == Surface::Notifications && !cfg!(test) {
+            self.right.refresh_on_open(Surface::Notifications);
+        }
         if kind == Surface::Keyboard || hwnd == 0 || cfg!(test) {
             if kind == Surface::Notifications && !cfg!(test) {
                 unsafe { tb_restore_native_notifications() };
@@ -191,6 +194,9 @@ impl Shell {
             y: bar.y + m.px(7.),
             bottom: bar.y + m.px(45.),
         });
+        if kind == Surface::Notifications {
+            self.right.refresh_on_open(Surface::Notifications);
+        }
         let now = Instant::now();
         self.native_watch = Some(Watch {
             lease,
@@ -245,6 +251,7 @@ impl Shell {
             {
                 if w.kind == Surface::Notifications {
                     unsafe { tb_restore_native_notifications() };
+                    self.right.refresh_on_open(Surface::Notifications);
                 }
                 if !opening && desktop::cursor().is_some_and(|pt| w.button.contains(pt)) {
                     self.native_blur = Some((w.kind, w.monitor, now));

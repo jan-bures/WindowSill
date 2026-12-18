@@ -39,7 +39,8 @@ unsafe extern "C" {
     fn tb_event_wait(h: *mut c_void, timeout_ms: u32) -> bool;
     fn tb_event_close(h: *mut c_void);
     fn tb_notifications_open(wake_event: *mut c_void) -> *mut c_void;
-    fn tb_notifications_subscribed(watch: *mut c_void) -> bool;
+    fn tb_notifications_wait(watch: *mut c_void, timeout_ms: u32) -> i32;
+    fn tb_notifications_drain_dir(watch: *mut c_void);
     fn tb_notifications_snapshot(watch: *mut c_void, emit: NoticeFn, ctx: *mut c_void) -> bool;
     fn tb_notifications_poll_changes(
         watch: *mut c_void,
@@ -410,7 +411,44 @@ impl Drop for Signal {
 }
 enum NoticeCommand {
     Remove(Vec<u32>),
-    RefreshIfUnsubscribed,
+    Refresh,
+}
+// Suppresses self-induced WpnUserService WAL flushes (~1-2s after every
+// GetNotificationsAsync call) and applies exponential backoff if repeated
+// directory events produce no toast-list change, guaranteeing 0 idle I/O.
+struct DirSyncGate {
+    last_snapshot: Instant,
+    suppress_dir_until: Instant,
+    unchanged_streak: u32,
+}
+impl DirSyncGate {
+    const SELF_WRITE_SETTLE: Duration = Duration::from_secs(5);
+    const MANUAL_COOLDOWN: Duration = Duration::from_secs(2);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            last_snapshot: now,
+            suppress_dir_until: now + Self::SELF_WRITE_SETTLE,
+            unchanged_streak: 0,
+        }
+    }
+    fn allow_manual(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_snapshot) >= Self::MANUAL_COOLDOWN
+    }
+    fn allow_dir_event(&self, now: Instant) -> bool {
+        now >= self.suppress_dir_until
+    }
+    fn record_snapshot(&mut self, now: Instant, changed: bool, from_dir: bool) {
+        self.last_snapshot = now;
+        if changed || !from_dir {
+            self.unchanged_streak = 0;
+            self.suppress_dir_until = now + Self::SELF_WRITE_SETTLE;
+        } else {
+            self.unchanged_streak = (self.unchanged_streak + 1).min(4);
+            let secs = (5u64 << self.unchanged_streak).min(60);
+            self.suppress_dir_until = now + Duration::from_secs(secs);
+        }
+    }
 }
 fn apply_notice_delta(current: &mut Vec<Notice>, added: Vec<Notice>, removed: &[u32]) -> bool {
     let before = current.clone();
@@ -453,12 +491,13 @@ impl NoticeFeed {
                 if watch.is_null() {
                     return;
                 }
-                let subscribed = unsafe { tb_notifications_subscribed(watch) };
                 let mut current = Vec::<Notice>::new();
-                let mut last_snapshot = Instant::now();
+                let mut gate = DirSyncGate::new(Instant::now());
                 let initial_ok = unsafe {
                     tb_notifications_snapshot(watch, toast, ptr::from_mut(&mut current).cast())
                 };
+                unsafe { tb_notifications_drain_dir(watch) };
+                gate.record_snapshot(Instant::now(), initial_ok, false);
                 if initial_ok {
                     current.sort_by_key(|n| std::cmp::Reverse(n.epoch));
                     if tx.send((0, current.clone())).is_err() {
@@ -470,8 +509,8 @@ impl NoticeFeed {
                 let mut last_rev = 0u64;
                 loop {
                     // Block at 0% CPU and 0 WpnUserService I/O until a WinRT
-                    // NotificationChanged event or explicit user command arrives.
-                    worker_signal.wait(u32::MAX);
+                    // event, explicit user command, or notification DB write arrives.
+                    let woke = unsafe { tb_notifications_wait(watch, u32::MAX) };
                     let mut disconnected = false;
                     let mut rev = last_rev;
                     let mut remove_ids = Vec::<u32>::new();
@@ -482,7 +521,7 @@ impl NoticeFeed {
                                 rev = id;
                                 remove_ids.extend(ids);
                             }
-                            Ok((id, NoticeCommand::RefreshIfUnsubscribed)) => {
+                            Ok((id, NoticeCommand::Refresh)) => {
                                 rev = id;
                                 want_refresh = true;
                             }
@@ -520,16 +559,25 @@ impl NoticeFeed {
                             current = added;
                             changed = true;
                         }
-                        last_snapshot = Instant::now();
+                        unsafe { tb_notifications_drain_dir(watch) };
+                        gate.record_snapshot(Instant::now(), changed, false);
                     } else if kind == 1 {
                         changed |= apply_notice_delta(&mut current, added, &removed);
                     }
-                    // Only if WinRT event subscription failed, allow a strictly
-                    // rate-limited (>=60s) refresh when the user opens Notifications.
-                    if want_refresh
-                        && !subscribed
-                        && last_snapshot.elapsed() >= Duration::from_secs(60)
-                    {
+
+                    let now = Instant::now();
+                    let do_manual = want_refresh && gate.allow_manual(now);
+                    let do_dir = woke == 2 && !do_manual && gate.allow_dir_event(now);
+                    if woke == 2 && !do_dir && !do_manual {
+                        // Absorb self-induced WAL flush without querying WpnUserService.
+                        unsafe { tb_notifications_drain_dir(watch) };
+                    }
+                    if do_manual || do_dir {
+                        if do_dir {
+                            // Collapse burst writes (e.g. "Clear all") into one snapshot.
+                            worker_signal.wait(350);
+                            unsafe { tb_notifications_drain_dir(watch) };
+                        }
                         let mut fresh = Vec::<Notice>::new();
                         if unsafe {
                             tb_notifications_snapshot(
@@ -539,11 +587,16 @@ impl NoticeFeed {
                             )
                         } {
                             fresh.sort_by_key(|n| std::cmp::Reverse(n.epoch));
-                            last_snapshot = Instant::now();
-                            if current != fresh {
+                            let diff = current != fresh;
+                            if diff {
                                 current = fresh;
                                 changed = true;
                             }
+                            unsafe { tb_notifications_drain_dir(watch) };
+                            gate.record_snapshot(Instant::now(), diff, do_dir);
+                        } else {
+                            unsafe { tb_notifications_drain_dir(watch) };
+                            gate.record_snapshot(Instant::now(), false, do_dir);
                         }
                     }
                     if changed || rev != last_rev {
@@ -704,7 +757,7 @@ impl Workers {
         self.icons.send(None);
     }
     pub fn refresh_notices(&self) {
-        self.notices.send(NoticeCommand::RefreshIfUnsubscribed);
+        self.notices.send(NoticeCommand::Refresh);
     }
     pub fn audio(&self, v: Option<u8>, m: Option<bool>) {
         self.system.send(Command::Audio(v, m))
@@ -786,5 +839,32 @@ mod perf_tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, Source::Toast(1));
         assert!(!apply_notice_delta(&mut list, vec![], &[999]));
+    }
+
+    #[test]
+    fn dir_sync_gate_suppresses_self_writes_and_backs_off_unchanged_events() {
+        let t0 = Instant::now();
+        let mut gate = DirSyncGate::new(t0);
+        // Self-induced WAL flush at +1s and +2s must be suppressed.
+        assert!(!gate.allow_dir_event(t0 + Duration::from_secs(1)));
+        assert!(!gate.allow_dir_event(t0 + Duration::from_secs(2)));
+        // After 5s settle window, real external DB writes trigger a refresh.
+        assert!(gate.allow_dir_event(t0 + Duration::from_secs(5)));
+
+        // Unchanged dir-triggered snapshot backs off exponentially (10s, 20s...).
+        let t1 = t0 + Duration::from_secs(6);
+        gate.record_snapshot(t1, false, true);
+        assert!(!gate.allow_dir_event(t1 + Duration::from_secs(9)));
+        assert!(gate.allow_dir_event(t1 + Duration::from_secs(10)));
+
+        // A real toast change resets backoff back to 5s immediately.
+        let t2 = t1 + Duration::from_secs(11);
+        gate.record_snapshot(t2, true, true);
+        assert!(!gate.allow_dir_event(t2 + Duration::from_secs(4)));
+        assert!(gate.allow_dir_event(t2 + Duration::from_secs(5)));
+
+        // Explicit manual refresh (opening/closing Notifications) is allowed after 2s.
+        assert!(!gate.allow_manual(t2 + Duration::from_secs(1)));
+        assert!(gate.allow_manual(t2 + Duration::from_secs(2)));
     }
 }

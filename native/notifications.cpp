@@ -86,6 +86,7 @@ struct NotificationWatch {
   UserNotificationListener listener{nullptr};
   UserNotificationListener::NotificationChanged_revoker revoker;
   HANDLE signal{nullptr};
+  HANDLE dir_watch{INVALID_HANDLE_VALUE};
   bool subscribed = false;
   std::mutex mu;
   std::vector<Change> pending;
@@ -102,6 +103,16 @@ struct NotificationWatch {
                       UserNotificationListenerAccessStatus::Allowed)
         return;
       listener = cur;
+      wchar_t local_app[MAX_PATH]{};
+      DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app,
+                                        static_cast<DWORD>(std::size(local_app)));
+      if (n > 0 && n < std::size(local_app)) {
+        std::wstring dir(local_app, n);
+        dir += L"\\Microsoft\\Windows\\Notifications";
+        dir_watch = FindFirstChangeNotificationW(
+            dir.c_str(), FALSE,
+            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+      }
       try {
         revoker = listener.NotificationChanged(
             winrt::auto_revoke,
@@ -140,6 +151,10 @@ struct NotificationWatch {
       revoker.revoke();
     } catch (...) {
     }
+    if (dir_watch != INVALID_HANDLE_VALUE) {
+      FindCloseChangeNotification(dir_watch);
+      dir_watch = INVALID_HANDLE_VALUE;
+    }
     listener = nullptr;
   }
 };
@@ -177,6 +192,42 @@ extern "C" NotificationWatch *tb_notifications_open(HANDLE wake_event) noexcept 
 
 extern "C" bool tb_notifications_subscribed(NotificationWatch *w) noexcept {
   return w && w->subscribed;
+}
+
+// Waits passively at 0% CPU for either signal (returns 1), a filesystem write
+// in %LOCALAPPDATA%\Microsoft\Windows\Notifications (returns 2), or timeout
+// (returns 0).
+extern "C" int tb_notifications_wait(NotificationWatch *w,
+                                     unsigned timeout_ms) noexcept {
+  if (!w || !w->signal)
+    return 0;
+  HANDLE handles[2]{w->signal, w->dir_watch};
+  DWORD count = (w->dir_watch != INVALID_HANDLE_VALUE) ? 2 : 1;
+  DWORD r = WaitForMultipleObjects(count, handles, FALSE, timeout_ms);
+  if (r == WAIT_OBJECT_0)
+    return 1;
+  if (count == 2 && r == WAIT_OBJECT_0 + 1) {
+    if (!FindNextChangeNotification(w->dir_watch)) {
+      FindCloseChangeNotification(w->dir_watch);
+      w->dir_watch = INVALID_HANDLE_VALUE;
+    }
+    return 2;
+  }
+  return 0;
+}
+
+extern "C" void tb_notifications_drain_dir(NotificationWatch *w) noexcept {
+  if (!w || w->dir_watch == INVALID_HANDLE_VALUE)
+    return;
+  for (int i = 0; i < 64; ++i) {
+    if (WaitForSingleObject(w->dir_watch, 0) != WAIT_OBJECT_0)
+      break;
+    if (!FindNextChangeNotification(w->dir_watch)) {
+      FindCloseChangeNotification(w->dir_watch);
+      w->dir_watch = INVALID_HANDLE_VALUE;
+      break;
+    }
+  }
 }
 
 extern "C" bool tb_notifications_snapshot(NotificationWatch *w, Emit emit,

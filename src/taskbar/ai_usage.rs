@@ -15,6 +15,7 @@ pub struct Window {
 pub struct Provider {
     pub name: String,
     pub status: String,
+    pub reason: Option<String>,
     pub windows: Vec<Window>,
 }
 impl Window {
@@ -197,6 +198,11 @@ fn parse(bytes: &[u8], today: [u16; 5]) -> Option<Vec<Provider>> {
                 providers.push(Provider {
                     name: id.to_owned(),
                     status: "unknown".into(),
+                    reason: p["reason"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                     windows: vec![],
                 });
                 continue;
@@ -250,10 +256,23 @@ fn parse(bytes: &[u8], today: [u16; 5]) -> Option<Vec<Provider>> {
             } else {
                 status.replace('_', " ")
             },
+            reason: p["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             windows,
         });
     }
-    providers.sort_by_key(|p| p.windows.is_empty());
+    providers.sort_by_key(|p| {
+        if !p.windows.is_empty() {
+            0
+        } else if p.status.eq_ignore_ascii_case("not installed") {
+            2
+        } else {
+            1
+        }
+    });
     Some(providers)
 }
 
@@ -294,6 +313,7 @@ impl Usage {
                 next.push(Provider {
                     name: old.name.clone(),
                     status: "unknown".into(),
+                    reason: None,
                     windows: vec![],
                 })
             }
@@ -314,7 +334,15 @@ impl Usage {
                 p.status = "stale".into();
             }
         }
-        next.sort_by_key(|p| p.windows.is_empty());
+        next.sort_by_key(|p| {
+            if !p.windows.is_empty() {
+                0
+            } else if p.status.eq_ignore_ascii_case("not installed") {
+                2
+            } else {
+                1
+            }
+        });
         self.providers = next;
     }
     pub fn refresh(&mut self) {

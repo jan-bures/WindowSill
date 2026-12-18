@@ -37,9 +37,35 @@ fn lines(name: &str) -> Vec<String> {
     result.push(line);
     result
 }
+fn wrap_reason(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let max_chars = 44;
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > max_chars {
+            out.push(std::mem::take(&mut cur));
+            if out.len() >= 2 {
+                break;
+            }
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() && out.len() < 2 {
+        out.push(cur);
+    }
+    out
+}
 fn card_height(p: &Provider) -> f32 {
     if p.windows.is_empty() {
-        40.
+        if let Some(reason) = p.reason.as_deref() {
+            let n = wrap_reason(reason).len().max(1);
+            42. + 15. * n as f32
+        } else {
+            40.
+        }
     } else if grid(p) {
         104.
     } else {
@@ -217,20 +243,33 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         .child(gauges::icon(&p.name, &[], s.prefs.dark, 16., t.scale).absolute(PAD, 10.))
         .child(label(&p.name, 13., 600., if no_data { t.muted } else { t.fg }).absolute(38., 9.));
     if no_data || stale {
-        let (status, ink) = if no_data {
-            ("No data", t.muted)
+        let (status, pill_w, ink) = if no_data {
+            match p.status.to_ascii_lowercase().as_str() {
+                "sign in" => ("Sign in", 54., rgb(gauges::color(70, s.prefs.dark))),
+                "update" => ("Update", 54., rgb(gauges::color(70, s.prefs.dark))),
+                "not installed" => ("Not installed", 78., t.muted),
+                "no plan" => ("No plan", 56., t.muted),
+                "unavailable" if p.reason.is_some() => ("Unavailable", 72., t.muted),
+                _ => ("No data", 54., t.muted),
+            }
         } else {
-            ("Stale", rgb(gauges::color(70, s.prefs.dark)))
+            ("Stale", 54., rgb(gauges::color(70, s.prefs.dark)))
         };
         card = card.child(
             row()
-                .size(54., 18.)
-                .absolute(WIDTH - PAD - 54., 9.)
+                .size(pill_w, 18.)
+                .absolute(WIDTH - PAD - pill_w, 9.)
                 .center()
                 .radius(4.)
                 .fill(ink.alpha(0.10))
                 .child(label(status, 11., 500., ink)),
         );
+        if no_data && let Some(reason) = p.reason.as_deref() {
+            for (li, line) in wrap_reason(reason).into_iter().enumerate() {
+                card = card
+                    .child(label(line, 11.5, 400., t.muted).absolute(38., 31. + 15. * li as f32));
+            }
+        }
     }
     if !no_data {
         card = card.child(
@@ -543,4 +582,16 @@ fn usage_layout_keeps_models_stacked_and_respects_work_area() {
     let name = "Gemini 3 Pro / very-long-model-identifier".repeat(4);
     assert!(lines(&name).len() > 1);
     assert_eq!(lines(&name).concat(), name);
+
+    let with_reason = Provider {
+        name: "Claude".into(),
+        status: "sign in".into(),
+        reason: Some("Login expired — run `claude` to refresh".into()),
+        windows: vec![],
+    };
+    assert_eq!(card_height(&with_reason), 57.);
+    let wrapped = wrap_reason(
+        "Antigravity CLI not signed in — run `agy` to sign in with your Google AI subscription",
+    );
+    assert_eq!(wrapped.len(), 2);
 }

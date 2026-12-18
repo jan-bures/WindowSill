@@ -42,27 +42,42 @@ struct RawWindow {
 struct RawProvider {
     name: &'static str,
     status: String,
+    reason: Option<String>,
     windows: Vec<RawWindow>,
 }
 
 impl RawProvider {
-    fn unknown(name: &'static str) -> Self {
-        Self {
-            name,
-            status: "unknown".into(),
-            windows: vec![],
-        }
-    }
-    fn known(name: &'static str, windows: Vec<RawWindow>) -> Self {
-        let status = if windows.is_empty() {
-            "unknown"
-        } else {
-            "known"
-        };
+    fn issue(name: &'static str, status: &'static str, reason: impl Into<String>) -> Self {
         Self {
             name,
             status: status.into(),
-            windows,
+            reason: Some(reason.into()),
+            windows: vec![],
+        }
+    }
+    fn not_installed(name: &'static str, cli: &str) -> Self {
+        Self::issue(
+            name,
+            "not installed",
+            format!("{cli} CLI not found on PATH"),
+        )
+    }
+    fn sign_in(name: &'static str, reason: impl Into<String>) -> Self {
+        Self::issue(name, "sign in", reason)
+    }
+    fn unavailable(name: &'static str, reason: impl Into<String>) -> Self {
+        Self::issue(name, "unavailable", reason)
+    }
+    fn known(name: &'static str, windows: Vec<RawWindow>) -> Self {
+        if windows.is_empty() {
+            Self::unavailable(name, "No active usage windows reported")
+        } else {
+            Self {
+                name,
+                status: "known".into(),
+                reason: None,
+                windows,
+            }
         }
     }
 }
@@ -181,13 +196,14 @@ impl PaceTracker {
                 });
             }
             let status = if windows.is_empty() && p.status == "known" {
-                "Unavailable".into()
+                "unavailable".into()
             } else {
                 p.status
             };
             out.push(Provider {
                 name: p.name.into(),
                 status,
+                reason: p.reason,
                 windows,
             });
         }
@@ -200,7 +216,15 @@ impl PaceTracker {
         if let Some(path) = &self.cache_path {
             save_observations(path, &self.history);
         }
-        out.sort_by_key(|p| p.windows.is_empty());
+        out.sort_by_key(|p| {
+            if !p.windows.is_empty() {
+                0
+            } else if p.status.eq_ignore_ascii_case("not installed") {
+                2
+            } else {
+                1
+            }
+        });
         out
     }
 }
@@ -267,7 +291,7 @@ pub(super) fn query_all(pace: &mut PaceTracker) -> Vec<Provider> {
     let today = super::super::desktop::clock();
 
     let raw = thread::scope(|scope| {
-        let h_claude = scope.spawn(move || claude_usage(now));
+        let h_claude = scope.spawn(|| claude_usage(home.as_deref(), now));
         let h_codex = scope.spawn(move || codex_usage(now));
         let h_agy = scope.spawn(|| antigravity_usage(home.as_deref(), now));
         let h_opencode = scope.spawn(|| opencode_go_usage(home.as_deref(), now));
@@ -277,22 +301,22 @@ pub(super) fn query_all(pace: &mut PaceTracker) -> Vec<Provider> {
         vec![
             h_claude
                 .join()
-                .unwrap_or_else(|_| RawProvider::unknown("Claude")),
+                .unwrap_or_else(|_| RawProvider::unavailable("Claude", "Claude check failed")),
             h_codex
                 .join()
-                .unwrap_or_else(|_| RawProvider::unknown("Codex")),
-            h_agy
-                .join()
-                .unwrap_or_else(|_| RawProvider::unknown("Antigravity")),
-            h_opencode
-                .join()
-                .unwrap_or_else(|_| RawProvider::unknown("OpenCode Go")),
+                .unwrap_or_else(|_| RawProvider::unavailable("Codex", "Codex check failed")),
+            h_agy.join().unwrap_or_else(|_| {
+                RawProvider::unavailable("Antigravity", "Antigravity check failed")
+            }),
+            h_opencode.join().unwrap_or_else(|_| {
+                RawProvider::unavailable("OpenCode Go", "OpenCode check failed")
+            }),
             h_devin
                 .join()
-                .unwrap_or_else(|_| RawProvider::unknown("Devin")),
-            h_grok
-                .join()
-                .unwrap_or_else(|_| RawProvider::unknown("Grok Build")),
+                .unwrap_or_else(|_| RawProvider::unavailable("Devin", "Devin check failed")),
+            h_grok.join().unwrap_or_else(|_| {
+                RawProvider::unavailable("Grok Build", "Grok Build check failed")
+            }),
         ]
     });
 
@@ -624,19 +648,79 @@ fn parse_claude(text: &str, now: i64) -> Option<RawProvider> {
     Some(RawProvider::known("Claude", windows))
 }
 
-fn claude_usage(now: i64) -> RawProvider {
+fn claude_auth_diagnostic(home: Option<&Path>, now: i64) -> Option<RawProvider> {
+    let dir = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".claude")))?;
+    let path = dir.join(".credentials.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Some(RawProvider::sign_in(
+            "Claude",
+            "Not signed in — run `claude` to log in",
+        ));
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Some(RawProvider::sign_in(
+            "Claude",
+            "Stored login unreadable — run `claude` to sign in",
+        ));
+    };
+    let Some(oauth) = val.get("claudeAiOauth").and_then(Value::as_object) else {
+        return Some(RawProvider::sign_in(
+            "Claude",
+            "Not signed in — run `claude` to log in",
+        ));
+    };
+    let has_token = oauth
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_token {
+        return Some(RawProvider::sign_in(
+            "Claude",
+            "Not signed in — run `claude` to log in",
+        ));
+    }
+    if let Some(exp_ms) = oauth.get("expiresAt").and_then(json_number)
+        && (exp_ms / 1000.0) <= now as f64
+    {
+        return Some(RawProvider::sign_in(
+            "Claude",
+            "Login expired — run `claude` to refresh",
+        ));
+    }
+    None
+}
+
+fn claude_usage(home: Option<&Path>, now: i64) -> RawProvider {
     let Some(exe) = find_on_path(&["claude.exe", "claude.cmd", "claude"]) else {
-        return RawProvider::unknown("Claude");
+        return RawProvider::not_installed("Claude", "claude");
     };
     let cmd = build_command(&exe, &["-p", "--no-session-persistence", "/usage"]);
     let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(90), None) else {
-        return RawProvider::unknown("Claude");
+        return RawProvider::unavailable("Claude", "Claude CLI timed out");
     };
     if code != 0 {
-        return RawProvider::unknown("Claude");
+        if let Some(auth) = claude_auth_diagnostic(home, now) {
+            return auth;
+        }
+        return RawProvider::unavailable("Claude", "Claude /usage failed — check sign-in");
     }
     let text = String::from_utf8_lossy(&stdout);
-    parse_claude(&text, now).unwrap_or_else(|| RawProvider::unknown("Claude"))
+    if let Some(parsed) = parse_claude(&text, now) {
+        return parsed;
+    }
+    if let Some(auth) = claude_auth_diagnostic(home, now) {
+        return auth;
+    }
+    if text.contains("Estimated cost:") {
+        return RawProvider::issue(
+            "Claude",
+            "no plan",
+            "No Claude subscription limits returned (API/cost mode)",
+        );
+    }
+    RawProvider::unavailable("Claude", "Claude /usage returned unrecognized format")
 }
 
 // ---------------------------------------------------------------------------
@@ -673,23 +757,23 @@ fn parse_codex(result: &Value, now: i64) -> Option<RawProvider> {
 
 fn codex_usage(now: i64) -> RawProvider {
     let Some(exe) = find_on_path(&["codex.exe", "codex.cmd", "codex"]) else {
-        return RawProvider::unknown("Codex");
+        return RawProvider::not_installed("Codex", "codex");
     };
     let mut cmd = build_command(&exe, &["app-server", "--stdio"]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
-        return RawProvider::unknown("Codex");
+        return RawProvider::unavailable("Codex", "Failed to start Codex CLI");
     };
     let Some(mut stdin) = child.stdin.take() else {
         terminate_child(&mut child);
-        return RawProvider::unknown("Codex");
+        return RawProvider::unavailable("Codex", "Failed to start Codex CLI");
     };
     let Some(stdout) = child.stdout.take() else {
         drop(stdin);
         terminate_child(&mut child);
-        return RawProvider::unknown("Codex");
+        return RawProvider::unavailable("Codex", "Failed to start Codex CLI");
     };
 
     let (tx, rx) = mpsc::channel::<Option<Value>>();
@@ -719,14 +803,22 @@ fn codex_usage(now: i64) -> RawProvider {
         "params": { "clientInfo": { "name": "WindowSill", "version": "0.25" } }
     });
     let mut result_val = None;
+    let mut auth_error = false;
+    let mut timed_out = false;
     if writeln!(stdin, "{init}").is_ok() && stdin.flush().is_ok() {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                timed_out = true;
                 break;
             };
-            let Ok(Some(msg)) = rx.recv_timeout(remaining) else {
-                break;
+            let msg = match rx.recv_timeout(remaining) {
+                Ok(Some(m)) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    timed_out = true;
+                    break;
+                }
+                _ => break,
             };
             let Some(obj) = msg.as_object() else { break };
             if obj.get("id").and_then(Value::as_i64) == Some(1) {
@@ -746,7 +838,18 @@ fn codex_usage(now: i64) -> RawProvider {
                     break;
                 }
             } else if obj.get("id").and_then(Value::as_i64) == Some(2) {
-                if !obj.contains_key("error") {
+                if let Some(err) = obj.get("error") {
+                    let msg_lower = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    auth_error = msg_lower.contains("auth")
+                        || msg_lower.contains("login")
+                        || msg_lower.contains("sign in")
+                        || msg_lower.contains("unauthorized")
+                        || msg_lower.contains("token");
+                } else {
                     result_val = obj.get("result").cloned();
                 }
                 break;
@@ -768,9 +871,17 @@ fn codex_usage(now: i64) -> RawProvider {
     }
     let _ = reader.join();
 
-    result_val
-        .and_then(|v| parse_codex(&v, now))
-        .unwrap_or_else(|| RawProvider::unknown("Codex"))
+    if let Some(v) = result_val {
+        return parse_codex(&v, now)
+            .unwrap_or_else(|| RawProvider::unavailable("Codex", "No Codex rate-limit windows"));
+    }
+    if auth_error {
+        RawProvider::sign_in("Codex", "Not signed in — run `codex login`")
+    } else if timed_out {
+        RawProvider::unavailable("Codex", "Codex CLI timed out")
+    } else {
+        RawProvider::unavailable("Codex", "Codex usage request failed — check login")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -927,7 +1038,7 @@ fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
 
 fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
     let Some(exe) = antigravity_executable(home) else {
-        return RawProvider::unknown("Antigravity");
+        return RawProvider::not_installed("Antigravity", "agy");
     };
     let source_env: HashMap<String, String> = env::vars().collect();
     let clean_env = antigravity_env(&source_env);
@@ -935,11 +1046,15 @@ fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
     let mut ver_cmd = build_command(&exe, &["--version"]);
     ver_cmd.env_clear().envs(&clean_env);
     let Some((code, stdout, _)) = run_with_timeout(ver_cmd, Duration::from_secs(5), None) else {
-        return RawProvider::unknown("Antigravity");
+        return RawProvider::unavailable("Antigravity", "Antigravity CLI timed out");
     };
     let version = String::from_utf8_lossy(&stdout);
     if code != 0 || parse_semver(&version).is_none_or(|v| v < (1, 5, 14)) {
-        return RawProvider::unknown("Antigravity");
+        return RawProvider::issue(
+            "Antigravity",
+            "update",
+            "Antigravity CLI 1.5.14 or newer is required",
+        );
     }
 
     let mut cmd = build_command(
@@ -961,15 +1076,20 @@ fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
         Duration::from_secs(20),
         Some(&["Authentication required", "Please sign in"]),
     ) else {
-        return RawProvider::unknown("Antigravity");
+        return RawProvider::unavailable("Antigravity", "Antigravity CLI timed out");
     };
-    if auth_required || code != 0 {
-        return RawProvider::unknown("Antigravity");
+    if auth_required {
+        return RawProvider::sign_in("Antigravity", "Not signed in — run `agy` to sign in");
+    }
+    if code != 0 {
+        return RawProvider::unavailable("Antigravity", "agy /usage failed — check sign-in");
     }
     serde_json::from_slice::<Value>(&stdout)
         .ok()
         .and_then(|v| parse_antigravity(&v, now))
-        .unwrap_or_else(|| RawProvider::unknown("Antigravity"))
+        .unwrap_or_else(|| {
+            RawProvider::unavailable("Antigravity", "agy /usage returned invalid quota data")
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -977,8 +1097,24 @@ fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
 // ---------------------------------------------------------------------------
 
 fn parse_opencode_go(result: &Value, now: i64) -> Option<RawProvider> {
-    let data = result.get("data")?.as_object()?;
-    let go = data.get("go")?.as_object()?;
+    let obj = result.as_object()?;
+    let data_val = obj.get("data")?;
+    if data_val.is_null() {
+        return Some(RawProvider::sign_in(
+            "OpenCode Go",
+            "Not signed in — run `opencode auth login`",
+        ));
+    }
+    let data = data_val.as_object()?;
+    let go_val = data.get("go");
+    if go_val.is_none_or(Value::is_null) {
+        return Some(RawProvider::issue(
+            "OpenCode Go",
+            "no plan",
+            "No active OpenCode Go subscription",
+        ));
+    }
+    let go = go_val?.as_object()?;
     let specs = [
         ("rolling", "5h"),
         ("weekly", "weekly"),
@@ -1034,7 +1170,7 @@ fn opencode_executable(home: Option<&Path>) -> Option<PathBuf> {
 
 fn opencode_go_usage(home: Option<&Path>, now: i64) -> RawProvider {
     let Some(exe) = opencode_executable(home) else {
-        return RawProvider::unknown("OpenCode Go");
+        return RawProvider::not_installed("OpenCode Go", "opencode");
     };
     let cmd = build_command(
         &exe,
@@ -1046,15 +1182,20 @@ fn opencode_go_usage(home: Option<&Path>, now: i64) -> RawProvider {
         ],
     );
     let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(25), None) else {
-        return RawProvider::unknown("OpenCode Go");
+        return RawProvider::unavailable("OpenCode Go", "OpenCode CLI timed out");
     };
     if code != 0 {
-        return RawProvider::unknown("OpenCode Go");
+        return RawProvider::unavailable(
+            "OpenCode Go",
+            "OpenCode usage request failed — check sign-in",
+        );
     }
     serde_json::from_slice::<Value>(&stdout)
         .ok()
         .and_then(|v| parse_opencode_go(&v, now))
-        .unwrap_or_else(|| RawProvider::unknown("OpenCode Go"))
+        .unwrap_or_else(|| {
+            RawProvider::unavailable("OpenCode Go", "OpenCode returned invalid usage data")
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,6 +1357,13 @@ fn parse_devin(result: &Value, now: i64) -> Option<RawProvider> {
         });
     }
     if windows.is_empty() {
+        if billing_strategy.is_some_and(|b| b != "BILLING_STRATEGY_QUOTA") {
+            return Some(RawProvider::issue(
+                "Devin",
+                "no plan",
+                "Devin plan has no percentage quota",
+            ));
+        }
         return None;
     }
     Some(RawProvider::known("Devin", windows))
@@ -1244,18 +1392,21 @@ fn devin_credentials_path(home: Option<&Path>) -> Option<PathBuf> {
 
 fn devin_usage(home: Option<&Path>, now: i64) -> RawProvider {
     let Some(cred_path) = devin_credentials_path(home) else {
-        return RawProvider::unknown("Devin");
+        if find_on_path(&["devin.exe", "devin.cmd", "devin"]).is_some() {
+            return RawProvider::sign_in("Devin", "Not signed in — run `devin auth login`");
+        }
+        return RawProvider::not_installed("Devin", "devin");
     };
     let Ok(raw_toml) = fs::read_to_string(cred_path) else {
-        return RawProvider::unknown("Devin");
+        return RawProvider::unavailable("Devin", "Devin credentials could not be read");
     };
     let Some((api_key, server_url)) = parse_devin_toml(&raw_toml) else {
-        return RawProvider::unknown("Devin");
+        return RawProvider::sign_in("Devin", "Missing API key — run `devin auth login`");
     };
     if let Some(url) = server_url
         && url.trim_end_matches('/') != DEVIN_API_ORIGIN
     {
-        return RawProvider::unknown("Devin");
+        return RawProvider::unavailable("Devin", "Custom Devin API server URL is not supported");
     }
     let body = json!({
         "metadata": {
@@ -1268,10 +1419,25 @@ fn devin_usage(home: Option<&Path>, now: i64) -> RawProvider {
     })
     .to_string();
     // Pinned HTTPS origin, redirects disabled by fm_http.
-    http::post_json(DEVIN_STATUS_URL, &body)
-        .ok()
-        .and_then(|v| parse_devin(&v, now))
-        .unwrap_or_else(|| RawProvider::unknown("Devin"))
+    match http::post_json(DEVIN_STATUS_URL, &body) {
+        Ok(v) => {
+            if v.get("userStatus")
+                .and_then(|u| u.get("planStatus"))
+                .is_some_and(Value::is_null)
+            {
+                return RawProvider::issue("Devin", "no plan", "No active Devin plan");
+            }
+            parse_devin(&v, now)
+                .unwrap_or_else(|| RawProvider::unavailable("Devin", "Devin status format changed"))
+        }
+        Err(http::Error::Reauth) => {
+            RawProvider::sign_in("Devin", "Login expired — run `devin auth login`")
+        }
+        Err(http::Error::Throttle(_)) => {
+            RawProvider::unavailable("Devin", "Devin API rate limited — retry later")
+        }
+        Err(_) => RawProvider::unavailable("Devin", "Devin status request failed"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,19 +1487,35 @@ fn grok_executable(home: Option<&Path>) -> Option<PathBuf> {
 
 fn grok_usage(home: Option<&Path>, now: i64) -> RawProvider {
     let Some(exe) = grok_executable(home) else {
-        return RawProvider::unknown("Grok Build");
+        return RawProvider::not_installed("Grok Build", "grok");
     };
     let cmd = build_command(&exe, &["usage", "--json"]);
-    let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(20), None) else {
-        return RawProvider::unknown("Grok Build");
+    let Some((code, stdout, auth_required)) = run_with_timeout(
+        cmd,
+        Duration::from_secs(20),
+        Some(&[
+            "not logged in",
+            "Not logged in",
+            "login",
+            "unauthorized",
+            "Unauthorized",
+            "Authentication required",
+        ]),
+    ) else {
+        return RawProvider::unavailable("Grok Build", "Grok Build CLI timed out");
     };
+    if auth_required {
+        return RawProvider::sign_in("Grok Build", "Not signed in — run `grok login`");
+    }
     if code != 0 {
-        return RawProvider::unknown("Grok Build");
+        return RawProvider::unavailable("Grok Build", "grok usage failed — check sign-in");
     }
     serde_json::from_slice::<Value>(&stdout)
         .ok()
         .and_then(|v| parse_grok(&v, now))
-        .unwrap_or_else(|| RawProvider::unknown("Grok Build"))
+        .unwrap_or_else(|| {
+            RawProvider::unavailable("Grok Build", "grok usage returned invalid data")
+        })
 }
 
 #[cfg(test)]
@@ -1454,7 +1636,20 @@ Current week (Fable): 2.5% used · resets Nov 19, 10am (UTC)";
         let p = parse_opencode_go(&oc, now).unwrap();
         assert_eq!(p.windows.len(), 3);
         assert!(p.windows[2].exhausted);
-        assert!(parse_opencode_go(&json!({"data": null}), now).is_none());
+        let oc_unauth = parse_opencode_go(&json!({"data": null}), now).unwrap();
+        assert_eq!(oc_unauth.status, "sign in");
+        assert!(oc_unauth.windows.is_empty());
+        assert!(
+            oc_unauth
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("opencode auth login")
+        );
+
+        let oc_no_plan = parse_opencode_go(&json!({"data": {"go": null}}), now).unwrap();
+        assert_eq!(oc_no_plan.status, "no plan");
+        assert!(oc_no_plan.windows.is_empty());
 
         let (key, url) = parse_devin_toml(
             "# comment\nwindsurf_api_key = \"synthetic-key\"\napi_server_url = 'https://server.codeium.com/'\n[other]\nwindsurf_api_key = \"ignored\"\n",
@@ -1550,5 +1745,35 @@ Current week (Fable): 2.5% used · resets Nov 19, 10am (UTC)";
             today,
         );
         assert_eq!(third[0].windows[0].pace, "runs out before reset");
+    }
+
+    #[test]
+    fn claude_auth_diagnostic_detects_missing_and_expired_logins() {
+        let dir = env::temp_dir().join(format!("windowsill-claude-diag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let claude_dir = dir.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let missing = claude_auth_diagnostic(Some(&dir), 2000).unwrap();
+        assert_eq!(missing.status, "sign in");
+        assert!(missing.reason.as_deref().unwrap().contains("Not signed in"));
+
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1000000}}"#,
+        )
+        .unwrap();
+        let expired = claude_auth_diagnostic(Some(&dir), 2000).unwrap();
+        assert_eq!(expired.status, "sign in");
+        assert!(expired.reason.as_deref().unwrap().contains("Login expired"));
+
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":9000000}}"#,
+        )
+        .unwrap();
+        assert!(claude_auth_diagnostic(Some(&dir), 2000).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
