@@ -372,6 +372,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
             }
         }
         Phone => {
+            tint = t.fg;
             title = battery(s);
             badge_count = phone_badge_count(s);
         }
@@ -421,49 +422,36 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.show_surface(id, String::new(), center, kind, tx)
         });
+    let face_h = h - 6.;
     if widget == AiUsage {
         face = usage_face(s, t, id, center, n, face);
     } else if badge_count > 0 {
-        let icon_s = size.pick(18., 16.);
+        let icon_s = size.pick(17., 15.);
         let extra = phone_badge_extra(badge_count, size);
         let icon_w = icon_s + extra;
-        let (badge_fill, badge_ink) = super::notification_badge_palette(s);
-        let text = if badge_count > 99 {
-            "99+".into()
-        } else {
-            badge_count.to_string()
-        };
-        let bh = size.pick(15., 13.);
-        let bw = if text.len() > 2 {
-            size.pick(22., 19.)
-        } else if text.len() > 1 {
-            size.pick(18., 15.5)
-        } else {
-            bh
-        };
+        let (badge, bw, _) = super::status_count_badge(s, t, "phone-badge", badge_count, 1.);
         face = face.child(
-            el().size(icon_w, icon_s)
+            el().size(icon_w, face_h)
                 .min_w(icon_w)
-                .child(glyph(icon, icon_s, tint).absolute(0., 0.))
-                .child(
-                    row()
-                        .key("phone-badge")
-                        .size(bw, bh)
-                        .absolute(icon_w - bw, -4.)
-                        .center()
-                        .radius(bh / 2.)
-                        .fill(badge_fill)
-                        .border(1., t.field)
-                        .inert()
-                        .child(label(text, size.pick(9.5, 8.5), 650., badge_ink)),
-                ),
+                .child(glyph(icon, icon_s, tint).absolute(0., (face_h - icon_s) / 2.))
+                .child(badge.absolute((icon_w - bw).max(0.), size.pick(3., 2.))),
         );
     } else {
-        face = face.child(art.unwrap_or_else(|| glyph(icon, size.pick(18., 16.), tint)));
+        let icon_s = if widget == Phone {
+            size.pick(17., 15.)
+        } else {
+            size.pick(18., 16.)
+        };
+        face = face.child(art.unwrap_or_else(|| glyph(icon, icon_s, tint)));
     }
     if widget != AiUsage && n - controls >= size.pick(44., 38.) {
+        let (font_size, font_weight) = if widget == Phone {
+            (size.pick(12., 11.), 500.)
+        } else {
+            (size.pick(12.5, 11.5), 600.)
+        };
         face = face.child(
-            label(title, size.pick(12.5, 11.5), 600., t.fg)
+            label(title, font_size, font_weight, t.fg)
                 .min_w(0.)
                 .truncate(),
         );

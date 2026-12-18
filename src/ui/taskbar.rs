@@ -139,6 +139,35 @@ pub(super) fn notification_badge_palette(s: &State) -> (Color, Color) {
     };
     (fill, ink)
 }
+pub(super) fn status_count_badge(
+    s: &State,
+    t: Theme,
+    key: &'static str,
+    n: u32,
+    motion_scale: f32,
+) -> (El, f32, f32) {
+    let size = s.prefs.taskbar.size;
+    let (badge_fill, badge_ink) = notification_badge_palette(s);
+    let text = if n > 99 { "99+".into() } else { n.to_string() };
+    let bh = size.pick(16., 14.) * motion_scale;
+    let bw = if text.len() > 2 {
+        size.pick(23., 20.)
+    } else if text.len() > 1 {
+        size.pick(19., 16.5)
+    } else {
+        size.pick(16., 14.)
+    } * motion_scale;
+    let badge = row()
+        .key(key)
+        .size(bw, bh)
+        .center()
+        .radius(bh / 2.)
+        .fill(badge_fill)
+        .border(1., t.field)
+        .inert()
+        .child(label(text, size.pick(9.5, 8.5), 650., badge_ink));
+    (badge, bw, bh)
+}
 
 fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
     let m = metrics(s);

@@ -297,18 +297,14 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
     };
     let n = r.badge(count);
     if n > 0 {
-        let badge = size.pick(16., 14.) * s.shell.motion.badge_scale();
-        let (badge_fill, badge_ink) = super::notification_badge_palette(s);
-        bell = bell.child(
-            row()
-                .key("notifications-badge")
-                .absolute(width - badge, 1.)
-                .size(badge, badge)
-                .center()
-                .radius(8.)
-                .fill(badge_fill)
-                .child(label(n.to_string(), size.pick(10., 9.), 650., badge_ink)),
-        )
+        let (badge, bw, _) = super::status_count_badge(
+            s,
+            t,
+            "notifications-badge",
+            n as u32,
+            s.shell.motion.badge_scale(),
+        );
+        bell = bell.child(badge.absolute((width - bw - 1.).max(0.), size.pick(3., 2.)))
     }
     panel.child(bell)
 }
