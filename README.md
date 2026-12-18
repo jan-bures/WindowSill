@@ -267,3 +267,11 @@ All user preferences and caches live strictly locally under **`%LOCALAPPDATA%\Wi
 - `cache/` — Local app catalog and scaled icon cache (safe to delete while closed to rebuild).
 
 WindowSill never sends telemetry, never writes to the Windows registry, and stores no window preview snapshots on disk.
+
+---
+
+## License
+
+WindowSill is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`). You are free to download, use, fork, modify, and share it for noncommercial purposes; commercial use or selling copies/forks is not permitted without separate permission.
+
+Required Notice: Copyright Jan Bureš (https://github.com/jan-bures/WindowSill)
