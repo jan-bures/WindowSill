@@ -429,7 +429,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
         let icon_s = size.pick(17., 15.);
         let extra = phone_badge_extra(badge_count, size);
         let icon_w = icon_s + extra;
-        let (badge, bw, _) = super::status_count_badge(s, t, "phone-badge", badge_count, 1.);
+        let (badge, bw, _) = super::status_count_badge(s, "phone-badge", badge_count, 1.);
         face = face.child(
             el().size(icon_w, face_h)
                 .min_w(icon_w)

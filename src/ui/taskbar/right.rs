@@ -299,7 +299,6 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
     if n > 0 {
         let (badge, bw, _) = super::status_count_badge(
             s,
-            t,
             "notifications-badge",
             n as u32,
             s.shell.motion.badge_scale(),

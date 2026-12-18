@@ -141,7 +141,6 @@ pub(super) fn notification_badge_palette(s: &State) -> (Color, Color) {
 }
 pub(super) fn status_count_badge(
     s: &State,
-    t: Theme,
     key: &'static str,
     n: u32,
     motion_scale: f32,
@@ -163,7 +162,6 @@ pub(super) fn status_count_badge(
         .center()
         .radius(bh / 2.)
         .fill(badge_fill)
-        .border(1., t.field)
         .inert()
         .child(label(text, size.pick(9.5, 8.5), 650., badge_ink));
     (badge, bw, bh)
@@ -221,7 +219,6 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
                     .center()
                     .radius(bh / 2.)
                     .fill(badge_fill)
-                    .border(1., t.field)
                     .inert()
                     .child(label(text, size.pick(9.5, 8.5), 650., badge_ink))
             }
@@ -232,7 +229,6 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
                     .size(d, d)
                     .radius(d / 2.)
                     .fill(badge_fill)
-                    .border(1.5, t.field)
                     .inert()
             }
         };
