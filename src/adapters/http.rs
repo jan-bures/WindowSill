@@ -157,6 +157,39 @@ pub fn json(client: &dyn HttpClient, url: &str, token: Option<&str>) -> Result<V
     })?)?;
     serde_json::from_str(&raw).map_err(|_| Error::Failed)
 }
+pub fn post_json(url: &str, body: &str) -> Result<Value> {
+    if !url.starts_with("https://") || url.chars().any(char::is_control) || body.len() > 65536 {
+        return Err(Error::Failed);
+    }
+    let headers = "Accept: application/json\r\nContent-Type: application/json\r\n";
+    let mut buf = vec![0; 2 * 1024 * 1024];
+    let mut used = 0;
+    let mut retry = [0; 128];
+    let status = unsafe {
+        fm_http(
+            wide("POST").as_ptr(),
+            wide(url).as_ptr(),
+            wide(headers).as_ptr(),
+            body.as_ptr(),
+            body.len() as u32,
+            retry.as_mut_ptr(),
+            128,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut used,
+        )
+    };
+    if status == 0 {
+        return Err(Error::Failed);
+    }
+    buf.truncate(used as usize);
+    let raw = check(Response {
+        status,
+        body: String::from_utf8(buf).map_err(|_| Error::Failed)?,
+        retry: String::from_utf16_lossy(retry.split(|c| *c == 0).next().unwrap()),
+    })?;
+    serde_json::from_str(&raw).map_err(|_| Error::Failed)
+}
 impl Error {
     pub fn delay(self, attempt: u32) -> Duration {
         Duration::from_secs(match self {
@@ -170,6 +203,10 @@ pub fn time(epoch: u64, local: bool) -> [u16; 8] {
     let mut t = [0; 8];
     unsafe { fm_time(epoch as i64, local.into(), &mut t) };
     t
+}
+pub fn system_timestamp(t: &[u16; 8]) -> Option<i64> {
+    let secs = unsafe { fm_timestamp(t) };
+    (secs >= 0).then_some(secs)
 }
 pub fn offset(epoch: u64) -> i64 {
     unsafe { fm_timestamp(&time(epoch, true)) - epoch as i64 }

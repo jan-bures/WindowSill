@@ -1,0 +1,1554 @@
+//! Built-in local AI subscription usage and pacing engine.
+//!
+//! Queries installed provider CLIs directly with their existing logins (Claude,
+//! Codex, Antigravity, OpenCode Go, Grok Build) and Devin's pinned HTTPS status
+//! endpoint via WinHTTP (no redirects, 2 MiB cap). Raw CLI output, credentials,
+//! and account identifiers are never logged or persisted.
+
+use super::{Provider, Window, window_name};
+use crate::adapters::http;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const DEVIN_API_ORIGIN: &str = "https://server.codeium.com";
+const DEVIN_STATUS_URL: &str =
+    "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus";
+
+#[derive(Debug, Clone)]
+struct RawWindow {
+    name: String,
+    used_exact: f64,
+    reset_epoch: Option<i64>,
+    exhausted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawProvider {
+    name: &'static str,
+    status: String,
+    windows: Vec<RawWindow>,
+}
+
+impl RawProvider {
+    fn unknown(name: &'static str) -> Self {
+        Self {
+            name,
+            status: "unknown".into(),
+            windows: vec![],
+        }
+    }
+    fn known(name: &'static str, windows: Vec<RawWindow>) -> Self {
+        let status = if windows.is_empty() {
+            "unknown"
+        } else {
+            "known"
+        };
+        Self {
+            name,
+            status: status.into(),
+            windows,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Observation {
+    provider: String,
+    window: String,
+    reset_epoch: i64,
+    observed_at: i64,
+    used: f64,
+}
+
+pub(super) struct PaceTracker {
+    cache_path: Option<PathBuf>,
+    history: Vec<Observation>,
+}
+
+impl PaceTracker {
+    pub(super) fn new() -> Self {
+        let cache_path = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|d| d.join("WindowSill").join("usage_observations.json"));
+        let history = cache_path
+            .as_deref()
+            .and_then(load_observations)
+            .unwrap_or_default();
+        Self {
+            cache_path,
+            history,
+        }
+    }
+
+    #[cfg(test)]
+    fn in_memory() -> Self {
+        Self {
+            cache_path: None,
+            history: vec![],
+        }
+    }
+
+    fn apply_and_record(
+        &mut self,
+        raw: Vec<RawProvider>,
+        now: i64,
+        today: [u16; 5],
+    ) -> Vec<Provider> {
+        self.history
+            .retain(|o| now.saturating_sub(o.observed_at) <= 3600 && o.observed_at <= now + 60);
+        let mut additions = Vec::new();
+        let mut out = Vec::with_capacity(raw.len());
+
+        for p in raw {
+            let mut windows = Vec::with_capacity(p.windows.len());
+            for w in p.windows {
+                let display_name = window_name(&w.name);
+                let used_clamped = w.used_exact.clamp(0.0, 100.0);
+                let pace = if w.exhausted || used_clamped >= 100.0 {
+                    "exhausted".into()
+                } else if let Some(reset_epoch) = w.reset_epoch {
+                    let prior = self
+                        .history
+                        .iter()
+                        .filter(|o| {
+                            o.provider == p.name
+                                && o.window == display_name
+                                && o.reset_epoch == reset_epoch
+                                && (60..=3600).contains(&(now - o.observed_at))
+                                && o.used >= 0.0
+                                && o.used <= used_clamped
+                        })
+                        .min_by_key(|o| o.observed_at);
+                    if let Some(a) = prior {
+                        let dt = (now - a.observed_at) as f64;
+                        let rate = (used_clamped - a.used) / dt;
+                        if rate > 0.0 {
+                            let end = now as f64 + (100.0 - used_clamped) / rate;
+                            if end < reset_epoch as f64 {
+                                "runs out before reset".into()
+                            } else {
+                                "lasts until reset".into()
+                            }
+                        } else {
+                            "lasts until reset".into()
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+
+                if let Some(reset_epoch) = w.reset_epoch {
+                    additions.push(Observation {
+                        provider: p.name.into(),
+                        window: display_name.clone(),
+                        reset_epoch,
+                        observed_at: now,
+                        used: used_clamped,
+                    });
+                }
+
+                let remaining_seconds =
+                    w.reset_epoch.filter(|&r| r > now).map(|r| (r - now) as u64);
+                let reset_local = w
+                    .reset_epoch
+                    .map(|r| format_reset_local(r, today))
+                    .unwrap_or_default();
+
+                windows.push(Window {
+                    name: display_name,
+                    used: used_clamped.round().min(100.0) as u32,
+                    remaining_seconds,
+                    reset_local,
+                    pace,
+                });
+            }
+            let status = if windows.is_empty() && p.status == "known" {
+                "Unavailable".into()
+            } else {
+                p.status
+            };
+            out.push(Provider {
+                name: p.name.into(),
+                status,
+                windows,
+            });
+        }
+
+        self.history.extend(additions);
+        if self.history.len() > 2000 {
+            let drain = self.history.len() - 2000;
+            self.history.drain(..drain);
+        }
+        if let Some(path) = &self.cache_path {
+            save_observations(path, &self.history);
+        }
+        out.sort_by_key(|p| p.windows.is_empty());
+        out
+    }
+}
+
+fn load_observations(path: &Path) -> Option<Vec<Observation>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let arr = serde_json::from_str::<Value>(&raw)
+        .ok()?
+        .as_array()?
+        .clone();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let (Some(provider), Some(window), Some(reset_epoch), Some(observed_at), Some(used)) = (
+            item["provider"].as_str(),
+            item["window"].as_str(),
+            item["reset_epoch"].as_i64(),
+            item["observed_at"].as_i64(),
+            item["used"].as_f64(),
+        ) else {
+            continue;
+        };
+        if used.is_finite() && (0.0..=100.0).contains(&used) {
+            out.push(Observation {
+                provider: provider.into(),
+                window: window.into(),
+                reset_epoch,
+                observed_at,
+                used,
+            });
+        }
+    }
+    Some(out)
+}
+
+fn save_observations(path: &Path, history: &[Observation]) {
+    let Some(parent) = path.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let rows: Vec<Value> = history
+        .iter()
+        .map(|o| {
+            json!({
+                "provider": o.provider,
+                "window": o.window,
+                "reset_epoch": o.reset_epoch,
+                "observed_at": o.observed_at,
+                "used": o.used,
+            })
+        })
+        .collect();
+    let Ok(bytes) = serde_json::to_vec(&rows) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+pub(super) fn query_all(pace: &mut PaceTracker) -> Vec<Provider> {
+    let home = user_home();
+    let now = utc_now();
+    let today = super::super::desktop::clock();
+
+    let raw = thread::scope(|scope| {
+        let h_claude = scope.spawn(move || claude_usage(now));
+        let h_codex = scope.spawn(move || codex_usage(now));
+        let h_agy = scope.spawn(|| antigravity_usage(home.as_deref(), now));
+        let h_opencode = scope.spawn(|| opencode_go_usage(home.as_deref(), now));
+        let h_devin = scope.spawn(|| devin_usage(home.as_deref(), now));
+        let h_grok = scope.spawn(|| grok_usage(home.as_deref(), now));
+
+        vec![
+            h_claude
+                .join()
+                .unwrap_or_else(|_| RawProvider::unknown("Claude")),
+            h_codex
+                .join()
+                .unwrap_or_else(|_| RawProvider::unknown("Codex")),
+            h_agy
+                .join()
+                .unwrap_or_else(|_| RawProvider::unknown("Antigravity")),
+            h_opencode
+                .join()
+                .unwrap_or_else(|_| RawProvider::unknown("OpenCode Go")),
+            h_devin
+                .join()
+                .unwrap_or_else(|_| RawProvider::unknown("Devin")),
+            h_grok
+                .join()
+                .unwrap_or_else(|_| RawProvider::unknown("Grok Build")),
+        ]
+    });
+
+    pace.apply_and_record(raw, utc_now(), today)
+}
+
+fn utc_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn user_home() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn format_reset_local(epoch: i64, today: [u16; 5]) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if epoch <= 0 {
+        return String::new();
+    }
+    let [year, month, _, day, hour, min, _, _] = http::time(epoch as u64, true);
+    if !(1..=12).contains(&month) {
+        return String::new();
+    }
+    if today[2..] == [day, month, year] {
+        format!("{hour:02}:{min:02}")
+    } else {
+        format!("{} {day} {hour:02}:{min:02}", MONTHS[month as usize - 1])
+    }
+}
+
+fn parse_iso8601_utc(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if !s.is_ascii() || s.len() < 19 {
+        return None;
+    }
+    let (base, offset_secs) = if let Some(b) = s.strip_suffix('Z').or_else(|| s.strip_suffix('z')) {
+        (b, 0i64)
+    } else {
+        let sign_pos = s[19..].rfind(['+', '-']).map(|p| p + 19)?;
+        let (b, tz) = s.split_at(sign_pos);
+        let sign = if tz.starts_with('-') { -1i64 } else { 1i64 };
+        let tz = &tz[1..];
+        let (hh, mm) = if let Some((h, m)) = tz.split_once(':') {
+            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+        } else if tz.len() == 4 {
+            (tz[..2].parse::<i64>().ok()?, tz[2..].parse::<i64>().ok()?)
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+            return None;
+        }
+        (b, sign * (hh * 3600 + mm * 60))
+    };
+    let utc = http::timestamp(base)? as i64;
+    Some(utc - offset_secs)
+}
+
+fn local_wall_to_epoch(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> Option<i64> {
+    let wall = [year, month, 0, day, hour, minute, 0, 0];
+    let target = http::system_timestamp(&wall)?;
+    // Two fixed-point steps invert SystemTimeToTzSpecificLocalTimeEx with exact Windows DST rules.
+    let mut guess = target;
+    for _ in 0..2 {
+        let local = http::time(guess.max(0) as u64, true);
+        let local_as_utc = http::system_timestamp(&local)?;
+        let offset = local_as_utc - guess;
+        guess = target - offset;
+    }
+    Some(guess)
+}
+
+fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn build_command(exe: &Path, args: &[&str]) -> Command {
+    let is_batch = exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let mut cmd = if is_batch {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/D").arg("/C").arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    };
+    cmd.args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn read_bounded<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = reader
+        .by_ref()
+        .take(MAX_OUTPUT_BYTES as u64)
+        .read_to_end(&mut out);
+    out
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel_on_stderr: Option<&'static [&'static str]>,
+) -> Option<(i32, Vec<u8>, bool)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+
+    let out_handle = thread::spawn(move || read_bounded(stdout));
+    let flagged = Arc::new(AtomicBool::new(false));
+    let flagged_err = Arc::clone(&flagged);
+    let err_handle = thread::spawn(move || {
+        if let Some(needles) = cancel_on_stderr {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            let mut total = 0usize;
+            while total < MAX_OUTPUT_BYTES {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        let text = String::from_utf8_lossy(&line);
+                        if needles.iter().any(|needle| text.contains(needle)) {
+                            flagged_err.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = read_bounded(stderr);
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if flagged.load(Ordering::SeqCst) {
+            terminate_child(&mut child);
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_child(&mut child);
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => {
+                terminate_child(&mut child);
+                break None;
+            }
+        }
+    };
+
+    let bytes = out_handle.join().unwrap_or_default();
+    let _ = err_handle.join();
+    if flagged.load(Ordering::SeqCst) {
+        return Some((1, vec![], true));
+    }
+    let code = status?.code().unwrap_or(1);
+    Some((code, bytes, false))
+}
+
+fn json_number(v: &Value) -> Option<f64> {
+    if v.is_boolean() {
+        return None;
+    }
+    v.as_f64().filter(|n| n.is_finite())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Claude (`claude -p --no-session-persistence /usage`)
+// ---------------------------------------------------------------------------
+
+fn parse_month(mon: &str) -> Option<u16> {
+    match mon {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_claude_reset(text: &str, now: i64) -> Option<i64> {
+    // Format: "Nov 19, 9:59am (Europe/Prague)" or "Nov 19, 10am (UTC)"
+    let text = text.trim();
+    let (before_zone, zone_part) = text.rsplit_once(" (")?;
+    let zone = zone_part.strip_suffix(')')?;
+    if zone.is_empty() {
+        return None;
+    }
+    let (date_part, time_part) = before_zone.split_once(", ")?;
+    let (mon_str, day_str) = date_part.split_once(' ')?;
+    let month = parse_month(mon_str)?;
+    let day: u16 = day_str.parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time_digits, is_pm) = if let Some(t) = time_part.strip_suffix("am") {
+        (t, false)
+    } else if let Some(t) = time_part.strip_suffix("pm") {
+        (t, true)
+    } else {
+        return None;
+    };
+    let (hour_raw, minute) = if let Some((h, m)) = time_digits.split_once(':') {
+        (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?)
+    } else {
+        (time_digits.parse::<u16>().ok()?, 0u16)
+    };
+    if !(1..=12).contains(&hour_raw) || minute > 59 {
+        return None;
+    }
+    let hour = (hour_raw % 12) + if is_pm { 12 } else { 0 };
+    let is_utc = matches!(zone, "UTC" | "Etc/UTC" | "GMT");
+    let current_year = http::time(now.max(0) as u64, !is_utc)[0];
+
+    for year in [current_year, current_year + 1] {
+        let epoch = if is_utc {
+            http::system_timestamp(&[year, month, 0, day, hour, minute, 0, 0])?
+        } else {
+            local_wall_to_epoch(year, month, day, hour, minute)?
+        };
+        if epoch >= now - 60 {
+            return Some(epoch);
+        }
+    }
+    None
+}
+
+fn parse_claude(text: &str, now: i64) -> Option<RawProvider> {
+    let mut windows = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let (name, rest) = if let Some(r) = line.strip_prefix("Current session: ") {
+            ("session".to_owned(), r)
+        } else if let Some(after) = line.strip_prefix("Current week (") {
+            let (model, r) = after.split_once("): ")?;
+            if !matches!(model, "all models" | "Fable" | "Opus" | "Sonnet" | "Haiku") {
+                return None;
+            }
+            (format!("weekly {model}"), r)
+        } else if line.starts_with("Current week") || line.starts_with("Current session") {
+            return None;
+        } else {
+            continue;
+        };
+
+        let (pct_str, tail) = rest.split_once("% used")?;
+        let used: f64 = pct_str.trim().parse().ok()?;
+        if !used.is_finite() || !(0.0..=100.0).contains(&used) {
+            return None;
+        }
+
+        let mut reset_epoch = None;
+        let tail = tail.trim();
+        if !tail.is_empty() {
+            // Split on middle dot (U+00B7) or bullet (U+2022) segments.
+            let mut segments = tail
+                .split(['·', '•'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut found_reset = false;
+            for seg in &mut segments {
+                if let Some(reset_text) = seg.strip_prefix("resets ") {
+                    let ts = parse_claude_reset(reset_text, now)?;
+                    if ts <= now {
+                        return None;
+                    }
+                    reset_epoch = Some(ts);
+                    found_reset = true;
+                } else if found_reset {
+                    return None;
+                }
+            }
+        }
+
+        windows.push(RawWindow {
+            name,
+            used_exact: used,
+            reset_epoch,
+            exhausted: used >= 100.0,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(RawProvider::known("Claude", windows))
+}
+
+fn claude_usage(now: i64) -> RawProvider {
+    let Some(exe) = find_on_path(&["claude.exe", "claude.cmd", "claude"]) else {
+        return RawProvider::unknown("Claude");
+    };
+    let cmd = build_command(&exe, &["-p", "--no-session-persistence", "/usage"]);
+    let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(90), None) else {
+        return RawProvider::unknown("Claude");
+    };
+    if code != 0 {
+        return RawProvider::unknown("Claude");
+    }
+    let text = String::from_utf8_lossy(&stdout);
+    parse_claude(&text, now).unwrap_or_else(|| RawProvider::unknown("Claude"))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Codex (`codex app-server --stdio` JSON-RPC)
+// ---------------------------------------------------------------------------
+
+fn parse_codex(result: &Value, now: i64) -> Option<RawProvider> {
+    let limits = result.get("rateLimits")?.as_object()?;
+    let mut windows = Vec::new();
+    for slot in ["primary", "secondary"] {
+        let Some(w) = limits.get(slot) else { continue };
+        if w.is_null() {
+            continue;
+        }
+        let obj = w.as_object()?;
+        let minutes = json_number(obj.get("windowDurationMins")?)?;
+        let used = json_number(obj.get("usedPercent")?)?;
+        let resets_at = json_number(obj.get("resetsAt")?)?;
+        if minutes <= 0.0 || !(0.0..=100.0).contains(&used) || resets_at <= now as f64 {
+            return None;
+        }
+        windows.push(RawWindow {
+            name: format!("{} min", minutes.round() as u64),
+            used_exact: used,
+            reset_epoch: Some(resets_at.round() as i64),
+            exhausted: used >= 100.0,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(RawProvider::known("Codex", windows))
+}
+
+fn codex_usage(now: i64) -> RawProvider {
+    let Some(exe) = find_on_path(&["codex.exe", "codex.cmd", "codex"]) else {
+        return RawProvider::unknown("Codex");
+    };
+    let mut cmd = build_command(&exe, &["app-server", "--stdio"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return RawProvider::unknown("Codex");
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        terminate_child(&mut child);
+        return RawProvider::unknown("Codex");
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        terminate_child(&mut child);
+        return RawProvider::unknown("Codex");
+    };
+
+    let (tx, rx) = mpsc::channel::<Option<Value>>();
+    let reader = thread::spawn(move || {
+        let mut buf = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut total = 0usize;
+        while total < MAX_OUTPUT_BYTES {
+            line.clear();
+            match buf.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total += n;
+                    let parsed = serde_json::from_str::<Value>(&line).ok();
+                    if tx.send(parsed).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(None);
+    });
+
+    let init = json!({
+        "id": 1,
+        "method": "initialize",
+        "params": { "clientInfo": { "name": "WindowSill", "version": "0.25" } }
+    });
+    let mut result_val = None;
+    if writeln!(stdin, "{init}").is_ok() && stdin.flush().is_ok() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let Ok(Some(msg)) = rx.recv_timeout(remaining) else {
+                break;
+            };
+            let Some(obj) = msg.as_object() else { break };
+            if obj.get("id").and_then(Value::as_i64) == Some(1) {
+                if obj.contains_key("error") {
+                    break;
+                }
+                let initialized = json!({ "method": "initialized" });
+                let req = json!({
+                    "id": 2,
+                    "method": "account/rateLimits/read",
+                    "params": { "excludeResetCreditDetails": true }
+                });
+                if writeln!(stdin, "{initialized}").is_err()
+                    || writeln!(stdin, "{req}").is_err()
+                    || stdin.flush().is_err()
+                {
+                    break;
+                }
+            } else if obj.get("id").and_then(Value::as_i64) == Some(2) {
+                if !obj.contains_key("error") {
+                    result_val = obj.get("result").cloned();
+                }
+                break;
+            }
+        }
+    }
+
+    drop(stdin);
+    let stop_by = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < stop_by => thread::sleep(Duration::from_millis(25)),
+            _ => {
+                terminate_child(&mut child);
+                break;
+            }
+        }
+    }
+    let _ = reader.join();
+
+    result_val
+        .and_then(|v| parse_codex(&v, now))
+        .unwrap_or_else(|| RawProvider::unknown("Codex"))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Antigravity (`agy -p /usage --output-format json`)
+// ---------------------------------------------------------------------------
+
+fn parse_antigravity(result: &Value, now: i64) -> Option<RawProvider> {
+    if result.get("status")?.as_str()? != "SUCCESS" {
+        return None;
+    }
+    let command = result.get("command")?.as_object()?;
+    if command.get("name")?.as_str()? != "usage" {
+        return None;
+    }
+    let groups = command.get("data")?.get("groups")?.as_array()?;
+    let mut windows = Vec::new();
+    for group in groups {
+        let g = group.as_object()?;
+        let name = g.get("name")?.as_str()?.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return None;
+        }
+        let buckets = g.get("buckets")?.as_array()?;
+        for bucket in buckets {
+            let b = bucket.as_object()?;
+            let Some(period) = b.get("window").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(period, "5h" | "weekly") {
+                continue;
+            }
+            let Some(remaining) = b.get("remaining_fraction").and_then(json_number) else {
+                continue;
+            };
+            if !(0.0..=1.0).contains(&remaining) {
+                continue;
+            }
+            let reset_epoch = match b.get("reset_time").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => {
+                    let Some(ts) = parse_iso8601_utc(s).filter(|&ts| ts > now) else {
+                        continue;
+                    };
+                    Some(ts)
+                }
+                _ => None,
+            };
+            let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+            windows.push(RawWindow {
+                name: format!("{name} ({period})"),
+                used_exact: used,
+                reset_epoch,
+                exhausted: used >= 100.0,
+            });
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(RawProvider::known("Antigravity", windows))
+}
+
+fn antigravity_executable(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(exe) = find_on_path(&["agy.exe", "agy.cmd", "agy"]) {
+        return Some(exe);
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local).join("agy").join("bin").join("agy.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let mut roots = Vec::new();
+    if let Some(t3) = env::var_os("T3CODE_HOME") {
+        roots.push(PathBuf::from(t3));
+    }
+    if let Some(h) = home {
+        roots.push(h.join(".t3"));
+    }
+    for root in roots {
+        let managed = root
+            .join("tools")
+            .join("antigravity-acp")
+            .join(format!("win32-{arch}"));
+        let Ok(raw) = fs::read_to_string(managed.join("active.json")) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(release_id) = val.get("releaseId").and_then(Value::as_str) else {
+            continue;
+        };
+        if release_id.len() == 64
+            && release_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            let candidate = managed.join("versions").join(release_id).join("agy.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn antigravity_env(source: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut env_map: HashMap<String, String> = source
+        .iter()
+        .filter(|(k, _)| {
+            let up = k.to_ascii_uppercase();
+            !up.starts_with("ANTIGRAVITY_") && !up.starts_with("AGY_ACP_")
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let gemini_key = env_map
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("GEMINI_HOME"))
+        .cloned();
+    if let Some(gk) = gemini_key {
+        let gh = PathBuf::from(&env_map[&gk]);
+        let app_data = source
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ANTIGRAVITY_APP_DATA_DIR"))
+            .map(|(_, v)| PathBuf::from(v));
+        let is_acp_parent = app_data
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|p| p == gh.as_path());
+        let acp_only = gh.join("antigravity-acp").is_dir() && !gh.join("antigravity-cli").is_dir();
+        if is_acp_parent || acp_only {
+            env_map.remove(&gk);
+        }
+    }
+    env_map
+}
+
+fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
+    let Some(exe) = antigravity_executable(home) else {
+        return RawProvider::unknown("Antigravity");
+    };
+    let source_env: HashMap<String, String> = env::vars().collect();
+    let clean_env = antigravity_env(&source_env);
+
+    let mut ver_cmd = build_command(&exe, &["--version"]);
+    ver_cmd.env_clear().envs(&clean_env);
+    let Some((code, stdout, _)) = run_with_timeout(ver_cmd, Duration::from_secs(5), None) else {
+        return RawProvider::unknown("Antigravity");
+    };
+    let version = String::from_utf8_lossy(&stdout);
+    if code != 0 || parse_semver(&version).is_none_or(|v| v < (1, 5, 14)) {
+        return RawProvider::unknown("Antigravity");
+    }
+
+    let mut cmd = build_command(
+        &exe,
+        &[
+            "--settings",
+            r#"{"disableSlashCommands":false}"#,
+            "--log-file",
+            "NUL",
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+        ],
+    );
+    cmd.env_clear().envs(&clean_env);
+    let Some((code, stdout, auth_required)) = run_with_timeout(
+        cmd,
+        Duration::from_secs(20),
+        Some(&["Authentication required", "Please sign in"]),
+    ) else {
+        return RawProvider::unknown("Antigravity");
+    };
+    if auth_required || code != 0 {
+        return RawProvider::unknown("Antigravity");
+    }
+    serde_json::from_slice::<Value>(&stdout)
+        .ok()
+        .and_then(|v| parse_antigravity(&v, now))
+        .unwrap_or_else(|| RawProvider::unknown("Antigravity"))
+}
+
+// ---------------------------------------------------------------------------
+// 4. OpenCode Go (`opencode api --standalone GET /api/experimental/usage/limits`)
+// ---------------------------------------------------------------------------
+
+fn parse_opencode_go(result: &Value, now: i64) -> Option<RawProvider> {
+    let data = result.get("data")?.as_object()?;
+    let go = data.get("go")?.as_object()?;
+    let specs = [
+        ("rolling", "5h"),
+        ("weekly", "weekly"),
+        ("monthly", "monthly"),
+    ];
+    let mut windows = Vec::with_capacity(3);
+    for (key, label) in specs {
+        let meter = go.get(key)?.as_object()?;
+        let used = json_number(meter.get("percent")?)?;
+        let limited = meter.get("limited")?.as_bool()?;
+        let resets_ms = json_number(meter.get("resetsAt")?)?;
+        let reset_epoch = (resets_ms / 1000.0).round() as i64;
+        if !(0.0..=100.0).contains(&used) || reset_epoch <= now {
+            return None;
+        }
+        windows.push(RawWindow {
+            name: label.into(),
+            used_exact: used,
+            reset_epoch: Some(reset_epoch),
+            exhausted: limited || used >= 100.0,
+        });
+    }
+    Some(RawProvider::known("OpenCode Go", windows))
+}
+
+fn unwrap_opencode_cmd(path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+        && let Some(parent) = path.parent()
+    {
+        let direct = parent
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli")
+            .join("bin")
+            .join("opencode.exe");
+        if direct.is_file() {
+            return direct;
+        }
+    }
+    path
+}
+
+fn opencode_executable(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(exe) = find_on_path(&["opencode.exe", "opencode.cmd", "opencode"]) {
+        return Some(unwrap_opencode_cmd(exe));
+    }
+    let candidate = home?.join(".opencode").join("bin").join("opencode.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+fn opencode_go_usage(home: Option<&Path>, now: i64) -> RawProvider {
+    let Some(exe) = opencode_executable(home) else {
+        return RawProvider::unknown("OpenCode Go");
+    };
+    let cmd = build_command(
+        &exe,
+        &[
+            "api",
+            "--standalone",
+            "GET",
+            "/api/experimental/usage/limits",
+        ],
+    );
+    let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(25), None) else {
+        return RawProvider::unknown("OpenCode Go");
+    };
+    if code != 0 {
+        return RawProvider::unknown("OpenCode Go");
+    }
+    serde_json::from_slice::<Value>(&stdout)
+        .ok()
+        .and_then(|v| parse_opencode_go(&v, now))
+        .unwrap_or_else(|| RawProvider::unknown("OpenCode Go"))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Devin (pinned HTTPS POST to SeatManagementService/GetUserStatus)
+// ---------------------------------------------------------------------------
+
+fn parse_devin_toml(raw: &str) -> Option<(String, Option<String>)> {
+    let mut api_key = None;
+    let mut server_url = None;
+    let mut in_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if !matches!(key, "windsurf_api_key" | "api_server_url") {
+            continue;
+        }
+        let val = parse_toml_string(v.trim())?;
+        if key == "windsurf_api_key" {
+            api_key = Some(val);
+        } else {
+            server_url = Some(val);
+        }
+    }
+    let key = api_key?.trim().to_owned();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, server_url))
+}
+
+fn parse_toml_string(v: &str) -> Option<String> {
+    if let Some(rest) = v.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    _ => return None,
+                },
+                _ => out.push(c),
+            }
+        }
+        None
+    } else if let Some(rest) = v.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_owned())
+    } else {
+        None
+    }
+}
+
+fn devin_reset_unix(v: &Value) -> Option<Option<i64>> {
+    if v.is_null() {
+        return Some(None);
+    }
+    let ts = if let Some(s) = v.as_str() {
+        if s.is_empty() || s.len() > 12 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<i64>().ok()?
+    } else {
+        let n = json_number(v)?;
+        if n < 0.0 {
+            return None;
+        }
+        n.round() as i64
+    };
+    Some((ts != 0).then_some(ts))
+}
+
+fn parse_devin(result: &Value, now: i64) -> Option<RawProvider> {
+    let plan_status = result.get("userStatus")?.get("planStatus")?.as_object()?;
+    let plan_info = match plan_status.get("planInfo") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_object()?),
+    };
+    let hide_daily = match plan_info.and_then(|p| p.get("hideDailyQuota")) {
+        None => false,
+        Some(v) => v.as_bool()?,
+    };
+    let hide_weekly = match plan_info.and_then(|p| p.get("hideWeeklyQuota")) {
+        None => false,
+        Some(v) => v.as_bool()?,
+    };
+    let billing_strategy = match plan_info.and_then(|p| p.get("billingStrategy")) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str()?),
+    };
+
+    let specs = [
+        (
+            "daily",
+            "dailyQuotaRemainingPercent",
+            "dailyQuotaResetAtUnix",
+            hide_daily,
+        ),
+        (
+            "weekly",
+            "weeklyQuotaRemainingPercent",
+            "weeklyQuotaResetAtUnix",
+            hide_weekly,
+        ),
+    ];
+    let mut windows = Vec::new();
+    for (label, pct_key, reset_key, hidden) in specs {
+        if hidden {
+            continue;
+        }
+        let pct_val = plan_status.get(pct_key).filter(|v| !v.is_null());
+        let reset_val = plan_status.get(reset_key).filter(|v| !v.is_null());
+        if pct_val.is_none() && reset_val.is_none() {
+            continue;
+        }
+        let reset = match reset_val {
+            Some(v) => devin_reset_unix(v)?,
+            None => None,
+        };
+        if let Some(ts) = reset
+            && ts <= now
+        {
+            return None;
+        }
+        let remaining = if let Some(v) = pct_val {
+            json_number(v)?
+        } else if billing_strategy == Some("BILLING_STRATEGY_QUOTA") && reset.is_some() {
+            // Proto3 JSON omits zero scalar values (0% remaining == 100% used).
+            0.0
+        } else {
+            return None;
+        };
+        if !(0.0..=100.0).contains(&remaining) {
+            return None;
+        }
+        let used = (100.0 - remaining).clamp(0.0, 100.0);
+        windows.push(RawWindow {
+            name: label.into(),
+            used_exact: used,
+            reset_epoch: reset,
+            exhausted: used >= 100.0,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(RawProvider::known("Devin", windows))
+}
+
+fn devin_credentials_path(home: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(appdata) = env::var_os("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join("devin")
+                .join("credentials.toml"),
+        );
+    }
+    if let Some(h) = home {
+        candidates.push(
+            h.join("AppData")
+                .join("Roaming")
+                .join("devin")
+                .join("credentials.toml"),
+        );
+        candidates.push(h.join(".config").join("devin").join("credentials.toml"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn devin_usage(home: Option<&Path>, now: i64) -> RawProvider {
+    let Some(cred_path) = devin_credentials_path(home) else {
+        return RawProvider::unknown("Devin");
+    };
+    let Ok(raw_toml) = fs::read_to_string(cred_path) else {
+        return RawProvider::unknown("Devin");
+    };
+    let Some((api_key, server_url)) = parse_devin_toml(&raw_toml) else {
+        return RawProvider::unknown("Devin");
+    };
+    if let Some(url) = server_url
+        && url.trim_end_matches('/') != DEVIN_API_ORIGIN
+    {
+        return RawProvider::unknown("Devin");
+    }
+    let body = json!({
+        "metadata": {
+            "api_key": api_key,
+            "ide_name": "chisel",
+            "ide_version": "1.0.0",
+            "extension_name": "chisel",
+            "extension_version": "1.0.0",
+        }
+    })
+    .to_string();
+    // Pinned HTTPS origin, redirects disabled by fm_http.
+    http::post_json(DEVIN_STATUS_URL, &body)
+        .ok()
+        .and_then(|v| parse_devin(&v, now))
+        .unwrap_or_else(|| RawProvider::unknown("Devin"))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Grok Build (`grok usage --json`)
+// ---------------------------------------------------------------------------
+
+fn parse_grok(result: &Value, now: i64) -> Option<RawProvider> {
+    if result.get("status")?.as_str()? != "ok" {
+        return None;
+    }
+    let period = result
+        .get("period")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("weekly")
+        .to_ascii_lowercase();
+    let used = json_number(result.get("usedPercent")?)?;
+    if !(0.0..=100.0).contains(&used) {
+        return None;
+    }
+    let reset_epoch = match result.get("resetsAt").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() => {
+            let ts = parse_iso8601_utc(s)?;
+            (ts > now).then_some(ts)
+        }
+        _ => None,
+    };
+    Some(RawProvider::known(
+        "Grok Build",
+        vec![RawWindow {
+            name: period,
+            used_exact: used,
+            reset_epoch,
+            exhausted: used >= 100.0,
+        }],
+    ))
+}
+
+fn grok_executable(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(exe) = find_on_path(&["grok.exe", "grok.cmd", "grok"]) {
+        return Some(exe);
+    }
+    let candidate = home?.join(".grok").join("bin").join("grok.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+fn grok_usage(home: Option<&Path>, now: i64) -> RawProvider {
+    let Some(exe) = grok_executable(home) else {
+        return RawProvider::unknown("Grok Build");
+    };
+    let cmd = build_command(&exe, &["usage", "--json"]);
+    let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(20), None) else {
+        return RawProvider::unknown("Grok Build");
+    };
+    if code != 0 {
+        return RawProvider::unknown("Grok Build");
+    }
+    serde_json::from_slice::<Value>(&stdout)
+        .ok()
+        .and_then(|v| parse_grok(&v, now))
+        .unwrap_or_else(|| RawProvider::unknown("Grok Build"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_claude_and_resets() {
+        let now = parse_iso8601_utc("2026-11-15T12:00:00Z").unwrap();
+        let sample = "\
+Current session: 0% used
+Current week (all models): 60% used · day 7 of 7 · resets Nov 19, 9:59am (UTC)
+Current week (Fable): 2.5% used · resets Nov 19, 10am (UTC)";
+        let p = parse_claude(sample, now).unwrap();
+        assert_eq!(p.name, "Claude");
+        assert_eq!(p.windows.len(), 3);
+        assert_eq!(p.windows[0].name, "session");
+        assert!(p.windows[0].reset_epoch.is_none());
+        assert_eq!(p.windows[1].name, "weekly all models");
+        assert_eq!(p.windows[1].used_exact, 60.0);
+        assert_eq!(
+            p.windows[1].reset_epoch,
+            parse_iso8601_utc("2026-11-19T09:59:00Z")
+        );
+        assert_eq!(p.windows[2].name, "weekly Fable");
+        assert_eq!(
+            p.windows[2].reset_epoch,
+            parse_iso8601_utc("2026-11-19T10:00:00Z")
+        );
+        assert!(parse_claude("Current week (all models): sixty percent", now).is_none());
+        assert!(parse_claude("Current week (UnknownModel): 10% used", now).is_none());
+    }
+
+    #[test]
+    fn parse_codex_and_fail_closed() {
+        let now = 2000;
+        let ok = json!({
+            "accountId": "private-should-never-appear",
+            "rateLimits": {
+                "primary": { "usedPercent": 18.4, "windowDurationMins": 300, "resetsAt": 4000 },
+                "secondary": { "usedPercent": 73, "windowDurationMins": 10080, "resetsAt": 8000 }
+            }
+        });
+        let p = parse_codex(&ok, now).unwrap();
+        assert_eq!(p.windows.len(), 2);
+        assert_eq!(p.windows[0].name, "300 min");
+        assert_eq!(p.windows[1].name, "10080 min");
+        assert!(
+            parse_codex(
+                &json!({"rateLimits": {"primary": {"usedPercent": 101, "windowDurationMins": 300, "resetsAt": 4000}}}),
+                now
+            )
+            .is_none()
+        );
+        assert!(parse_codex(&json!({"rateLimits": {}}), now).is_none());
+    }
+
+    #[test]
+    fn parse_antigravity_groups_and_env_scrubbing() {
+        let now = parse_iso8601_utc("2026-11-22T11:00:00Z").unwrap();
+        let report = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": 0.875, "reset_time": "2026-11-22T12:00:00Z"},
+                                {"window": "weekly", "remaining_fraction": 1.0}
+                            ]
+                        },
+                        {
+                            "name": "Gemini 4 Argon",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-11-26T12:00:00Z"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let p = parse_antigravity(&report, now).unwrap();
+        assert_eq!(p.windows.len(), 3);
+        assert!((p.windows[0].used_exact - 12.5).abs() < 1e-6);
+        assert!(p.windows[1].reset_epoch.is_none());
+        assert!(p.windows[2].exhausted);
+        assert!(
+            parse_antigravity(&json!({"status": "SUCCESS", "response": "100%"}), now).is_none()
+        );
+
+        let mut env_map = HashMap::new();
+        env_map.insert("PATH".into(), "C:\\Windows".into());
+        env_map.insert("ANTIGRAVITY_TOKEN".into(), "secret".into());
+        env_map.insert("AGY_ACP_PORT".into(), "1234".into());
+        env_map.insert("ANTIGRAVITY_APP_DATA_DIR".into(), "C:\\acp\\app".into());
+        env_map.insert("GEMINI_HOME".into(), "C:\\acp".into());
+        let cleaned = antigravity_env(&env_map);
+        assert!(cleaned.contains_key("PATH"));
+        assert!(!cleaned.contains_key("ANTIGRAVITY_TOKEN"));
+        assert!(!cleaned.contains_key("AGY_ACP_PORT"));
+        assert!(!cleaned.contains_key("GEMINI_HOME"));
+    }
+
+    #[test]
+    fn parse_opencode_devin_and_grok() {
+        let now = 1_796_530_000;
+        let oc = json!({
+            "data": {
+                "go": {
+                    "rolling": { "percent": 5, "limited": false, "resetsAt": (now + 3600) * 1000 },
+                    "weekly": { "percent": 59, "limited": false, "resetsAt": (now + 86400) * 1000 },
+                    "monthly": { "percent": 100, "limited": true, "resetsAt": (now + 604800) * 1000 }
+                }
+            }
+        });
+        let p = parse_opencode_go(&oc, now).unwrap();
+        assert_eq!(p.windows.len(), 3);
+        assert!(p.windows[2].exhausted);
+        assert!(parse_opencode_go(&json!({"data": null}), now).is_none());
+
+        let (key, url) = parse_devin_toml(
+            "# comment\nwindsurf_api_key = \"synthetic-key\"\napi_server_url = 'https://server.codeium.com/'\n[other]\nwindsurf_api_key = \"ignored\"\n",
+        )
+        .unwrap();
+        assert_eq!(key, "synthetic-key");
+        assert_eq!(url.as_deref(), Some("https://server.codeium.com/"));
+
+        let devin = json!({
+            "userStatus": {
+                "planStatus": {
+                    "planInfo": {
+                        "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                        "hideDailyQuota": false,
+                        "hideWeeklyQuota": false
+                    },
+                    "dailyQuotaResetAtUnix": (now + 7200).to_string(),
+                    "weeklyQuotaRemainingPercent": 50,
+                    "weeklyQuotaResetAtUnix": now + 100_000
+                }
+            }
+        });
+        let dp = parse_devin(&devin, now).unwrap();
+        assert_eq!(dp.windows.len(), 2);
+        // Omitted dailyQuotaRemainingPercent on BILLING_STRATEGY_QUOTA with reset => 100% used.
+        assert_eq!(dp.windows[0].used_exact, 100.0);
+        assert!(dp.windows[0].exhausted);
+        assert_eq!(dp.windows[1].used_exact, 50.0);
+
+        let grok = json!({
+            "status": "ok",
+            "period": "weekly",
+            "usedPercent": 83.12,
+            "resetsAt": "2027-01-01T00:00:00Z"
+        });
+        let gp = parse_grok(&grok, now).unwrap();
+        assert_eq!(gp.name, "Grok Build");
+        assert_eq!(gp.windows[0].name, "weekly");
+        assert!((gp.windows[0].used_exact - 83.12).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pace_tracker_computes_on_pace_fast_and_exhausted() {
+        let mut tracker = PaceTracker::in_memory();
+        let t0 = 1_797_000_000;
+        let reset = t0 + 3600;
+        let today = [12, 0, 18, 12, 2026];
+
+        // First observation: pace unknown ("")
+        let first = tracker.apply_and_record(
+            vec![RawProvider::known(
+                "Codex",
+                vec![RawWindow {
+                    name: "300 min".into(),
+                    used_exact: 20.0,
+                    reset_epoch: Some(reset),
+                    exhausted: false,
+                }],
+            )],
+            t0,
+            today,
+        );
+        assert_eq!(first[0].windows[0].pace, "");
+
+        // 10 minutes later, +5% used => 30%/hr => needs 2.67h to reach 100%, reset in 50m => lasts until reset.
+        let second = tracker.apply_and_record(
+            vec![RawProvider::known(
+                "Codex",
+                vec![RawWindow {
+                    name: "300 min".into(),
+                    used_exact: 25.0,
+                    reset_epoch: Some(reset),
+                    exhausted: false,
+                }],
+            )],
+            t0 + 600,
+            today,
+        );
+        assert_eq!(second[0].windows[0].pace, "lasts until reset");
+
+        // 20 minutes later, +50% used from t0 (70% total) => 150%/hr => runs out in 12m < 40m left => runs out before reset.
+        let third = tracker.apply_and_record(
+            vec![RawProvider::known(
+                "Codex",
+                vec![RawWindow {
+                    name: "300 min".into(),
+                    used_exact: 70.0,
+                    reset_epoch: Some(reset),
+                    exhausted: false,
+                }],
+            )],
+            t0 + 1200,
+            today,
+        );
+        assert_eq!(third[0].windows[0].pace, "runs out before reset");
+    }
+}

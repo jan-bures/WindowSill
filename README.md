@@ -242,8 +242,17 @@ To build a brand-new live tile type directly in WindowSill (great for coding age
 4. **Render the tile faces** in [src/ui/tiles.rs](src/ui/tiles.rs) inside `live_tile(...)`: handle `Medium`, `Wide`, and `Large` layouts (and pass `app_mark` / `live_mark(...)` into `footer(...)` so OS notification counts still appear cleanly when your adapter doesn't display them elsewhere).
 5. **Add unit tests** covering payload parsing, expiry/error fallback, and layout invariants, then run `cargo +1.98.1 test --locked`.
 
-### AI Usage Widget Integration
-When the **AI Usage** taskbar module is enabled, WindowSill periodically executes `agent-usage --json` in the background (every 5 minutes and on manual refresh). Any CLI on `PATH` named `agent-usage` outputting a JSON array of provider usage objects (`provider`, `status`, `windows[]` with `name`, `used_percent`, `remaining_seconds`, `reset_local`, `pace`) will populate the taskbar rings and flyout automatically.
+### AI Usage Widget (Built-In)
+When the **AI Usage** taskbar module is enabled, WindowSill includes a built-in native Rust usage and pacing engine (zero external wrapper dependency) that queries your installed CLIs concurrently every 5 minutes and on manual refresh:
+
+- **Claude** (`claude -p --no-session-persistence /usage`)
+- **Codex** (`codex app-server --stdio` → `account/rateLimits/read`)
+- **Antigravity** (`agy -p /usage --output-format json`)
+- **OpenCode Go** (`opencode api --standalone GET /api/experimental/usage/limits`)
+- **Devin** (pinned HTTPS POST to `https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus` using Devin's local `credentials.toml`, redirects disabled)
+- **Grok Build** (`grok usage --json`)
+
+Sanitized percentage/reset observations are cached locally in `%LOCALAPPDATA%\WindowSill\usage_observations.json` to compute pacing (`On pace` / `Fast pace` / `Exhausted`). If you also want a standalone terminal CLI & agent skill, see [agent-usage](https://github.com/jan-bures/agent-usage).
 
 ---
 
@@ -254,6 +263,7 @@ All user preferences and caches live strictly locally under **`%LOCALAPPDATA%\Wi
 - `state.json` — Start board layout, groups, folders, taskbar pills, theme, and window dimensions.
 - `grants.bin` — DPAPI-encrypted OAuth grants (machine/user-scoped).
 - `oauth.json` — Optional local OAuth client IDs (never committed to git).
+- `usage_observations.json` — Sanitized AI usage percentage/reset observations used for pacing estimates (no credentials or raw output).
 - `cache/` — Local app catalog and scaled icon cache (safe to delete while closed to rebuild).
 
 WindowSill never sends telemetry, never writes to the Windows registry, and stores no window preview snapshots on disk.

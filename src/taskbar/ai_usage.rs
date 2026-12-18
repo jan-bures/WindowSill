@@ -1,5 +1,7 @@
+mod sources;
+
 use serde_json::Value;
-use std::{os::windows::process::CommandExt, process::Command, sync::mpsc, time::Duration};
+use std::{sync::mpsc, time::Duration};
 
 #[derive(Debug)]
 pub struct Window {
@@ -255,43 +257,9 @@ fn parse(bytes: &[u8], today: [u16; 5]) -> Option<Vec<Provider>> {
     Some(providers)
 }
 
-fn query() -> Option<Vec<Provider>> {
-    let run = |exe: &str, args: &[&str]| {
-        Command::new(exe)
-            .args(args)
-            .creation_flags(0x0800_0000)
-            .output()
-    };
-    let out = match run("agent-usage", &["--json"]) {
-        Ok(out) => out,
-        Err(_) => {
-            let cmd = run("cmd.exe", &["/D", "/C", "agent-usage", "--json"]).ok()?;
-            if cmd.status.code() == Some(9009)
-                || cmd.status.code() == Some(1) && cmd.stdout.is_empty()
-            {
-                run(
-                    "powershell.exe",
-                    &[
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "$script = Get-Command agent-usage.ps1 -ErrorAction Stop; & $script.Source --json; if (!$?) { exit 1 }",
-                    ],
-                )
-                .ok()?
-            } else {
-                cmd
-            }
-        }
-    };
-    if !out.status.success() {
-        return None;
-    }
-    parse(&out.stdout, super::desktop::clock())
-}
 struct Worker {
     refresh: mpsc::SyncSender<()>,
-    updates: mpsc::Receiver<Option<Vec<Provider>>>,
+    updates: mpsc::Receiver<Vec<Provider>>,
 }
 #[derive(Default)]
 pub struct Usage {
@@ -369,8 +337,9 @@ impl Usage {
             let (tx, updates) = mpsc::channel();
             let wake = wake.clone();
             std::thread::spawn(move || {
+                let mut pace = sources::PaceTracker::new();
                 loop {
-                    if tx.send(query()).is_err() {
+                    if tx.send(sources::query_all(&mut pace)).is_err() {
                         break;
                     }
                     wake();
@@ -389,12 +358,12 @@ impl Usage {
             return false;
         };
         self.loading = false;
-        self.failed = next.is_none();
-        if let Some(providers) = next {
-            self.accept(providers, std::time::Instant::now());
+        let any_live = next.iter().any(|p| !p.windows.is_empty());
+        let had_live = self.providers.iter().any(|p| !p.windows.is_empty());
+        self.failed = !any_live && had_live;
+        self.accept(next, std::time::Instant::now());
+        if any_live || !had_live {
             self.updated = Some(format!("{:02}:{:02}", clock[0], clock[1]));
-        } else {
-            self.accept(vec![], std::time::Instant::now())
         }
         true
     }
