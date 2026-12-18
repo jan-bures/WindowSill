@@ -164,6 +164,7 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
     item = item.child(image(s, g, t, icon).absolute(inset, inset + hop));
     if let Some(mark) = s.app_badge_for_group(g) {
         let size = s.prefs.taskbar.size;
+        let badge_fill = rgb(if s.prefs.dark { 0xe03e3e } else { 0xc42b1c });
         let badge = match mark {
             attention::Mark::Count(n) => {
                 let text = if n > 99 { "99+".into() } else { n.to_string() };
@@ -179,7 +180,7 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
                     .size(bw, bh)
                     .center()
                     .radius(bh / 2.)
-                    .fill(accent)
+                    .fill(badge_fill)
                     .border(1., t.field)
                     .inert()
                     .child(label(text, size.pick(9.5, 8.5), 650., WHITE))
@@ -190,7 +191,7 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
                     .absolute((m.slot - d - 3.).max(0.), 3.)
                     .size(d, d)
                     .radius(d / 2.)
-                    .fill(accent)
+                    .fill(badge_fill)
                     .border(1.5, t.field)
                     .inert()
             }

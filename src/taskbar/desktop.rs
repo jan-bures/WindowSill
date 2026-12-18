@@ -33,6 +33,7 @@ unsafe extern "C" {
     pub fn tb_animate() -> bool;
     pub fn tb_end_task(pid: u32, hwnd: u64);
     fn tb_native_overflow() -> u64;
+    fn tb_native_notifications() -> bool;
     pub fn tb_enable();
     pub fn tb_set_strip_height(dip: i32);
     pub fn tb_focus_bar(monitor: u64);
@@ -52,6 +53,9 @@ unsafe extern "C" {
 }
 pub(super) fn open_native_quick_settings() -> bool {
     !cfg!(test) && unsafe { tb_native_quick_settings() }
+}
+pub(super) fn open_native_notifications() -> bool {
+    !cfg!(test) && unsafe { tb_native_notifications() }
 }
 pub(super) fn open_native_systray_overflow() -> u64 {
     if cfg!(test) {

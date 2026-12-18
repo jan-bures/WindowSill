@@ -136,6 +136,7 @@ fn active(r: &Right, popup: Option<&Popup>, id: u64, kind: Surface) -> bool {
     popup.is_some_and(|p| p.monitor == id && p.kind == kind)
         || kind == QuickSettings && r.native_quick_open
         || kind == Overflow && r.native_overflow_open
+        || kind == Notifications && r.native_notifications_open
 }
 fn chevron(open: bool) -> char {
     if open { '\u{e70d}' } else { '\u{e70e}' }
@@ -289,7 +290,12 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
         size.pick(17., 15.),
         t.fg,
     ));
-    let n = r.badge(s.notices().len());
+    let count = if s.prefs.taskbar.notifications_native && s.split_start() {
+        r.toast_count()
+    } else {
+        s.notices().len()
+    };
+    let n = r.badge(count);
     if n > 0 {
         let badge = size.pick(16., 14.) * s.shell.motion.badge_scale();
         bell = bell.child(
@@ -1623,7 +1629,9 @@ fn native_and_mirrored_active_states() {
     assert!(!active(&r, None, 1, Overflow));
     r.native_overflow_open = true;
     assert_eq!(chevron(active(&r, None, 1, Overflow)), '\u{e70d}');
-    for kind in [Overflow, QuickSettings] {
+    r.native_notifications_open = true;
+    assert!(active(&r, None, 1, Notifications));
+    for kind in [Overflow, QuickSettings, Notifications] {
         let popup = Popup::new(kind, 1, String::new());
         assert!(active(&Right::default(), Some(&popup), 1, kind));
         assert!(!active(&Right::default(), Some(&popup), 2, kind));

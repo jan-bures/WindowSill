@@ -245,7 +245,7 @@ impl State {
             }
             ToggleNotifications => {
                 let x = m.bounds.width() as f32 * 96. / m.dpi.max(1) as f32 - 24.;
-                self.show_surface(m.id, String::new(), x, Surface::Notifications, tx);
+                self.status_click(m.id, x, 34., Surface::Notifications, tx);
             }
             ActivateSlot(index) => {
                 if let Some(g) = self.groups(m.id).get(index) {

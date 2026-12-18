@@ -898,6 +898,10 @@ impl State {
                 self.native_tray(id, x, width, kind, tx);
                 return;
             }
+            if kind == Surface::Notifications && self.prefs.taskbar.notifications_native {
+                self.native_tray(id, x, width, kind, tx);
+                return;
+            }
         }
         self.show_surface(id, String::new(), x, kind, tx);
     }
@@ -938,6 +942,7 @@ impl State {
                     let lease = native_flyout::Lease(match kind {
                         Surface::Keyboard => right::native_input(),
                         Surface::QuickSettings => u64::from(desktop::open_native_quick_settings()),
+                        Surface::Notifications => u64::from(desktop::open_native_notifications()),
                         _ => desktop::open_native_systray_overflow(),
                     });
                     handle.update(move |s, tx| {

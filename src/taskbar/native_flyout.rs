@@ -1,12 +1,29 @@
 use super::*;
 
 unsafe extern "C" {
-    fn tb_native_flyout_state(quick: bool, current: u64, rect: *mut Rect, foreground: bool) -> u64;
+    fn tb_native_flyout_state(kind: i32, current: u64, rect: *mut Rect, foreground: bool) -> u64;
+    fn tb_clip_native_notifications(
+        hwnd: u64,
+        monitor_right: i32,
+        bar_top: i32,
+        work_top: i32,
+        dpi: i32,
+        visible_rect: *mut Rect,
+    ) -> bool;
+    fn tb_restore_native_notifications();
     fn tb_tray_lease(token: u64, keep: bool) -> bool;
     pub(super) fn tb_input_focus() -> u64;
     fn tb_input_state(before: u64, current: u64, rect: *mut Rect) -> u64;
     fn tb_flyout_buttons() -> i32;
-    fn tb_dismiss_native_flyout(quick: bool, hwnd: u64, retry: bool);
+    fn tb_dismiss_native_flyout(kind: i32, hwnd: u64, retry: bool);
+}
+
+fn native_kind(kind: Surface) -> i32 {
+    match kind {
+        Surface::QuickSettings => 1,
+        Surface::Notifications => 2,
+        _ => 0,
+    }
 }
 
 const POLL: Duration = Duration::from_millis(25);
@@ -94,15 +111,19 @@ impl Shell {
     fn native_highlight(&mut self, kind: Surface, open: bool) {
         self.right.native_quick_open = open && kind == Surface::QuickSettings;
         self.right.native_overflow_open = open && kind == Surface::Overflow;
+        self.right.native_notifications_open = open && kind == Surface::Notifications;
     }
     fn close_native(&mut self, kind: Surface, hwnd: u64) {
         self.native_highlight(kind, false);
         if kind == Surface::Keyboard || hwnd == 0 || cfg!(test) {
+            if kind == Surface::Notifications && !cfg!(test) {
+                unsafe { tb_restore_native_notifications() };
+            }
             return;
         }
-        let quick = kind == Surface::QuickSettings;
+        let native = native_kind(kind);
         unsafe {
-            tb_dismiss_native_flyout(quick, hwnd, false);
+            tb_dismiss_native_flyout(native, hwnd, false);
         }
         // Give Escape and Windows light-dismiss time to finish. Revalidate
         // this exact HWND before a fallback toggle. UIA stays off the UI thread.
@@ -112,7 +133,7 @@ impl Shell {
             std::thread::sleep(DEBOUNCE);
             if token.load(std::sync::atomic::Ordering::Relaxed) == generation {
                 unsafe {
-                    tb_dismiss_native_flyout(quick, hwnd, true);
+                    tb_dismiss_native_flyout(native, hwnd, true);
                 }
             }
         });
@@ -142,8 +163,7 @@ impl Shell {
             return false;
         }
         let mut r = Rect::default();
-        let hwnd =
-            unsafe { tb_native_flyout_state(kind == Surface::QuickSettings, 0, &mut r, false) };
+        let hwnd = unsafe { tb_native_flyout_state(native_kind(kind), 0, &mut r, false) };
         if hwnd != 0 {
             self.close_native(kind, hwnd);
             return true;
@@ -210,7 +230,7 @@ impl Shell {
                 tb_input_state(w.before, w.hwnd, &mut rect)
             } else {
                 tb_native_flyout_state(
-                    w.kind == Surface::QuickSettings,
+                    native_kind(w.kind),
                     w.hwnd,
                     &mut rect,
                     opening && !w.cancel_on_visible,
@@ -223,6 +243,9 @@ impl Shell {
                 || (keyboard && now - w.since >= DEBOUNCE && unsafe { tb_flyout_buttons() != 0 })
                 || w.since.elapsed() >= Duration::from_millis(1500)
             {
+                if w.kind == Surface::Notifications {
+                    unsafe { tb_restore_native_notifications() };
+                }
                 if !opening && desktop::cursor().is_some_and(|pt| w.button.contains(pt)) {
                     self.native_blur = Some((w.kind, w.monitor, now));
                 }
@@ -235,6 +258,23 @@ impl Shell {
                 return !opening;
             }
         } else {
+            if w.kind == Surface::Notifications
+                && let Some((m, bar)) = desktop::placement(w.monitor)
+            {
+                let mut clipped = rect;
+                if unsafe {
+                    tb_clip_native_notifications(
+                        hwnd,
+                        m.bounds.right,
+                        bar.y,
+                        m.work.y,
+                        m.dpi as i32,
+                        &mut clipped,
+                    )
+                } {
+                    rect = clipped;
+                }
+            }
             if w.lease.0 > 1 && !unsafe { tb_tray_lease(w.lease.0, true) } {
                 self.native_highlight(w.kind, false);
                 return true;

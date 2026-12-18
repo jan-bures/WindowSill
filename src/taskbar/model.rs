@@ -357,6 +357,7 @@ pub struct TaskbarPrefs {
     pub size: TaskbarSize,
     pub replace_shell: bool,
     pub quick_settings_native: bool,
+    pub notifications_native: bool,
     pub systray_native: bool,
     pub input_switcher_native: bool,
     pub tray_promoted: Vec<String>,
@@ -378,6 +379,7 @@ impl Default for TaskbarPrefs {
             size: TaskbarSize::default(),
             replace_shell: true,
             quick_settings_native: true,
+            notifications_native: true,
             systray_native: true,
             input_switcher_native: false,
             tray_promoted: vec![],
@@ -423,6 +425,7 @@ impl TaskbarPrefs {
         self.ai_usage_show_left = defaults.ai_usage_show_left;
         self.ai_usage_selected.clear();
         self.quick_settings_native = defaults.quick_settings_native;
+        self.notifications_native = defaults.notifications_native;
         self.systray_native = defaults.systray_native;
         self.input_switcher_native = defaults.input_switcher_native;
     }
@@ -610,6 +613,7 @@ impl TaskbarPrefs {
             ("ai_usage_show_left", &mut prefs.ai_usage_show_left),
             ("replace_shell", &mut prefs.replace_shell),
             ("quick_settings_native", &mut prefs.quick_settings_native),
+            ("notifications_native", &mut prefs.notifications_native),
             ("systray_native", &mut prefs.systray_native),
             ("input_switcher_native", &mut prefs.input_switcher_native),
         ] {
@@ -640,6 +644,7 @@ impl TaskbarPrefs {
         v["taskbar_size"] = json!(format!("{:?}", self.size));
         v["replace_shell"] = json!(self.replace_shell);
         v["quick_settings_native"] = json!(self.quick_settings_native);
+        v["notifications_native"] = json!(self.notifications_native);
         v["systray_native"] = json!(self.systray_native);
         v["input_switcher_native"] = json!(self.input_switcher_native);
         v["tray_promoted"] = json!(self.tray_promoted);

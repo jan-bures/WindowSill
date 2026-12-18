@@ -145,6 +145,7 @@ pub struct Notice {
 pub struct Right {
     pub native_quick_open: bool,
     pub native_overflow_open: bool,
+    pub native_notifications_open: bool,
     pub controls: Controls,
     pub brightness: Option<u8>,
     pub tray: Vec<TrayItem>,
@@ -244,6 +245,9 @@ impl Right {
             .iter()
             .filter(|item| !item.promoted(prefs))
             .count()
+    }
+    pub fn toast_count(&self) -> usize {
+        self.toasts.len()
     }
     pub fn refresh_on_open(&self, kind: Surface) {
         let Some(w) = &self.worker else { return };

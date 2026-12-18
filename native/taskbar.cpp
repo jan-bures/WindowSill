@@ -25,6 +25,7 @@ bool shell_hook();
 void shell_unhook();
 extern "C" void tb_cleanup() noexcept;
 extern "C" void tb_dwm_preview_clear() noexcept;
+extern "C" void tb_restore_native_notifications() noexcept;
 
 extern "C" bool tb_interactive() noexcept;
 static bool localWindow(HWND h) {
@@ -510,6 +511,7 @@ extern "C" bool tb_replacing() noexcept { return replacing.load(); }
 extern "C" void tb_cleanup() noexcept {
   std::lock_guard lock(lifecycle);
   tb_dwm_preview_clear();
+  tb_restore_native_notifications();
   enabled = false;
   for (auto h : allBars()) {
     DWORD_PTR ptr = 0;

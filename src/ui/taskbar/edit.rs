@@ -1005,6 +1005,12 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
             "Keyboard layouts",
             p.input_switcher_native,
         ),
+        (
+            '\u{ea8f}',
+            "Notifications",
+            "Notification center",
+            p.notifications_native,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -1022,7 +1028,8 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
                 match i {
                     0 => p.quick_settings_native = j == 0,
                     1 => p.systray_native = j == 0,
-                    _ => p.input_switcher_native = j == 0,
+                    2 => p.input_switcher_native = j == 0,
+                    _ => p.notifications_native = j == 0,
                 }
                 s.save()
             },

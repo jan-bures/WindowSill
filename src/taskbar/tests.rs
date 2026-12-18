@@ -852,6 +852,7 @@ fn v18_state_defaults_and_tray_preferences_round_trip() {
     TaskbarPrefs::default().write(&mut value);
     for field in [
         "quick_settings_native",
+        "notifications_native",
         "systray_native",
         "input_switcher_native",
         "tray_promoted",
@@ -864,9 +865,15 @@ fn v18_state_defaults_and_tray_preferences_round_trip() {
     let mut prefs = Prefs::load(Some(path.clone()));
     assert!(!prefs.damaged && prefs.prepare_catalog(&[], false));
     let p = &mut prefs.taskbar;
-    assert!(p.clock.show_seconds && p.quick_settings_native && p.systray_native);
+    assert!(
+        p.clock.show_seconds
+            && p.quick_settings_native
+            && p.notifications_native
+            && p.systray_native
+    );
     assert!(p.tray_promoted.is_empty() && p.tray_demoted.is_empty());
     p.quick_settings_native = false;
+    p.notifications_native = false;
     p.systray_native = false;
     assert!(!p.input_switcher_native);
     p.input_switcher_native = true;
@@ -886,7 +893,7 @@ fn settings_reset_restores_native_overflow_without_losing_tray_overrides() {
     p.reset_layout();
     assert!(!p.systray_native);
     p.reset_defaults();
-    assert!(p.systray_native && p.quick_settings_native);
+    assert!(p.systray_native && p.quick_settings_native && p.notifications_native);
     assert_eq!(p.tray_promoted, ["mail"]);
 }
 

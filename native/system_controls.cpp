@@ -19,6 +19,7 @@
 #include <mutex>
 #include <shlobj.h>
 #include <knownfolders.h>
+#include <uiautomation.h>
 #include <vector>
 #include <wrl/client.h>
 
@@ -300,9 +301,9 @@ extern "C" int tb_brightness(int value) noexcept {
   return result;
 }
 
-static bool toggle_quick() noexcept {
+static bool toggle_win_chord(WORD vk) noexcept {
   INPUT keys[4]{};
-  const WORD codes[] = {VK_LWIN, 'A', 'A', VK_LWIN};
+  const WORD codes[] = {VK_LWIN, vk, vk, VK_LWIN};
   for (int i = 0; i < 4; ++i) {
     keys[i].type = INPUT_KEYBOARD;
     keys[i].ki.wVk = codes[i];
@@ -318,6 +319,8 @@ static bool toggle_quick() noexcept {
   }
   return sent == 4;
 }
+static bool toggle_quick() noexcept { return toggle_win_chord('A'); }
+static bool toggle_notifications() noexcept { return toggle_win_chord('N'); }
 
 extern "C" bool tb_interactive() noexcept;
 extern "C" ULONGLONG tb_native_overflow() noexcept;
@@ -335,6 +338,18 @@ extern "C" bool tb_native_quick_settings() noexcept {
   return reinterpret_cast<INT_PTR>(result) > 32 || toggle_quick();
 }
 
+extern "C" bool tb_native_notifications() noexcept {
+  if (!tb_interactive())
+    return false;
+  AllowSetForegroundWindow(ASFW_ANY);
+  const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  auto result = ShellExecuteW(nullptr, L"open", L"ms-actioncenter:", nullptr,
+                              nullptr, SW_SHOWNORMAL);
+  if (SUCCEEDED(apartment))
+    CoUninitialize();
+  return reinterpret_cast<INT_PTR>(result) > 32 || toggle_notifications();
+}
+
 // Kept independent of HWND discovery so the policy can be tested off desktop.
 extern "C" bool tb_quick_owner_name(const wchar_t *name) noexcept {
   return name && (!_wcsicmp(name, L"ShellHost.exe") ||
@@ -342,14 +357,16 @@ extern "C" bool tb_quick_owner_name(const wchar_t *name) noexcept {
 }
 
 namespace {
-bool shell_owner(HWND h, bool quick, bool input = false) noexcept {
+// kind: 0 = Overflow, 1 = QuickSettings, 2 = Notifications, 3 = Input
+bool shell_owner(HWND h, int kind) noexcept {
   DWORD pid = 0, shell = 0;
   if (!GetWindowThreadProcessId(h, &pid))
     return false;
-  if (!quick && GetWindowThreadProcessId(GetShellWindow(), &shell) && pid == shell)
+  if (kind == 0)
+    return GetWindowThreadProcessId(GetShellWindow(), &shell) && pid == shell;
+  if (kind == 3 && GetWindowThreadProcessId(GetShellWindow(), &shell) &&
+      pid == shell)
     return true;
-  if (!quick && !input)
-    return false;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!process)
     return false;
@@ -358,9 +375,14 @@ bool shell_owner(HWND h, bool quick, bool input = false) noexcept {
   bool ok = QueryFullProcessImageNameW(process, 0, path, &size);
   CloseHandle(process);
   auto name = ok ? wcsrchr(path, L'\\') : nullptr;
-  return name && (input ? (!_wcsicmp(name + 1, L"TextInputHost.exe") ||
-                           !_wcsicmp(name + 1, L"ShellHost.exe"))
-                        : tb_quick_owner_name(name + 1));
+  if (!name)
+    return false;
+  if (kind == 3)
+    return !_wcsicmp(name + 1, L"TextInputHost.exe") ||
+           !_wcsicmp(name + 1, L"ShellHost.exe");
+  if (kind == 2)
+    return !_wcsicmp(name + 1, L"ShellExperienceHost.exe");
+  return tb_quick_owner_name(name + 1);
 }
 bool visible_flyout(HWND h, RECT &r) noexcept {
   DWORD cloaked = 0;
@@ -369,7 +391,67 @@ bool visible_flyout(HWND h, RECT &r) noexcept {
          !cloaked && GetWindowRect(h, &r) && !IsRectEmpty(&r) &&
          MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
 }
+
+struct NotificationClip {
+  HWND hwnd = nullptr;
+  int orig_x = 0;
+  int orig_y = 0;
+  int desired_x = 0;
+  int desired_y = 0;
+  int clip_bottom = 0;
+  bool clipped = false;
+};
+std::mutex g_clip_mutex;
+NotificationClip g_clip;
+
+bool query_notification_grids(HWND h, RECT &notif, bool &has_notif, RECT &cal,
+                              bool &has_cal) noexcept {
+  has_notif = false;
+  has_cal = false;
+  const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  if (FAILED(init) && init != RPC_E_CHANGED_MODE)
+    return false;
+  bool ok = false;
+  {
+    ComPtr<IUIAutomation> uia;
+    ComPtr<IUIAutomationElement> root;
+    ComPtr<IUIAutomationCondition> cond;
+    ComPtr<IUIAutomationElementArray> children;
+    if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
+                                   CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) &&
+        uia && SUCCEEDED(uia->ElementFromHandle(h, &root)) && root &&
+        SUCCEEDED(uia->CreateTrueCondition(&cond)) && cond &&
+        SUCCEEDED(root->FindAll(TreeScope_Children, cond.Get(), &children)) &&
+        children) {
+      int len = 0;
+      children->get_Length(&len);
+      for (int i = 0; i < len && i < 16; ++i) {
+        ComPtr<IUIAutomationElement> child;
+        if (FAILED(children->GetElement(i, &child)) || !child)
+          continue;
+        BSTR aid = nullptr;
+        if (FAILED(child->get_CurrentAutomationId(&aid)) || !aid)
+          continue;
+        RECT r{};
+        const bool got_rect = SUCCEEDED(child->get_CurrentBoundingRectangle(&r)) &&
+                              r.right > r.left && r.bottom > r.top;
+        if (!wcscmp(aid, L"NotificationCenterGrid") && got_rect) {
+          notif = r;
+          has_notif = true;
+        } else if (!wcscmp(aid, L"CalendarCenterGrid") && got_rect) {
+          cal = r;
+          has_cal = true;
+        }
+        SysFreeString(aid);
+      }
+      ok = true;
+    }
+  }
+  if (SUCCEEDED(init))
+    CoUninitialize();
+  return ok;
 }
+} // namespace
 
 // Only track the foreground popup produced by this invocation. Generic
 // XAML hosts may also serve unrelated surfaces. Never focus or send keys
@@ -384,20 +466,115 @@ extern "C" HWND tb_input_state(HWND before, HWND current, RECT *rect) noexcept {
       !GetClassNameW(h, cls, ARRAYSIZE(cls)) ||
       (wcscmp(cls, L"InputIndicator") && wcscmp(cls, L"PopupHost") &&
        wcscmp(cls, L"InputApp") && wcscmp(cls, L"Windows.UI.Core.CoreWindow")) ||
-      !shell_owner(h, false, true) || !visible_flyout(h, *rect))
+      !shell_owner(h, 3) || !visible_flyout(h, *rect))
     return nullptr;
   return h;
 }
 
+extern "C" bool tb_clip_native_notifications(HWND h, int monitor_right,
+                                             int bar_top, int work_top, int dpi,
+                                             RECT *visible_rect) noexcept {
+  if (!tb_interactive() || !h || !visible_rect)
+    return false;
+  RECT wr{};
+  if (!visible_flyout(h, wr))
+    return false;
+  const int win_w = wr.right - wr.left;
+  const int win_h = wr.bottom - wr.top;
+  if (win_w <= 0 || win_h <= 0)
+    return false;
+  if (dpi <= 0)
+    dpi = 96;
+
+  std::lock_guard lock(g_clip_mutex);
+  if (g_clip.clipped && g_clip.hwnd == h) {
+    if (wr.left != g_clip.desired_x || wr.top != g_clip.desired_y) {
+      SetWindowPos(h, nullptr, g_clip.desired_x, g_clip.desired_y, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    visible_rect->left = g_clip.desired_x;
+    visible_rect->top = g_clip.desired_y;
+    visible_rect->right = g_clip.desired_x + win_w;
+    visible_rect->bottom = g_clip.desired_y + g_clip.clip_bottom;
+    return true;
+  }
+
+  RECT notif{}, cal{};
+  bool has_notif = false, has_cal = false;
+  if (!query_notification_grids(h, notif, has_notif, cal, has_cal) ||
+      !has_notif)
+    return false;
+
+  if (!has_cal) {
+    *visible_rect = wr;
+    return true;
+  }
+
+  const int notif_top_rel = notif.top - wr.top;
+  const int notif_bottom_rel = notif.bottom - wr.top;
+  const int cal_top_rel = cal.top - wr.top;
+  const int gap_pad = MulDiv(6, dpi, 96);
+  int clip_bottom = cal_top_rel > notif_bottom_rel
+                        ? std::min(notif_bottom_rel + gap_pad, cal_top_rel - 1)
+                        : notif_bottom_rel;
+  const int min_clip = MulDiv(48, dpi, 96);
+  clip_bottom = std::clamp(clip_bottom, std::min(min_clip, win_h), win_h);
+
+  HRGN rgn = CreateRectRgn(0, 0, win_w, clip_bottom);
+  if (!rgn)
+    return false;
+  if (!SetWindowRgn(h, rgn, TRUE)) {
+    DeleteObject(rgn);
+    return false;
+  }
+
+  const int bar_gap = MulDiv(10, dpi, 96);
+  const int top_pad = MulDiv(4, dpi, 96);
+  int desired_y = (bar_top - bar_gap) - notif_bottom_rel;
+  if (desired_y + notif_top_rel < work_top + top_pad)
+    desired_y = work_top + top_pad - notif_top_rel;
+  const int desired_x = monitor_right - win_w;
+
+  g_clip = NotificationClip{h, wr.left, wr.top, desired_x, desired_y,
+                            clip_bottom, true};
+  SetWindowPos(h, nullptr, desired_x, desired_y, 0, 0,
+               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+  visible_rect->left = desired_x;
+  visible_rect->top = desired_y;
+  visible_rect->right = desired_x + win_w;
+  visible_rect->bottom = desired_y + clip_bottom;
+  return true;
+}
+
+extern "C" void tb_restore_native_notifications() noexcept {
+  std::lock_guard lock(g_clip_mutex);
+  if (g_clip.clipped && g_clip.hwnd && IsWindow(g_clip.hwnd)) {
+    SetWindowRgn(g_clip.hwnd, nullptr, FALSE);
+    SetWindowPos(g_clip.hwnd, nullptr, g_clip.orig_x, g_clip.orig_y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+  g_clip = {};
+}
+
 // FindWindowEx also includes modern shell windows omitted by EnumWindows.
 // Bind to one HWND once it appears, never follow a replacement during dismissal.
-extern "C" HWND tb_native_flyout_state(bool quick, HWND current, RECT *rect,
+// kind: 0 = Overflow, 1 = QuickSettings, 2 = Notifications
+extern "C" HWND tb_native_flyout_state(int kind, HWND current, RECT *rect,
                                        bool foreground) noexcept {
   if (!tb_interactive() || !rect)
     return nullptr;
-  const wchar_t *classes[] = {
-      quick ? L"ControlCenterWindow" : L"TopLevelWindowForOverflowXamlIsland",
-      quick ? L"Windows.UI.Core.CoreWindow" : L"NotifyIconOverflowWindow"};
+  const wchar_t *classes[2] = {nullptr, nullptr};
+  if (kind == 0) {
+    classes[0] = L"TopLevelWindowForOverflowXamlIsland";
+    classes[1] = L"NotifyIconOverflowWindow";
+  } else if (kind == 1) {
+    classes[0] = L"ControlCenterWindow";
+    classes[1] = L"Windows.UI.Core.CoreWindow";
+  } else {
+    classes[0] = L"Windows.UI.Core.CoreWindow";
+    classes[1] = L"Windows.UI.Core.CoreWindow";
+  }
   auto found = [foreground](HWND h) {
     if (foreground) {
       DWORD pid = 0;
@@ -411,13 +588,16 @@ extern "C" HWND tb_native_flyout_state(bool quick, HWND current, RECT *rect,
     wchar_t cls[80]{};
     return GetClassNameW(current, cls, ARRAYSIZE(cls)) &&
                    (!wcscmp(cls, classes[0]) || !wcscmp(cls, classes[1])) &&
-                   visible_flyout(current, *rect) && shell_owner(current, quick)
-               ? found(current) : nullptr;
+                   visible_flyout(current, *rect) && shell_owner(current, kind)
+               ? found(current)
+               : nullptr;
   }
-  for (auto cls : classes) {
+  for (int i = 0; i < 2; ++i) {
+    if (i == 1 && !wcscmp(classes[0], classes[1]))
+      break;
     HWND h = nullptr;
-    while ((h = FindWindowExW(nullptr, h, cls, nullptr))) {
-      if (!visible_flyout(h, *rect) || !shell_owner(h, quick))
+    while ((h = FindWindowExW(nullptr, h, classes[i], nullptr))) {
+      if (!visible_flyout(h, *rect) || !shell_owner(h, kind))
         continue;
       return found(h);
     }
@@ -436,15 +616,28 @@ extern "C" bool tb_flyout_needs_toggle(bool quick, bool retry, bool foreground) 
   return retry || (quick && !foreground);
 }
 
-extern "C" void tb_dismiss_native_flyout(bool quick, HWND h, bool retry) noexcept {
+extern "C" void tb_dismiss_native_flyout(int kind, HWND h, bool retry) noexcept {
   RECT r{};
-  if (!h || !tb_native_flyout_state(quick, h, &r, false))
+  if (!h || !tb_native_flyout_state(kind, h, &r, false)) {
+    if (kind == 2)
+      tb_restore_native_notifications();
     return;
-  if (tb_flyout_needs_toggle(quick, retry, GetForegroundWindow() == h)) {
-    if (quick)
+  }
+  if (tb_flyout_needs_toggle(kind != 0, retry, GetForegroundWindow() == h)) {
+    if (kind == 1)
       toggle_quick();
+    else if (kind == 2)
+      toggle_notifications();
     else
       tb_tray_lease(tb_native_overflow(), false);
+    if (kind == 2 && retry) {
+      for (int i = 0; i < 12; ++i) {
+        Sleep(25);
+        if (!visible_flyout(h, r))
+          break;
+      }
+      tb_restore_native_notifications();
+    }
     return;
   }
   PostMessageW(h, WM_KEYDOWN, VK_ESCAPE, 0x00010001);
