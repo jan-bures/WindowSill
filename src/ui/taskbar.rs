@@ -129,6 +129,17 @@ fn preview(id: u64, key: String, x: f32, tx: &mut Tx) {
         s.show_surface(id, key, center, Surface::Preview, tx);
     });
 }
+pub(super) fn notification_badge_palette(s: &State) -> (Color, Color) {
+    let color = s.prefs.taskbar.notification_badge_color;
+    let fill = rgb(color.rgb_hex(s.prefs.dark, s.system_accent));
+    let ink = if color.use_dark_text(s.prefs.dark, s.system_accent) {
+        rgb(0x111111)
+    } else {
+        WHITE
+    };
+    (fill, ink)
+}
+
 fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
     let m = metrics(s);
     let motion = s
@@ -164,7 +175,7 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
     item = item.child(image(s, g, t, icon).absolute(inset, inset + hop));
     if let Some(mark) = s.app_badge_for_group(g) {
         let size = s.prefs.taskbar.size;
-        let badge_fill = rgb(if s.prefs.dark { 0xe03e3e } else { 0xc42b1c });
+        let (badge_fill, badge_ink) = notification_badge_palette(s);
         let badge = match mark {
             attention::Mark::Count(n) => {
                 let text = if n > 99 { "99+".into() } else { n.to_string() };
@@ -183,7 +194,7 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
                     .fill(badge_fill)
                     .border(1., t.field)
                     .inert()
-                    .child(label(text, size.pick(9.5, 8.5), 650., WHITE))
+                    .child(label(text, size.pick(9.5, 8.5), 650., badge_ink))
             }
             attention::Mark::Dot => {
                 let d = size.pick(9., 8.);

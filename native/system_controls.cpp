@@ -338,18 +338,6 @@ extern "C" bool tb_native_quick_settings() noexcept {
   return reinterpret_cast<INT_PTR>(result) > 32 || toggle_quick();
 }
 
-extern "C" bool tb_native_notifications() noexcept {
-  if (!tb_interactive())
-    return false;
-  AllowSetForegroundWindow(ASFW_ANY);
-  const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  auto result = ShellExecuteW(nullptr, L"open", L"ms-actioncenter:", nullptr,
-                              nullptr, SW_SHOWNORMAL);
-  if (SUCCEEDED(apartment))
-    CoUninitialize();
-  return reinterpret_cast<INT_PTR>(result) > 32 || toggle_notifications();
-}
-
 // Kept independent of HWND discovery so the policy can be tested off desktop.
 extern "C" bool tb_quick_owner_name(const wchar_t *name) noexcept {
   return name && (!_wcsicmp(name, L"ShellHost.exe") ||
@@ -396,6 +384,8 @@ struct NotificationClip {
   HWND hwnd = nullptr;
   int orig_x = 0;
   int orig_y = 0;
+  int orig_rgn_type = ERROR;
+  RECT orig_rgn_box{};
   int desired_x = 0;
   int desired_y = 0;
   int clip_bottom = 0;
@@ -415,35 +405,34 @@ bool query_notification_grids(HWND h, RECT &notif, bool &has_notif, RECT &cal,
   {
     ComPtr<IUIAutomation> uia;
     ComPtr<IUIAutomationElement> root;
-    ComPtr<IUIAutomationCondition> cond;
-    ComPtr<IUIAutomationElementArray> children;
     if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
                                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) &&
-        uia && SUCCEEDED(uia->ElementFromHandle(h, &root)) && root &&
-        SUCCEEDED(uia->CreateTrueCondition(&cond)) && cond &&
-        SUCCEEDED(root->FindAll(TreeScope_Children, cond.Get(), &children)) &&
-        children) {
-      int len = 0;
-      children->get_Length(&len);
-      for (int i = 0; i < len && i < 16; ++i) {
-        ComPtr<IUIAutomationElement> child;
-        if (FAILED(children->GetElement(i, &child)) || !child)
-          continue;
-        BSTR aid = nullptr;
-        if (FAILED(child->get_CurrentAutomationId(&aid)) || !aid)
-          continue;
+        uia && SUCCEEDED(uia->ElementFromHandle(h, &root)) && root) {
+      auto find_grid = [&](const wchar_t *id, RECT &out) -> bool {
+        VARIANT v{};
+        v.vt = VT_BSTR;
+        v.bstrVal = SysAllocString(id);
+        if (!v.bstrVal)
+          return false;
+        ComPtr<IUIAutomationCondition> cond;
+        const HRESULT hr = uia->CreatePropertyCondition(
+            UIA_AutomationIdPropertyId, v, &cond);
+        VariantClear(&v);
+        if (FAILED(hr) || !cond)
+          return false;
+        ComPtr<IUIAutomationElement> el;
+        if (FAILED(root->FindFirst(TreeScope_Descendants, cond.Get(), &el)) ||
+            !el)
+          return false;
         RECT r{};
-        const bool got_rect = SUCCEEDED(child->get_CurrentBoundingRectangle(&r)) &&
-                              r.right > r.left && r.bottom > r.top;
-        if (!wcscmp(aid, L"NotificationCenterGrid") && got_rect) {
-          notif = r;
-          has_notif = true;
-        } else if (!wcscmp(aid, L"CalendarCenterGrid") && got_rect) {
-          cal = r;
-          has_cal = true;
-        }
-        SysFreeString(aid);
-      }
+        if (FAILED(el->get_CurrentBoundingRectangle(&r)) || r.right <= r.left ||
+            r.bottom <= r.top)
+          return false;
+        out = r;
+        return true;
+      };
+      has_notif = find_grid(L"NotificationCenterGrid", notif);
+      has_cal = find_grid(L"CalendarCenterGrid", cal);
       ok = true;
     }
   }
@@ -452,6 +441,46 @@ bool query_notification_grids(HWND h, RECT &notif, bool &has_notif, RECT &cal,
   return ok;
 }
 } // namespace
+
+// Pure geometry helper kept independent of HWND discovery so DPI and bounds
+// policies can be verified in unit tests.
+extern "C" bool tb_compute_notification_clip(RECT wr, RECT notif, RECT cal,
+                                             int monitor_right, int bar_top,
+                                             int work_top, int dpi,
+                                             int *out_clip_bottom, int *out_x,
+                                             int *out_y) noexcept {
+  const int win_w = wr.right - wr.left;
+  const int win_h = wr.bottom - wr.top;
+  if (win_w <= 0 || win_h <= 0 || notif.bottom <= notif.top ||
+      cal.bottom <= cal.top || !out_clip_bottom || !out_x || !out_y)
+    return false;
+  if (dpi <= 0)
+    dpi = 96;
+  const int notif_top_rel = notif.top - wr.top;
+  const int notif_bottom_rel = notif.bottom - wr.top;
+  const int cal_top_rel = cal.top - wr.top;
+  if (notif_bottom_rel <= 0 || cal_top_rel <= 0)
+    return false;
+  const int gap_pad = MulDiv(6, dpi, 96);
+  int clip_bottom = cal_top_rel > notif_bottom_rel
+                        ? std::min(notif_bottom_rel + gap_pad, cal_top_rel - 1)
+                        : std::min(notif_bottom_rel, cal_top_rel - 1);
+  const int min_clip = MulDiv(48, dpi, 96);
+  const int max_clip = std::min(win_h, std::max(1, cal_top_rel - 1));
+  clip_bottom = std::clamp(clip_bottom, std::min(min_clip, max_clip), max_clip);
+
+  const int bar_gap = MulDiv(10, dpi, 96);
+  const int top_pad = MulDiv(4, dpi, 96);
+  int desired_y = (bar_top - bar_gap) - notif_bottom_rel;
+  if (desired_y + notif_top_rel < work_top + top_pad)
+    desired_y = work_top + top_pad - notif_top_rel;
+  const int desired_x = monitor_right - win_w;
+
+  *out_clip_bottom = clip_bottom;
+  *out_x = desired_x;
+  *out_y = desired_y;
+  return true;
+}
 
 // Only track the foreground popup produced by this invocation. Generic
 // XAML hosts may also serve unrelated surfaces. Never focus or send keys
@@ -488,6 +517,15 @@ extern "C" bool tb_clip_native_notifications(HWND h, int monitor_right,
 
   std::lock_guard lock(g_clip_mutex);
   if (g_clip.clipped && g_clip.hwnd == h) {
+    RECT rb{};
+    const int rt = GetWindowRgnBox(h, &rb);
+    if (rt != SIMPLEREGION || rb.left != 0 || rb.top != 0 ||
+        rb.right != win_w || rb.bottom != g_clip.clip_bottom) {
+      if (HRGN rgn = CreateRectRgn(0, 0, win_w, g_clip.clip_bottom)) {
+        if (!SetWindowRgn(h, rgn, TRUE))
+          DeleteObject(rgn);
+      }
+    }
     if (wr.left != g_clip.desired_x || wr.top != g_clip.desired_y) {
       SetWindowPos(h, nullptr, g_clip.desired_x, g_clip.desired_y, 0, 0,
                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -510,15 +548,14 @@ extern "C" bool tb_clip_native_notifications(HWND h, int monitor_right,
     return true;
   }
 
-  const int notif_top_rel = notif.top - wr.top;
-  const int notif_bottom_rel = notif.bottom - wr.top;
-  const int cal_top_rel = cal.top - wr.top;
-  const int gap_pad = MulDiv(6, dpi, 96);
-  int clip_bottom = cal_top_rel > notif_bottom_rel
-                        ? std::min(notif_bottom_rel + gap_pad, cal_top_rel - 1)
-                        : notif_bottom_rel;
-  const int min_clip = MulDiv(48, dpi, 96);
-  clip_bottom = std::clamp(clip_bottom, std::min(min_clip, win_h), win_h);
+  int clip_bottom = 0, desired_x = 0, desired_y = 0;
+  if (!tb_compute_notification_clip(wr, notif, cal, monitor_right, bar_top,
+                                    work_top, dpi, &clip_bottom, &desired_x,
+                                    &desired_y))
+    return false;
+
+  RECT orig_rb{};
+  const int orig_rt = GetWindowRgnBox(h, &orig_rb);
 
   HRGN rgn = CreateRectRgn(0, 0, win_w, clip_bottom);
   if (!rgn)
@@ -528,15 +565,8 @@ extern "C" bool tb_clip_native_notifications(HWND h, int monitor_right,
     return false;
   }
 
-  const int bar_gap = MulDiv(10, dpi, 96);
-  const int top_pad = MulDiv(4, dpi, 96);
-  int desired_y = (bar_top - bar_gap) - notif_bottom_rel;
-  if (desired_y + notif_top_rel < work_top + top_pad)
-    desired_y = work_top + top_pad - notif_top_rel;
-  const int desired_x = monitor_right - win_w;
-
-  g_clip = NotificationClip{h, wr.left, wr.top, desired_x, desired_y,
-                            clip_bottom, true};
+  g_clip = NotificationClip{h,         wr.left,     wr.top,   orig_rt, orig_rb,
+                            desired_x, desired_y, clip_bottom, true};
   SetWindowPos(h, nullptr, desired_x, desired_y, 0, 0,
                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
@@ -550,14 +580,47 @@ extern "C" bool tb_clip_native_notifications(HWND h, int monitor_right,
 extern "C" void tb_restore_native_notifications() noexcept {
   std::lock_guard lock(g_clip_mutex);
   if (g_clip.clipped && g_clip.hwnd && IsWindow(g_clip.hwnd)) {
-    SetWindowRgn(g_clip.hwnd, nullptr, FALSE);
+    HRGN restored = nullptr;
+    if (g_clip.orig_rgn_type == SIMPLEREGION &&
+        !IsRectEmpty(&g_clip.orig_rgn_box)) {
+      restored = CreateRectRgn(g_clip.orig_rgn_box.left, g_clip.orig_rgn_box.top,
+                               g_clip.orig_rgn_box.right,
+                               g_clip.orig_rgn_box.bottom);
+    }
+    if (!SetWindowRgn(g_clip.hwnd, restored, FALSE) && restored)
+      DeleteObject(restored);
     SetWindowPos(g_clip.hwnd, nullptr, g_clip.orig_x, g_clip.orig_y, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
   }
   g_clip = {};
 }
 
+extern "C" bool tb_native_notifications() noexcept {
+  if (!tb_interactive())
+    return false;
+  {
+    RECT r{};
+    HWND stale = nullptr;
+    {
+      std::lock_guard lock(g_clip_mutex);
+      if (g_clip.clipped)
+        stale = g_clip.hwnd;
+    }
+    if (stale && !visible_flyout(stale, r))
+      tb_restore_native_notifications();
+  }
+  AllowSetForegroundWindow(ASFW_ANY);
+  const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  auto result = ShellExecuteW(nullptr, L"open", L"ms-actioncenter:", nullptr,
+                              nullptr, SW_SHOWNORMAL);
+  if (SUCCEEDED(apartment))
+    CoUninitialize();
+  return reinterpret_cast<INT_PTR>(result) > 32 || toggle_notifications();
+}
+
 // FindWindowEx also includes modern shell windows omitted by EnumWindows.
+// Notification Center lives in a higher immersive band that FindWindowEx omits
+// for non-UIAccess callers, so kind == 2 also validates GetForegroundWindow().
 // Bind to one HWND once it appears, never follow a replacement during dismissal.
 // kind: 0 = Overflow, 1 = QuickSettings, 2 = Notifications
 extern "C" HWND tb_native_flyout_state(int kind, HWND current, RECT *rect,
@@ -584,6 +647,12 @@ extern "C" HWND tb_native_flyout_state(int kind, HWND current, RECT *rect,
     }
     return h;
   };
+  auto is_notification_host = [](HWND h) noexcept {
+    RECT notif{}, cal{};
+    bool has_notif = false, has_cal = false;
+    return query_notification_grids(h, notif, has_notif, cal, has_cal) &&
+           has_notif;
+  };
   if (current) {
     wchar_t cls[80]{};
     return GetClassNameW(current, cls, ARRAYSIZE(cls)) &&
@@ -592,12 +661,24 @@ extern "C" HWND tb_native_flyout_state(int kind, HWND current, RECT *rect,
                ? found(current)
                : nullptr;
   }
+  if (kind == 2) {
+    HWND fg = GetForegroundWindow();
+    wchar_t cls[80]{};
+    if (fg && GetClassNameW(fg, cls, ARRAYSIZE(cls)) &&
+        !wcscmp(cls, L"Windows.UI.Core.CoreWindow") &&
+        visible_flyout(fg, *rect) && shell_owner(fg, 2) &&
+        is_notification_host(fg)) {
+      return found(fg);
+    }
+  }
   for (int i = 0; i < 2; ++i) {
     if (i == 1 && !wcscmp(classes[0], classes[1]))
       break;
     HWND h = nullptr;
     while ((h = FindWindowExW(nullptr, h, classes[i], nullptr))) {
       if (!visible_flyout(h, *rect) || !shell_owner(h, kind))
+        continue;
+      if (kind == 2 && !is_notification_host(h))
         continue;
       return found(h);
     }

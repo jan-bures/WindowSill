@@ -298,14 +298,16 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
     let n = r.badge(count);
     if n > 0 {
         let badge = size.pick(16., 14.) * s.shell.motion.badge_scale();
+        let (badge_fill, badge_ink) = super::notification_badge_palette(s);
         bell = bell.child(
             row()
+                .key("notifications-badge")
                 .absolute(width - badge, 1.)
                 .size(badge, badge)
                 .center()
                 .radius(8.)
-                .fill(rgb(s.system_accent))
-                .child(label(n.to_string(), size.pick(10., 9.), 650., WHITE)),
+                .fill(badge_fill)
+                .child(label(n.to_string(), size.pick(10., 9.), 650., badge_ink)),
         )
     }
     panel.child(bell)
@@ -1636,4 +1638,53 @@ fn native_and_mirrored_active_states() {
         assert!(active(&Right::default(), Some(&popup), 1, kind));
         assert!(!active(&Right::default(), Some(&popup), 2, kind));
     }
+}
+
+#[test]
+fn notification_badge_uses_shared_configurable_palette_and_hides_when_zero_or_dnd() {
+    use crate::taskbar::NotificationBadgeColor;
+    let mut s = State::new(Prefs::default(), true);
+    s.system_accent = 0x0078d4;
+    // Default is Fluent red in both light and dark modes with white text.
+    assert_eq!(
+        s.prefs.taskbar.notification_badge_color,
+        NotificationBadgeColor::Red
+    );
+    assert_eq!(
+        super::notification_badge_palette(&s),
+        (rgb(0xc42b1c), WHITE)
+    );
+    s.prefs.dark = true;
+    assert_eq!(
+        super::notification_badge_palette(&s),
+        (rgb(0xd13438), WHITE)
+    );
+
+    // Switching to SystemAccent follows s.system_accent and picks dark text on pale accents.
+    s.prefs.taskbar.notification_badge_color = NotificationBadgeColor::SystemAccent;
+    assert_eq!(
+        super::notification_badge_palette(&s),
+        (rgb(0x0078d4), WHITE)
+    );
+    s.system_accent = 0xffe066;
+    assert_eq!(
+        super::notification_badge_palette(&s),
+        (rgb(0xffe066), rgb(0x111111))
+    );
+
+    // Every named preset maintains accessible contrast and uses WHITE ink.
+    for color in NotificationBadgeColor::ALL {
+        if color == NotificationBadgeColor::SystemAccent {
+            continue;
+        }
+        assert!(!color.use_dark_text(false, 0x0078d4));
+        assert!(!color.use_dark_text(true, 0x0078d4));
+    }
+
+    // Zero count and DND hide the badge cleanly.
+    let mut r = Right::default();
+    assert_eq!(r.badge(0), 0);
+    assert_eq!(r.badge(25), 25);
+    r.dnd = true;
+    assert_eq!(r.badge(25), 0);
 }

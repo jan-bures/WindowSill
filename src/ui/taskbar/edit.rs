@@ -882,6 +882,49 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
                 },
             )),
         )
+        .child({
+            let colors = crate::taskbar::NotificationBadgeColor::ALL;
+            let labels: Vec<&str> = colors.iter().map(|c| c.label()).collect();
+            let keys: Vec<String> = colors
+                .iter()
+                .map(|c| format!("badge-color-{c:?}"))
+                .collect();
+            let current = colors
+                .iter()
+                .position(|&c| c == p.notification_badge_color)
+                .unwrap_or(0);
+            let (swatch_fill, swatch_ink) = super::notification_badge_palette(s);
+            setting(
+                t,
+                '\u{ea8f}',
+                "Notification badges",
+                "Taskbar app & bell color",
+            )
+            .child(
+                row()
+                    .absolute(224., 20.)
+                    .size(16., 16.)
+                    .center()
+                    .radius(8.)
+                    .fill(swatch_fill)
+                    .border(1. / t.scale, t.fg.alpha(0.16))
+                    .inert()
+                    .child(label("3", 9.5, 650., swatch_ink)),
+            )
+            .child(dropdown(
+                s,
+                &mut controls,
+                t,
+                "Notification badges",
+                &labels,
+                &keys,
+                current,
+                move |s, i, _| {
+                    s.prefs.taskbar.notification_badge_color = colors[i];
+                    s.save()
+                },
+            ))
+        })
         .child(group_title(t, "Pills & Layout"))
         .child(
             setting(t, '\u{e8a9}', "Pill style", "Group or split modules").child(dropdown(

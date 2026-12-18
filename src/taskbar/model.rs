@@ -7,6 +7,106 @@ pub enum TaskbarMonitorMode {
     AllMonitors,
     ActiveMonitorOnly,
 }
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationBadgeColor {
+    #[default]
+    Red,
+    SystemAccent,
+    Blue,
+    Orange,
+    Green,
+    Purple,
+    Neutral,
+}
+impl NotificationBadgeColor {
+    pub const ALL: [Self; 7] = [
+        Self::Red,
+        Self::SystemAccent,
+        Self::Blue,
+        Self::Orange,
+        Self::Green,
+        Self::Purple,
+        Self::Neutral,
+    ];
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| format!("{c:?}") == name)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Red => "Red (default)",
+            Self::SystemAccent => "System accent",
+            Self::Blue => "Blue",
+            Self::Orange => "Orange",
+            Self::Green => "Green",
+            Self::Purple => "Purple",
+            Self::Neutral => "Neutral",
+        }
+    }
+    pub fn rgb_hex(self, dark: bool, system_accent: u32) -> u32 {
+        match self {
+            Self::Red => {
+                if dark {
+                    0xd13438
+                } else {
+                    0xc42b1c
+                }
+            }
+            Self::SystemAccent => system_accent & 0xffffff,
+            Self::Blue => {
+                if dark {
+                    0x2563eb
+                } else {
+                    0x0067c0
+                }
+            }
+            Self::Orange => {
+                if dark {
+                    0xc2410c
+                } else {
+                    0xb45309
+                }
+            }
+            Self::Green => {
+                if dark {
+                    0x15803d
+                } else {
+                    0x0f7b0f
+                }
+            }
+            Self::Purple => {
+                if dark {
+                    0x7e22ce
+                } else {
+                    0x6d28d9
+                }
+            }
+            Self::Neutral => {
+                if dark {
+                    0x5c5c5c
+                } else {
+                    0x4a4a4a
+                }
+            }
+        }
+    }
+    pub fn use_dark_text(self, dark: bool, system_accent: u32) -> bool {
+        let hex = self.rgb_hex(dark, system_accent);
+        let chan = |shift: u32| {
+            let v = ((hex >> shift) & 0xff) as f32 / 255.;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = 0.2126 * chan(16) + 0.7152 * chan(8) + 0.0722 * chan(0);
+        // Compare exact WCAG 2.1 contrast against WHITE (L=1.0) vs #111111 (L≈0.005605).
+        let dark_ink_lum = 0.0056053917;
+        let contrast_white = 1.05 / (lum + 0.05);
+        let contrast_dark = (lum + 0.05) / (dark_ink_lum + 0.05);
+        contrast_dark > contrast_white
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskbarModule {
     Weather,
@@ -358,6 +458,7 @@ pub struct TaskbarPrefs {
     pub replace_shell: bool,
     pub quick_settings_native: bool,
     pub notifications_native: bool,
+    pub notification_badge_color: NotificationBadgeColor,
     pub systray_native: bool,
     pub input_switcher_native: bool,
     pub tray_promoted: Vec<String>,
@@ -380,6 +481,7 @@ impl Default for TaskbarPrefs {
             replace_shell: true,
             quick_settings_native: true,
             notifications_native: true,
+            notification_badge_color: NotificationBadgeColor::default(),
             systray_native: true,
             input_switcher_native: false,
             tray_promoted: vec![],
@@ -426,6 +528,7 @@ impl TaskbarPrefs {
         self.ai_usage_selected.clear();
         self.quick_settings_native = defaults.quick_settings_native;
         self.notifications_native = defaults.notifications_native;
+        self.notification_badge_color = defaults.notification_badge_color;
         self.systray_native = defaults.systray_native;
         self.input_switcher_native = defaults.input_switcher_native;
     }
@@ -478,6 +581,9 @@ impl TaskbarPrefs {
                 "Compact" => TaskbarSize::Compact,
                 _ => return None,
             };
+        }
+        if let Some(v) = fields.remove("notification_badge_color") {
+            prefs.notification_badge_color = NotificationBadgeColor::parse(v.as_str()?)?;
         }
         if let Some(v) = fields.remove("taskbar_pins") {
             for id in v.as_array()? {
@@ -645,6 +751,7 @@ impl TaskbarPrefs {
         v["replace_shell"] = json!(self.replace_shell);
         v["quick_settings_native"] = json!(self.quick_settings_native);
         v["notifications_native"] = json!(self.notifications_native);
+        v["notification_badge_color"] = json!(format!("{:?}", self.notification_badge_color));
         v["systray_native"] = json!(self.systray_native);
         v["input_switcher_native"] = json!(self.input_switcher_native);
         v["tray_promoted"] = json!(self.tray_promoted);

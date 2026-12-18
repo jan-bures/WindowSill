@@ -1194,3 +1194,208 @@ fn secondary_tile_aumid_can_pin_persist_group_and_display_shell_name() {
         vec![tile.to_owned(), r"C:\Apps\Alpha.exe".to_owned()]
     );
 }
+
+#[test]
+fn notification_clip_geometry_excludes_calendar_and_scales_with_dpi() {
+    unsafe extern "C" {
+        fn tb_compute_notification_clip(
+            wr: Rect,
+            notif: Rect,
+            cal: Rect,
+            monitor_right: i32,
+            bar_top: i32,
+            work_top: i32,
+            dpi: i32,
+            out_clip_bottom: *mut i32,
+            out_x: *mut i32,
+            out_y: *mut i32,
+        ) -> bool;
+    }
+    let (mut clip_b, mut x, mut y) = (0, 0, 0);
+    // 96 DPI (100%): 1920x1080 primary monitor, taskbar top at 1026
+    let ok = unsafe {
+        tb_compute_notification_clip(
+            Rect {
+                x: 1560,
+                y: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            Rect {
+                x: 1572,
+                y: 8,
+                right: 1908,
+                bottom: 601,
+            },
+            Rect {
+                x: 1572,
+                y: 613,
+                right: 1908,
+                bottom: 1068,
+            },
+            1920,
+            1026,
+            0,
+            96,
+            &mut clip_b,
+            &mut x,
+            &mut y,
+        )
+    };
+    assert!(ok);
+    assert_eq!(clip_b, 607);
+    assert!(clip_b < 613); // strictly above CalendarCenterGrid
+    assert_eq!(x, 1560);
+    assert_eq!(y, 415); // notif bottom lands at 415 + 601 = 1016 (10px above bar_top 1026)
+
+    // 144 DPI (150%): scaled gaps & negative-X secondary monitor
+    let ok2 = unsafe {
+        tb_compute_notification_clip(
+            Rect {
+                x: 1560,
+                y: 0,
+                right: 2100,
+                bottom: 1440,
+            },
+            Rect {
+                x: 1578,
+                y: 12,
+                right: 2082,
+                bottom: 850,
+            },
+            Rect {
+                x: 1578,
+                y: 868,
+                right: 2082,
+                bottom: 1420,
+            },
+            0,
+            1359,
+            0,
+            144,
+            &mut clip_b,
+            &mut x,
+            &mut y,
+        )
+    };
+    assert!(ok2);
+    assert_eq!(clip_b, 859); // 850 + 9 (6 * 1.5)
+    assert!(clip_b < 868);
+    assert_eq!(x, -540);
+    assert_eq!(y, 494); // (1359 - 15) - 850
+
+    // Short screen top-clamping: tall notification panel must not clip above work_top
+    let ok3 = unsafe {
+        tb_compute_notification_clip(
+            Rect {
+                x: 1560,
+                y: 0,
+                right: 1920,
+                bottom: 720,
+            },
+            Rect {
+                x: 1572,
+                y: 8,
+                right: 1908,
+                bottom: 690,
+            },
+            Rect {
+                x: 1572,
+                y: 700,
+                right: 1908,
+                bottom: 720,
+            },
+            1920,
+            666,
+            0,
+            96,
+            &mut clip_b,
+            &mut x,
+            &mut y,
+        )
+    };
+    assert!(ok3);
+    assert!(clip_b < 700);
+    assert_eq!(y + 8, 4); // clamped to work_top + 4px
+}
+
+#[test]
+fn notification_badge_color_defaults_red_persists_resets_and_renders_both_surfaces() {
+    let dir = std::env::temp_dir().join(adapters::store::new_id().unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("state.json");
+
+    // Existing profile without `notification_badge_color` keeps Fluent Red default.
+    let mut value = board::BoardState::default().json();
+    TaskbarPrefs::default().write(&mut value);
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("notification_badge_color");
+    std::fs::write(&path, value.to_string()).unwrap();
+    let mut prefs = Prefs::load(Some(path.clone()));
+    assert!(!prefs.damaged && prefs.prepare_catalog(&[], false));
+    assert_eq!(
+        prefs.taskbar.notification_badge_color,
+        NotificationBadgeColor::Red
+    );
+
+    // Selecting another color persists cleanly across reload.
+    prefs.taskbar.notification_badge_color = NotificationBadgeColor::Purple;
+    assert!(prefs.save());
+    let reloaded = Prefs::load(Some(path.clone()));
+    assert_eq!(
+        reloaded.taskbar.notification_badge_color,
+        NotificationBadgeColor::Purple
+    );
+
+    // Reset restores Red default.
+    let mut reset = reloaded;
+    assert!(reset.prepare_catalog(&[], false));
+    reset.taskbar.reset_defaults();
+    assert_eq!(
+        reset.taskbar.notification_badge_color,
+        NotificationBadgeColor::Red
+    );
+    assert!(reset.save());
+    assert_eq!(
+        Prefs::load(Some(path)).taskbar.notification_badge_color,
+        NotificationBadgeColor::Red
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // Both taskbar app badge and taskbar bell badge render and respect zero/DND states.
+    let mut s = State::new(Prefs::default(), true);
+    s.shell.right.app_badges.insert(
+        "com.squirrel.discord.discord".into(),
+        attention::Mark::Count(3),
+    );
+    s.shell.windows.push(Window {
+        hwnd: 77,
+        pid: 7,
+        monitor_id: 1,
+        title: "Discord".into(),
+        exe_path: r"C:\Apps\Discord.exe".into(),
+        aumid: Some("com.squirrel.Discord.Discord".into()),
+        ..Default::default()
+    });
+    s.shell.right = right::Right::fixture();
+    s.shell.right.app_badges.insert(
+        "com.squirrel.discord.discord".into(),
+        attention::Mark::Count(3),
+    );
+    let mut rt = rune::AppSpec::new(
+        "Bar",
+        (1400., 54.),
+        || State::new(Prefs::default(), true),
+        |s, cx| crate::ui::taskbar::strip(s, 1, 1400., cx.env().scale),
+    )
+    .with_state(s)
+    .headless_runtime((1400., 54.), rune::Env::new(false, 1.));
+    rt.frame(0.);
+    assert!(rt.find("task-badge-com.squirrel.Discord.Discord").is_some());
+    assert!(rt.find("notifications-badge").is_some());
+    rt.update(|s, _| s.shell.right.dnd = true);
+    rt.frame(0.016);
+    assert!(rt.find("notifications-badge").is_none());
+}
