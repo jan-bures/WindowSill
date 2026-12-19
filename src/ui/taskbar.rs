@@ -1083,7 +1083,7 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
             let thumb_y = slot.thumb.y as f32 / scale;
             let card = match &preview_items[card_idx] {
                 PreviewCard::Window(w) => {
-                    let (a, b) = (w.clone(), w.clone());
+                    let (a, b, c) = (w.clone(), w.clone(), w.clone());
                     let mut card = btn(format!("preview-{}", w.hwnd), &w.title, t)
                         .size(CARD_WIDTH, 164.)
                         .absolute(slot.left, 0.)
@@ -1098,7 +1098,8 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                         .on_hover_change(move |s: &mut State, on, tx| {
                             s.hover_preview_card(card_idx, on, tx)
                         })
-                        .on_press(move |s: &mut State| s.window_action(&a, 0));
+                        .on_press(move |s: &mut State| s.window_action(&a, 0))
+                        .on_middle_press(move |s: &mut State| s.window_action(&c, 2));
                     let mut thumb = row()
                         .key(format!("thumb-{}", w.hwnd))
                         .size(thumb_w, thumb_h)
@@ -1137,7 +1138,7 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                     card
                 }
                 PreviewCard::Group(sg) => {
-                    let (sg_open, sg_close) = (sg.clone(), sg.clone());
+                    let (sg_open, sg_close, sg_mid) = (sg.clone(), sg.clone(), sg.clone());
                     let key_id = sg.windows.first().map_or(card_idx as u64, |w| w.hwnd);
                     let mut header_icons = row().absolute(8., 9.).center_y().gap(3.);
                     for (j, w) in sg.windows.iter().take(4).enumerate() {
@@ -1169,7 +1170,8 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                         .on_hover_change(move |s: &mut State, on, tx| {
                             s.hover_preview_card(card_idx, on, tx)
                         })
-                        .on_press(move |s: &mut State| s.snap_group_action(&sg_open, 0));
+                        .on_press(move |s: &mut State| s.snap_group_action(&sg_open, 0))
+                        .on_middle_press(move |s: &mut State| s.snap_group_action(&sg_mid, 2));
 
                     let thumb_dip = Rect {
                         x: 0,
