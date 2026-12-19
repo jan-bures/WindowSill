@@ -3077,6 +3077,7 @@ impl State {
         tile.live_disabled = false;
         tile.adapter = match provider.as_str() {
             "Spotify" => board::AdapterBinding::Spotify(binding),
+            "YouTubeMusic" => board::AdapterBinding::YouTubeMusic(binding),
             "Mail" => board::AdapterBinding::Mail(binding),
             "Calendar" => board::AdapterBinding::Calendar(binding),
             "Weather" => board::AdapterBinding::Weather(binding),

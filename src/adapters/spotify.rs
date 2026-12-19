@@ -1,10 +1,18 @@
 use super::*;
 use TileAction::*;
 use std::ffi::c_void;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MediaFilter {
+    Any = 0,
+    Spotify = 1,
+    YouTubeMusic = 2,
+}
+
 #[repr(C)]
 struct Reading {
     status: i32,
     flags: i32,
+    source: i32,
     start: i64,
     position: i64,
     end: i64,
@@ -13,7 +21,7 @@ struct Reading {
     artist: [u16; 256],
 }
 unsafe extern "C" {
-    fn fm_media_start() -> *mut c_void;
+    fn fm_media_start(filter: i32) -> *mut c_void;
     fn fm_media_stop(feed: *mut c_void);
     fn fm_media_changes(feed: *mut c_void) -> i32;
     fn fm_media_read(feed: *mut c_void, detail: i32, out: *mut Reading, rgba: *mut u8) -> i32;
@@ -22,6 +30,7 @@ unsafe extern "C" {
 }
 #[derive(Clone)]
 struct Session {
+    source: MediaSource,
     identity: String,
     playing: bool,
     flags: i32,
@@ -42,8 +51,14 @@ fn operation(action: TileAction) -> i32 {
     }
 }
 impl Session {
+    fn valid_identity(&self) -> bool {
+        match self.source {
+            MediaSource::Spotify => self.identity == SPOTIFY,
+            MediaSource::YouTubeMusic => self.identity == "YouTubeMusic",
+        }
+    }
     fn allows(&self, action: TileAction) -> bool {
-        self.identity == SPOTIFY
+        self.valid_identity()
             && self.flags & operation(action) != 0
             && match action {
                 SpotifyPlay => !self.playing,
@@ -87,8 +102,14 @@ impl MediaBackend for Native {
                 .filter(|c| !c.is_control())
                 .collect()
         };
+        let (source, identity) = match r.source {
+            1 => (MediaSource::Spotify, SPOTIFY.into()),
+            2 => (MediaSource::YouTubeMusic, "YouTubeMusic".into()),
+            _ => return Ok(None),
+        };
         Ok(Some(Session {
-            identity: SPOTIFY.into(),
+            source,
+            identity,
             playing: r.status == 1,
             flags: r.flags,
             title: text(&r.title),
@@ -119,7 +140,7 @@ fn read(
     detail: i32,
     mut view: TileSnapshot,
 ) -> Result<TileSnapshot, ()> {
-    let Some(s) = backend.read(detail)?.filter(|s| s.identity == SPOTIFY) else {
+    let Some(s) = backend.read(detail)?.filter(Session::valid_identity) else {
         return Ok(view);
     };
     view.status = Status::Active;
@@ -130,6 +151,7 @@ fn read(
             .collect();
     }
     view.payload = LivePayload::Spotify {
+        source: s.source,
         playing: s.playing,
         title: if detail == 2 { s.title } else { String::new() },
         artist: if detail == 2 { s.artist } else { String::new() },
@@ -256,8 +278,16 @@ fn library(
     });
     (send, read)
 }
-pub(super) fn run(worker: &Worker, fake: Option<Fake>, store: &store::Store, g: Value) {
-    let library = (g["access"].is_string() && worker.demand.detail != Detail::Still)
+pub(super) fn run(
+    worker: &Worker,
+    fake: Option<Fake>,
+    store: &store::Store,
+    g: Value,
+    filter: MediaFilter,
+) {
+    let library = (filter == MediaFilter::Spotify
+        && g["access"].is_string()
+        && worker.demand.detail != Detail::Still)
         .then(|| library(worker, store, g));
     let mut verified: Option<Proof> = None;
     let mut saved = None;
@@ -267,7 +297,7 @@ pub(super) fn run(worker: &Worker, fake: Option<Fake>, store: &store::Store, g: 
     let mut backend: Box<dyn MediaBackend> = if let Some(fake) = fake {
         Box::new(fake)
     } else {
-        let feed = unsafe { fm_media_start() };
+        let feed = unsafe { fm_media_start(filter as i32) };
         if feed.is_null() {
             worker.publish(Update::Failed { transient: false });
             return;
@@ -363,6 +393,7 @@ pub(super) fn run(worker: &Worker, fake: Option<Fake>, store: &store::Store, g: 
                 Ok(mut view) => {
                     active = view.status == Status::Active;
                     if let LivePayload::Spotify {
+                        source,
                         playing,
                         title,
                         artist,
@@ -383,7 +414,8 @@ pub(super) fn run(worker: &Worker, fake: Option<Fake>, store: &store::Store, g: 
                             }
                         }
                         *track = last_item;
-                        if *playing
+                        if *source == MediaSource::Spotify
+                            && *playing
                             && pending.is_none()
                             && verified.is_none()
                             && Instant::now() >= lookup_due
@@ -397,13 +429,17 @@ pub(super) fn run(worker: &Worker, fake: Option<Fake>, store: &store::Store, g: 
                             ));
                             lookup_due = Instant::now() + Duration::from_secs(30);
                         }
-                        *state = pending.or(saved);
-                        if *playing && verified.is_some() && pending.is_none() {
-                            view.actions.push(if saved == Some(true) {
-                                SpotifyUnsave
-                            } else {
-                                SpotifySave
-                            })
+                        if *source == MediaSource::Spotify {
+                            *state = pending.or(saved);
+                            if *playing && verified.is_some() && pending.is_none() {
+                                view.actions.push(if saved == Some(true) {
+                                    SpotifyUnsave
+                                } else {
+                                    SpotifySave
+                                })
+                            }
+                        } else {
+                            *state = None;
                         }
                     } else {
                         item = None;
@@ -448,6 +484,7 @@ impl Fake {
     pub fn playing(art: Pixels) -> Self {
         Self {
             session: Some(Session {
+                source: MediaSource::Spotify,
                 identity: SPOTIFY.into(),
                 playing: true,
                 flags: 31,
@@ -455,6 +492,23 @@ impl Fake {
                 artist: "Test Ensemble".into(),
                 position_ms: 84000,
                 duration_ms: 200000,
+                art: Some(art),
+            }),
+            switch: false,
+        }
+    }
+    #[cfg(test)]
+    pub fn playing_youtube_music(art: Pixels) -> Self {
+        Self {
+            session: Some(Session {
+                source: MediaSource::YouTubeMusic,
+                identity: "YouTubeMusic".into(),
+                playing: true,
+                flags: 31,
+                title: "Starlight".into(),
+                artist: "Muse".into(),
+                position_ms: 42000,
+                duration_ms: 240000,
                 art: Some(art),
             }),
             switch: false,
@@ -514,13 +568,38 @@ mod tests {
         assert!(matches!(
             v.payload,
             LivePayload::Spotify {
+                source: MediaSource::Spotify,
                 can_seek: true,
                 position_ms: 50000,
                 duration_ms: 200000,
                 ..
             }
         ));
-        assert!(v.artwork.is_none())
+        assert!(v.artwork.is_none());
+
+        let mut yt = Fake::playing_youtube_music(Pixels::default());
+        assert!(dispatch(&mut yt, SpotifySeek(0.5)));
+        let yv = read(
+            &mut yt,
+            2,
+            TileSnapshot::empty(
+                &AdapterBinding::YouTubeMusic("ytm".into()),
+                1,
+                Status::Inactive,
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            yv.payload,
+            LivePayload::Spotify {
+                source: MediaSource::YouTubeMusic,
+                playing: true,
+                can_seek: true,
+                position_ms: 120000,
+                duration_ms: 240000,
+                ..
+            }
+        ));
     }
     #[test]
     fn seek_clamps_and_requires_same_capable_session() {

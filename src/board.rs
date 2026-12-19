@@ -138,6 +138,8 @@ impl TileSize {
 pub enum AdapterBinding {
     None,
     Spotify(String),
+    YouTubeMusic(String),
+    NowPlaying(String),
     Photos(String),
     Weather(String),
     Mail(String),
@@ -149,6 +151,8 @@ impl AdapterBinding {
         Some(match self {
             Self::None => return None,
             Self::Spotify(id) => ("Spotify", id),
+            Self::YouTubeMusic(id) => ("YouTubeMusic", id),
+            Self::NowPlaying(id) => ("NowPlaying", id),
             Self::Photos(id) => ("Photos", id),
             Self::Weather(id) => ("Weather", id),
             Self::Mail(id) => ("Mail", id),
@@ -166,6 +170,7 @@ impl AdapterBinding {
         let id = v["binding_id"].as_str()?.to_owned();
         Some(match v["provider"].as_str()? {
             "Spotify" => Self::Spotify(id),
+            "YouTubeMusic" => Self::YouTubeMusic(id),
             "Photos" => Self::Photos(id),
             "Weather" => Self::Weather(id),
             "Mail" => Self::Mail(id),

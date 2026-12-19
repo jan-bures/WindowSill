@@ -45,9 +45,44 @@ pub fn supports(entry: &Entry, provider: &str) -> bool {
         None => false,
     }
 }
+pub const YOUTUBE_MUSIC_CRX: &str = "cinhimbnkkaeohfgghhklpknlkffjgod";
+
+fn is_youtube_music_entry(entry: &Entry) -> bool {
+    let id = entry.identity.to_ascii_lowercase();
+    let path = entry.path.to_ascii_lowercase();
+    if id.contains(YOUTUBE_MUSIC_CRX) || path.contains(YOUTUBE_MUSIC_CRX) {
+        return true;
+    }
+    if matches!(entry.kind, 0 | 1) {
+        let exe = entry
+            .identity
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if exe.ends_with(r"\youtube-music.exe")
+            || exe.ends_with(r"\youtubemusic.exe")
+            || exe.ends_with(r"\youtube music.exe")
+            || exe.ends_with(r"\ytmdesktop.exe")
+            || exe.ends_with(r"\pear-desktop.exe")
+        {
+            return true;
+        }
+    }
+    entry.kind == 2
+        && entry.identity == entry.path
+        && (id.contains("youtube-music")
+            || id.contains("youtubemusic")
+            || id.contains("ytmdesktop")
+            || id.contains("pear-desktop"))
+}
+
 pub fn supported(entry: &Entry) -> Option<&'static str> {
     if crate::catalog::is_teams(&entry.identity) {
         return None;
+    }
+    if is_youtube_music_entry(entry) {
+        return Some("YouTubeMusic");
     }
     if matches!(entry.kind, 0 | 1) {
         let path = entry.identity.split('\n').next()?;
@@ -94,6 +129,7 @@ pub fn reconcile(board: &mut crate::board::BoardState, apps: &[crate::App]) {
         if !tile.live_disabled && tile.adapter == AdapterBinding::None {
             let make: fn(String) -> AdapterBinding = match kind {
                 Some("Spotify") => AdapterBinding::Spotify,
+                Some("YouTubeMusic") => AdapterBinding::YouTubeMusic,
                 Some("Photos") => AdapterBinding::Photos,
                 Some("Weather") => AdapterBinding::Weather,
                 Some("ToDo") => AdapterBinding::ToDo,
@@ -110,6 +146,9 @@ pub fn reconcile(board: &mut crate::board::BoardState, apps: &[crate::App]) {
 // fall back to another private source when a protected grant is unavailable.
 pub fn options(store: &store::Store, key: &AdapterBinding) -> Option<Value> {
     let (p, id) = key.parts()?;
+    if p == "NowPlaying" {
+        return Some(serde_json::json!({"provider":p}));
+    }
     if let Some(g) = store.get(id) {
         return (g["provider"] == p).then_some(g);
     }
@@ -119,7 +158,7 @@ pub fn options(store: &store::Store, key: &AdapterBinding) -> Option<Value> {
     Some(match p {
         "Weather" => weather::default_grant(),
         "ToDo" => serde_json::json!({"provider":p,"view_id":"my_day","show_titles":true}),
-        "Photos" | "Spotify" => serde_json::json!({"provider":p}),
+        "Photos" | "Spotify" | "YouTubeMusic" => serde_json::json!({"provider":p}),
         _ => return None,
     })
 }
@@ -154,11 +193,26 @@ pub enum Status {
     },
     Locked,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MediaSource {
+    #[default]
+    Spotify,
+    YouTubeMusic,
+}
+impl MediaSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spotify => "Spotify",
+            Self::YouTubeMusic => "YouTube Music",
+        }
+    }
+}
 #[derive(Clone)]
 #[allow(dead_code)]
 pub enum LivePayload {
     Empty,
     Spotify {
+        source: MediaSource,
         playing: bool,
         title: String,
         artist: String,
@@ -339,8 +393,19 @@ impl Worker {
             return;
         };
         match &self.key {
-            AdapterBinding::Spotify(_) if (self.simulated || cfg!(test)) && fake.is_none() => (),
-            AdapterBinding::Spotify(_) => spotify::run(&self, fake, &store, g),
+            AdapterBinding::Spotify(_)
+            | AdapterBinding::YouTubeMusic(_)
+            | AdapterBinding::NowPlaying(_)
+                if (self.simulated || cfg!(test)) && fake.is_none() => {}
+            AdapterBinding::Spotify(_) => {
+                spotify::run(&self, fake, &store, g, spotify::MediaFilter::Spotify)
+            }
+            AdapterBinding::YouTubeMusic(_) => {
+                spotify::run(&self, fake, &store, g, spotify::MediaFilter::YouTubeMusic)
+            }
+            AdapterBinding::NowPlaying(_) => {
+                spotify::run(&self, fake, &store, g, spotify::MediaFilter::Any)
+            }
             AdapterBinding::Photos(_) => crate::windows::in_apartment(|| photos::run(&self, &g)),
             _ => remote::run(&self, &store, g),
         }
@@ -433,6 +498,24 @@ impl Live {
             return None;
         }
         Some(view)
+    }
+    pub fn now_playing(&self) -> Option<(&AdapterBinding, &TileSnapshot)> {
+        if self.locked {
+            return None;
+        }
+        self.slots.iter().find_map(|(k, slot)| {
+            if matches!(k, AdapterBinding::NowPlaying(_))
+                && slot.view.status == Status::Active
+                && matches!(
+                    &slot.view.payload,
+                    LivePayload::Spotify { title, .. } if !title.trim().is_empty()
+                )
+            {
+                Some((k, &slot.view))
+            } else {
+                None
+            }
+        })
     }
     pub fn disconnect(&mut self, key: &AdapterBinding) {
         self.gates.remove(key);
@@ -528,9 +611,12 @@ impl Live {
         };
         let view = worker.snapshot(Status::Inactive);
         let store = self.store.clone();
-        let fake = matches!(key, AdapterBinding::Spotify(_))
-            .then(|| self.fake.clone())
-            .flatten();
+        let fake = matches!(
+            key,
+            AdapterBinding::Spotify(_) | AdapterBinding::YouTubeMusic(_)
+        )
+        .then(|| self.fake.clone())
+        .flatten();
         self.slots.insert(
             key,
             Slot {
@@ -788,7 +874,10 @@ impl State {
                                 Detail::Still
                             }
                             TileSize::Small
-                                if matches!(provider, "Photos" | "Spotify" | "ToDo") =>
+                                if matches!(
+                                    provider,
+                                    "Photos" | "Spotify" | "YouTubeMusic" | "ToDo"
+                                ) =>
                             {
                                 Detail::Still
                             }
@@ -816,7 +905,19 @@ impl State {
     }
     pub fn poll_live(&mut self, tx: &mut Tx) -> bool {
         let mut dirty = self.poll_picker(tx) | self.poll_setup(tx);
-        if self.live.slots.is_empty() && !self.prefs.apps().any(|a| a.adapter.parts().is_some()) {
+        let taskbar_music = self.shell.enabled
+            && !self.live.locked
+            && !self.loading
+            && self.live.wake.is_some()
+            && self
+                .prefs
+                .taskbar
+                .layout
+                .contains(crate::taskbar::TaskbarModule::NowPlaying);
+        if self.live.slots.is_empty()
+            && !taskbar_music
+            && !self.prefs.apps().any(|a| a.adapter.parts().is_some())
+        {
             return dirty;
         }
         let mut requests = if tx.window_visible() {
@@ -827,9 +928,23 @@ impl State {
         // Keep taskbar sources alive even while Start is hidden or the tile is offscreen.
         if self.shell.enabled && !self.live.locked && !self.loading && self.live.wake.is_some() {
             use crate::taskbar::TaskbarModule::*;
+            if self.prefs.taskbar.layout.contains(NowPlaying) {
+                requests
+                    .entry(AdapterBinding::NowPlaying("taskbar".into()))
+                    .or_insert_with(|| Demand {
+                        calendar_range: None,
+                        detail: Detail::Compact,
+                        reduced: true,
+                        views: vec![],
+                    });
+            }
             for (enabled, provider) in [
                 (self.prefs.taskbar.layout.contains(Weather), "Weather"),
                 (self.prefs.taskbar.layout.contains(NowPlaying), "Spotify"),
+                (
+                    self.prefs.taskbar.layout.contains(NowPlaying),
+                    "YouTubeMusic",
+                ),
                 (
                     self.shell
                         .popup
@@ -898,6 +1013,7 @@ mod tests {
         let mut v = TileSnapshot::empty(&AdapterBinding::Spotify("x".into()), 1, Status::Active);
         v.artwork = Some(Pixels::default());
         v.payload = LivePayload::Spotify {
+            source: MediaSource::Spotify,
             playing: true,
             title: "test".into(),
             artist: String::new(),
@@ -1058,6 +1174,11 @@ mod capability_tests {
             (WEATHER, "Weather"),
             (PHOTOS, "Photos"),
             (SPOTIFY, "Spotify"),
+            (
+                "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge_proxy.exe\n--app-id=cinhimbnkkaeohfgghhklpknlkffjgod",
+                "YouTubeMusic",
+            ),
+            ("C:\\Apps\\youtube-music.exe\n", "YouTubeMusic"),
             ("C:\\Tasks\\todo-desktop.exe\n", "ToDo"),
             ("MSTeams_8wekyb3d8bbwe!MSTeams", ""),
             ("C:\\Teams\\ms-teams.exe\n", ""),
@@ -1066,7 +1187,15 @@ mod capability_tests {
         ] {
             let entry = app(identity).source;
             for p in [
-                "Weather", "Spotify", "Photos", "Mail", "Calendar", "ToDo", "Outlook", "Teams",
+                "Weather",
+                "Spotify",
+                "YouTubeMusic",
+                "Photos",
+                "Mail",
+                "Calendar",
+                "ToDo",
+                "Outlook",
+                "Teams",
             ] {
                 assert_eq!(
                     supports(&entry, p),

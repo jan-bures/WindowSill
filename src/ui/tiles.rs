@@ -1217,6 +1217,7 @@ fn live_tile(
     };
     match &view.payload {
         LivePayload::Spotify {
+            source: media_source,
             playing,
             title,
             artist,
@@ -1301,6 +1302,8 @@ fn live_tile(
                         )
                         .inert(),
                 );
+            } else if *media_source == crate::adapters::MediaSource::YouTubeMusic {
+                b = b.gradient(rgb(0x8c1125), rgb(0x24050b))
             } else {
                 b = b.gradient(rgb(0x126951), rgb(0x071c20))
             }
@@ -1319,10 +1322,10 @@ fn live_tile(
             );
             if large {
                 b = b.child(line(
-                    "Spotify",
+                    media_source.label(),
                     x + 19.,
                     11.,
-                    100.,
+                    120.,
                     11.5,
                     400.,
                     WHITE.alpha(0.9),

@@ -17,11 +17,46 @@ fn info(w: Widget) -> (&'static str, char, Surface) {
     }
 }
 pub(super) fn source(s: &State, widget: Widget) -> Option<(&AdapterBinding, &TileSnapshot)> {
+    if widget == NowPlaying {
+        let tile_media = s.prefs.apps().find_map(|tile| {
+            let v = s.live.widget(tile)?;
+            matches!(
+                &v.payload,
+                LivePayload::Spotify { title, .. } if !title.trim().is_empty()
+            )
+            .then_some((&tile.adapter, v))
+        });
+        if let Some((b, v)) = s.live.now_playing() {
+            // If NowPlaying is showing Spotify and a connected Spotify tile has
+            // the same track, prefer the tile so OAuth Library Save stays enabled.
+            if let (
+                LivePayload::Spotify {
+                    source: crate::adapters::MediaSource::Spotify,
+                    title,
+                    artist,
+                    ..
+                },
+                Some((tb, tv)),
+            ) = (&v.payload, tile_media)
+                && let LivePayload::Spotify {
+                    source: crate::adapters::MediaSource::Spotify,
+                    title: t_title,
+                    artist: t_artist,
+                    ..
+                } = &tv.payload
+                && t_title == title
+                && t_artist == artist
+            {
+                return Some((tb, tv));
+            }
+            return Some((b, v));
+        }
+        return tile_media;
+    }
     s.prefs.apps().find_map(|tile| {
         let v = s.live.widget(tile)?;
         if match (widget, &v.payload) {
             (Weather, LivePayload::Weather(_)) => true,
-            (NowPlaying, LivePayload::Spotify { title, .. }) => !title.trim().is_empty(),
             _ => false,
         } {
             Some((&tile.adapter, v))
@@ -640,10 +675,11 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
                 .gap(10.)
                 .absolute(0., 48.)
                 .child(glyph(info(NowPlaying).1, 33., t.accent))
-                .child(label("Nothing playing on Spotify", 14., 500., t.muted)),
+                .child(label("Nothing playing", 14., 500., t.muted)),
         );
     };
     let LivePayload::Spotify {
+        source: media_source,
         playing,
         title,
         artist,
@@ -656,6 +692,13 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
     else {
         return panel;
     };
+    let is_ytm = *media_source == crate::adapters::MediaSource::YouTubeMusic;
+    let badge_ink = if is_ytm {
+        rgb(if s.prefs.dark { 0xff4d6d } else { 0xd90429 })
+    } else {
+        t.accent
+    };
+    let badge_w = if is_ytm { 98. } else { 64. };
     panel = panel
         .child(cover(v, t, 80.).absolute(18., 16.))
         .child(
@@ -672,27 +715,37 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
         )
         .child(
             row()
-                .size(64., 20.)
+                .size(badge_w, 20.)
                 .absolute(113., 70.)
                 .center()
                 .radius(5.)
-                .fill(t.accent.alpha(0.1))
-                .child(label("Spotify", 11., 600., t.accent)),
+                .fill(badge_ink.alpha(0.12))
+                .child(label(media_source.label(), 11., 600., badge_ink)),
         );
-    for (x, a) in [
-        (87., SpotifyPrevious),
-        (141., if *playing { SpotifyPause } else { SpotifyPlay }),
-        (195., SpotifyNext),
-        (
-            263.,
-            if *saved == Some(true) {
-                SpotifyUnsave
-            } else {
-                SpotifySave
-            },
-        ),
-    ] {
-        panel = panel.child(media_button(t, binding, v, a, None).absolute(x, 154.));
+    if is_ytm {
+        for (x, a) in [
+            (92., SpotifyPrevious),
+            (146., if *playing { SpotifyPause } else { SpotifyPlay }),
+            (200., SpotifyNext),
+        ] {
+            panel = panel.child(media_button(t, binding, v, a, None).absolute(x, 154.));
+        }
+    } else {
+        for (x, a) in [
+            (87., SpotifyPrevious),
+            (141., if *playing { SpotifyPause } else { SpotifyPlay }),
+            (195., SpotifyNext),
+            (
+                263.,
+                if *saved == Some(true) {
+                    SpotifyUnsave
+                } else {
+                    SpotifySave
+                },
+            ),
+        ] {
+            panel = panel.child(media_button(t, binding, v, a, None).absolute(x, 154.));
+        }
     }
     let elapsed = if *playing && !s.private_test {
         v.checked_at.elapsed().as_millis() as u64
