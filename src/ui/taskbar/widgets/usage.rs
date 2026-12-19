@@ -16,23 +16,44 @@ fn grid(p: &Provider) -> bool {
             )
         })
 }
-// Reserve extra baselines even for long, unbroken model identifiers.
+// Wrap long model identifiers cleanly at word boundaries using realistic 12px
+// glyph widths, falling back to mid-token splits only for unbroken strings.
 fn lines(name: &str) -> Vec<String> {
+    let char_w = |c: char| -> f32 {
+        match c {
+            'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '|' | '\'' => 3.5,
+            ' ' | '(' | ')' | '[' | ']' | '-' | '/' | 't' | 'f' | 'r' | 'j' => 4.5,
+            'm' | 'w' | 'M' | 'W' => 10.0,
+            'A'..='Z' => 8.2,
+            '0'..='9' => 6.6,
+            'a'..='z' => 6.2,
+            _ => 8.5,
+        }
+    };
+    const MAX_W: f32 = 212.;
     let mut result = vec![];
     let mut line = String::new();
-    let mut units = 0;
+    let mut width = 0f32;
+    let mut last_break: Option<usize> = None;
     for c in name.chars() {
-        let width = match c {
-            'a'..='z' | '0'..='9' if c != 'm' && c != 'w' => 8,
-            ' ' | '/' | '-' => 6,
-            _ => 14,
-        };
-        if units + width > 236 {
-            result.push(std::mem::take(&mut line));
-            units = 0;
+        let cw = char_w(c);
+        if width + cw > MAX_W && !line.is_empty() {
+            if let Some(split) = last_break.filter(|&i| i > 0) {
+                let tail = line.split_off(split);
+                result.push(std::mem::take(&mut line));
+                line = tail;
+                width = line.chars().map(char_w).sum();
+                last_break = None;
+            } else {
+                result.push(std::mem::take(&mut line));
+                width = 0.;
+            }
         }
         line.push(c);
-        units += width;
+        width += cw;
+        if matches!(c, ' ' | '/' | '-') {
+            last_break = Some(line.len());
+        }
     }
     result.push(line);
     result
@@ -610,6 +631,8 @@ fn usage_layout_keeps_models_stacked_and_respects_work_area() {
     assert_eq!(usage_height(&s, 1080.), TOP + 104. + FOOTER + 8.);
     s.shell.usage.providers.clear();
     assert_eq!(usage_height(&s, 1080.), TOP + 58. + FOOTER + 8.);
+    assert_eq!(lines("Claude and GPT models (weekly)").len(), 1);
+    assert_eq!(lines("Claude and GPT models (5h)").len(), 1);
     let name = "Gemini 3 Pro / very-long-model-identifier".repeat(4);
     assert!(lines(&name).len() > 1);
     assert_eq!(lines(&name).concat(), name);

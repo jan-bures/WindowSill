@@ -161,10 +161,10 @@ fn raster((mark, count, rings, dark, n): Key) -> Vec<u8> {
         .then_some(if dark { 0xf5f5f5 } else { 0x1a1a1a });
     let track_rgb = if dark { 0xf5f5f5 } else { 0x1a1a1a };
     let track_alpha = if dark { 52. } else { 36. };
-    let tick_rgb = if dark { 0xfafafa } else { 0x1a1a1a };
-    let tick_overhang = if count <= 1 { 0.028 } else { 0.012 };
-    let tick_hw = px * 0.65;
-    let gap_hw = tick_hw + px * 0.85;
+    let tick_rgb = if dark { 0xffffff } else { 0x111111 };
+    let tick_overhang = if count <= 1 { 0.075 } else { 0.032 };
+    let tick_hw = px * 1.15;
+    let gap_hw = tick_hw + px * 1.1;
     for y in 0..n {
         for x in 0..n {
             let mut sum = [0f32; 4];
