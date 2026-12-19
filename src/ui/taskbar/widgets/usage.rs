@@ -327,16 +327,22 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         } else {
             None
         };
+        let even_pace = window.even_pace_percent(elapsed, left);
+        let even_note = even_pace.map(|ep| format!("Even pace: {ep}% {mode} by now"));
         if multi {
             let provider = p.name.clone();
             let chosen = window.name.clone();
             let is_longest = i == longest_idx;
-            let tip_text = if concentric {
+            let action_tip = if concentric {
                 format!("Click to show {} on taskbar in Ring/% mode", window.name)
             } else if is_selected {
                 "Shown on taskbar · Click another limit to switch".into()
             } else {
                 format!("Show {} on taskbar", window.name)
+            };
+            let tip_text = match &even_note {
+                Some(note) => format!("{note}\n{action_tip}"),
+                None => action_tip,
             };
             let mut hit = tip(
                 s,
@@ -361,6 +367,14 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
                 hit = hit.fill(t.fg.alpha(0.035));
             }
             card = card.child(hit);
+        } else if let Some(note) = even_note {
+            card = card.child(tip(
+                s,
+                el().size(w + 10., row_h)
+                    .absolute(x - 5., y - 2.)
+                    .radius(4.),
+                note,
+            ));
         }
         let title_x = if is_selected { x + 10. } else { x };
         if is_selected {
@@ -403,6 +417,19 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
                     .fill(fill),
             );
         }
+        let even_tick = even_pace.map(|ep| {
+            let tick_x = (w * ep as f32 / 100.).clamp(2., w - 2.);
+            el().size(4., 9.)
+                .absolute(x + tick_x - 2., bar_y - 3.)
+                .fill(t.field.alpha(0.88))
+                .inert()
+                .child(
+                    el().size(1.5, 9.)
+                        .absolute(1.25, 0.)
+                        .radius(0.75)
+                        .fill(t.fg.alpha(0.85)),
+                )
+        });
         let reset = window.reset(elapsed);
         let (first, second) = if grid {
             reset.split_once(" · ").unwrap_or((&reset, ""))
@@ -418,7 +445,11 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         } else {
             w
         };
-        card = card.child(bar).child(
+        card = card.child(bar);
+        if let Some(tick) = even_tick {
+            card = card.child(tick);
+        }
+        card = card.child(
             label(first, 11., 400., t.muted)
                 .w(reset_w)
                 .truncate()

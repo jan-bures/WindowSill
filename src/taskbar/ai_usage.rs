@@ -22,19 +22,42 @@ impl Window {
     pub fn percent(&self, left: bool) -> u32 {
         if left { 100 - self.used } else { self.used }
     }
+    pub fn duration_seconds(&self) -> Option<u64> {
+        let lower = self.name.to_ascii_lowercase();
+        match lower.as_str() {
+            "monthly" => Some(30 * 86_400),
+            "weekly" | "weekly (all)" => Some(7 * 86_400),
+            s if s.starts_with("weekly") || s.contains("(weekly)") => Some(7 * 86_400),
+            "daily" => Some(86_400),
+            s if s.contains("(daily)") => Some(86_400),
+            "5h session" => Some(5 * 3_600),
+            s if s.contains("(5h)") => Some(5 * 3_600),
+            s if s.contains("(monthly)") => Some(30 * 86_400),
+            _ => parse_duration_seconds(&lower),
+        }
+    }
+    pub fn even_pace_percent(&self, elapsed: u64, left: bool) -> Option<u32> {
+        let total = self.duration_seconds()?;
+        let rem = self.remaining_seconds?.saturating_sub(elapsed);
+        if total == 0 || rem == 0 || rem >= total {
+            return None;
+        }
+        let rem_pct = ((rem as f64 / total as f64) * 100.0)
+            .round()
+            .clamp(1.0, 99.0) as u32;
+        Some(if left { rem_pct } else { 100 - rem_pct })
+    }
     pub fn duration_rank(&self) -> (u64, u8) {
         let lower = self.name.to_ascii_lowercase();
-        let (secs, generality) = match lower.as_str() {
-            "monthly" => (30 * 86_400, 2),
-            "weekly" | "weekly (all)" => (7 * 86_400, 2),
-            s if s.starts_with("weekly") => (7 * 86_400, 1),
-            "daily" => (86_400, 2),
-            "5h session" => (5 * 3_600, 2),
-            _ => {
-                let parsed = parse_duration_seconds(&lower);
-                (parsed.or(self.remaining_seconds).unwrap_or(0), 0)
-            }
+        let generality = match lower.as_str() {
+            "monthly" | "weekly" | "weekly (all)" | "daily" | "5h session" => 2,
+            s if s.starts_with("weekly") => 1,
+            _ => 0,
         };
+        let secs = self
+            .duration_seconds()
+            .or(self.remaining_seconds)
+            .unwrap_or(0);
         (secs, generality)
     }
     pub fn reset(&self, elapsed: u64) -> String {
@@ -562,6 +585,54 @@ mod tests {
         assert_eq!(grok[0].name, "Grok Build");
         assert_eq!(grok[0].windows[0].name, "Weekly");
         assert_eq!(grok[0].windows[0].used, 45);
+    }
+
+    #[test]
+    fn even_pace_percent_matches_window_duration_and_mode() {
+        // Codex Weekly (7d = 168h) with 2d 14h (62h) remaining => 37% left, 63% used.
+        let codex_weekly = Window {
+            name: "Weekly".into(),
+            used: 78,
+            remaining_seconds: Some(62 * 3600),
+            reset_local: "Dec 22 00:53".into(),
+            pace: String::new(),
+        };
+        assert_eq!(codex_weekly.even_pace_percent(0, true), Some(37));
+        assert_eq!(codex_weekly.even_pace_percent(0, false), Some(63));
+
+        // Antigravity parenthesized "(weekly)" and "(5h)" windows both resolve durations.
+        let agy_weekly = Window {
+            name: "Gemini Models (weekly)".into(),
+            used: 72,
+            remaining_seconds: Some(12 * 3600 + 53 * 60),
+            reset_local: "22:51".into(),
+            pace: String::new(),
+        };
+        assert_eq!(agy_weekly.duration_seconds(), Some(7 * 86_400));
+        assert_eq!(agy_weekly.even_pace_percent(0, true), Some(8));
+        assert_eq!(agy_weekly.even_pace_percent(0, false), Some(92));
+
+        let agy_5h = Window {
+            name: "Gemini Models (5h)".into(),
+            used: 3,
+            remaining_seconds: Some(4 * 3600 + 9 * 60),
+            reset_local: "14:07".into(),
+            pace: String::new(),
+        };
+        assert_eq!(agy_5h.duration_seconds(), Some(5 * 3600));
+        assert_eq!(agy_5h.even_pace_percent(0, true), Some(83));
+        assert_eq!(agy_5h.even_pace_percent(0, false), Some(17));
+
+        // Missing or expired reset returns None.
+        let not_started = Window {
+            name: "5h Session".into(),
+            used: 0,
+            remaining_seconds: None,
+            reset_local: String::new(),
+            pace: String::new(),
+        };
+        assert_eq!(not_started.even_pace_percent(0, true), None);
+        assert_eq!(agy_5h.even_pace_percent(5 * 3600, true), None);
     }
 }
 

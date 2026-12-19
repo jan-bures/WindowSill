@@ -113,22 +113,30 @@ fn usage_face(s: &State, t: Theme, id: u64, center: f32, n: f32, face: El) -> El
         .center_y()
         .scroll_x();
     for p in usage.active() {
+        let elapsed = usage.elapsed(p);
         let selected_idx = p
             .selected_window_index(prefs.ai_usage_selected.get(&p.name).map(String::as_str))
             .unwrap_or(0);
         let order = p.concentric_order();
+        let format_win = |w: &ai_usage::Window, prefix: &str, suffix: &str| {
+            let pct = w.percent(left);
+            if let Some(even) = w.even_pace_percent(elapsed, left) {
+                format!("{prefix}{} {pct}% (pace {even}%){suffix}", w.name)
+            } else {
+                format!("{prefix}{} {pct}%{suffix}", w.name)
+            }
+        };
         let summary = if style == AiPillStyle::ConcentricRings && order.len() > 1 {
             order
                 .iter()
                 .enumerate()
                 .map(|(slot, &idx)| {
                     let ring = match (order.len(), slot) {
-                        (_, 0) => "outer",
-                        (3, 1) => "mid",
-                        _ => "inner",
+                        (_, 0) => " · outer",
+                        (3, 1) => " · mid",
+                        _ => " · inner",
                     };
-                    let w = &p.windows[idx];
-                    format!("{} {}% ({ring})", w.name, w.percent(left))
+                    format_win(&p.windows[idx], "", ring)
                 })
                 .collect::<Vec<_>>()
                 .join(" · ")
@@ -142,13 +150,14 @@ fn usage_face(s: &State, t: Theme, id: u64, center: f32, n: f32, face: El) -> El
                     } else {
                         ""
                     };
-                    format!("{mark}{} {}%", w.name, w.percent(left))
+                    format_win(w, mark, "")
                 })
                 .collect::<Vec<_>>()
                 .join(" · ")
         };
         help.push(format!("{}  {summary}", p.name));
-        let pct = p.windows[selected_idx].percent(left);
+        let sel = &p.windows[selected_idx];
+        let pct = sel.percent(left);
         let mut cell = row()
             .size(pitch, size.metrics().pill_h - 8.)
             .center()
@@ -156,15 +165,26 @@ fn usage_face(s: &State, t: Theme, id: u64, center: f32, n: f32, face: El) -> El
         cell = match style {
             AiPillStyle::Rings => cell.child(gauges::icon(
                 &p.name,
-                &[(pct, left)],
+                &[gauges::Ring {
+                    pct,
+                    left,
+                    target: sel.even_pace_percent(elapsed, left),
+                }],
                 s.prefs.dark,
                 size.pick(26., 23.),
                 t.scale,
             )),
             AiPillStyle::ConcentricRings => {
-                let rings: Vec<(u32, bool)> = order
+                let rings: Vec<gauges::Ring> = order
                     .iter()
-                    .map(|&idx| (p.windows[idx].percent(left), left))
+                    .map(|&idx| {
+                        let w = &p.windows[idx];
+                        gauges::Ring {
+                            pct: w.percent(left),
+                            left,
+                            target: w.even_pace_percent(elapsed, left),
+                        }
+                    })
                     .collect();
                 cell.child(gauges::icon(
                     &p.name,

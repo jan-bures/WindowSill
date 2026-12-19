@@ -101,7 +101,13 @@ pub(super) fn color(used: u32, dark: bool) -> u32 {
         (_, false) => 0x0fa968,
     }
 }
-type Key = (Mark, u8, [(u32, bool); 3], bool, u32);
+#[derive(Clone, Copy, Default, Hash, Eq, PartialEq)]
+pub(super) struct Ring {
+    pub pct: u32,
+    pub left: bool,
+    pub target: Option<u32>,
+}
+type Key = (Mark, u8, [Ring; 3], bool, u32);
 fn arc_distance(x: f32, y: f32, r: f32, sweep: f32, end_x: f32, end_y: f32) -> f32 {
     let d = x.hypot(y);
     if sweep >= TAU - 1e-4 {
@@ -125,13 +131,28 @@ fn ring_layout(count: u8) -> (&'static [(f32, f32)], f32) {
 fn raster((mark, count, rings, dark, n): Key) -> Vec<u8> {
     let mut rgba = Vec::with_capacity((4 * n * n) as usize);
     let (layout, logo_scale) = ring_layout(count);
-    let mut pre = [(0f32, 0f32, 0f32, 0f32, 0f32, 0u32, false); 3];
+    let mut pre = [(
+        0f32,
+        0f32,
+        0f32,
+        0f32,
+        0f32,
+        0u32,
+        false,
+        None::<(f32, f32)>,
+    ); 3];
     for i in 0..layout.len() {
         let (r, half_w) = layout[i];
-        let (pct, left) = rings[i];
-        let sweep = pct.min(100) as f32 * TAU / 100.;
+        let ring = rings[i];
+        let sweep = ring.pct.min(100) as f32 * TAU / 100.;
         let (end_x, end_y) = (r * sweep.sin(), -r * sweep.cos());
-        pre[i] = (r, half_w, sweep, end_x, end_y, pct, left);
+        let target_dir = ring.target.filter(|&t| (1..100).contains(&t)).map(|t| {
+            let angle = t as f32 * TAU / 100.;
+            (angle.sin(), -angle.cos())
+        });
+        pre[i] = (
+            r, half_w, sweep, end_x, end_y, ring.pct, ring.left, target_dir,
+        );
     }
     let inner_bound = layout.last().map_or(2.0, |&(r, half_w)| r - half_w);
     let px = 2. / n as f32;
@@ -140,6 +161,10 @@ fn raster((mark, count, rings, dark, n): Key) -> Vec<u8> {
         .then_some(if dark { 0xf5f5f5 } else { 0x1a1a1a });
     let track_rgb = if dark { 0xf5f5f5 } else { 0x1a1a1a };
     let track_alpha = if dark { 52. } else { 36. };
+    let tick_rgb = if dark { 0xfafafa } else { 0x1a1a1a };
+    let tick_overhang = if count <= 1 { 0.028 } else { 0.012 };
+    let tick_hw = px * 0.65;
+    let gap_hw = tick_hw + px * 0.85;
     for y in 0..n {
         for x in 0..n {
             let mut sum = [0f32; 4];
@@ -148,17 +173,31 @@ fn raster((mark, count, rings, dark, n): Key) -> Vec<u8> {
                 let cy = (y as f32 + 0.5) * px - 1.;
                 let d = cx.hypot(cy);
                 let mut ring_sum = [0f32; 4];
-                for &(r, half_w, sweep, end_x, end_y, pct, left) in &pre[..layout.len()] {
-                    let track_cov = ((half_w - (d - r).abs()) / px + 0.5).clamp(0., 1.);
-                    if track_cov <= 0. && (d - r).abs() > half_w + px * 2. {
-                        continue;
-                    }
-                    let arc_cov = if pct > 0 {
+                for &(r, half_w, sweep, end_x, end_y, pct, left, target_dir) in &pre[..layout.len()]
+                {
+                    let mut track_cov = ((half_w - (d - r).abs()) / px + 0.5).clamp(0., 1.);
+                    let mut arc_cov = if pct > 0 && (d - r).abs() <= half_w + px * 2. {
                         let dist = arc_distance(cx, cy, r, sweep, end_x, end_y);
                         ((half_w - dist) / px + 0.5).clamp(0., 1.)
                     } else {
                         0.
                     };
+                    let mut tick_cov = 0f32;
+                    if let Some((tx, ty)) = target_dir {
+                        let r_in = r - half_w - tick_overhang;
+                        let r_out = (r + half_w + tick_overhang).min(0.99);
+                        let along = cx * tx + cy * ty;
+                        let perp = (cx * (-ty) + cy * tx).abs();
+                        let d_rad = (r_in - along).max(0.).max(along - r_out);
+                        let tick_dist = perp.hypot(d_rad);
+                        let gap_cov = ((gap_hw - tick_dist) / px + 0.5).clamp(0., 1.);
+                        tick_cov = ((tick_hw - tick_dist) / px + 0.5).clamp(0., 1.);
+                        if gap_cov > 0. {
+                            let keep = 1. - gap_cov;
+                            arc_cov *= keep;
+                            track_cov *= keep;
+                        }
+                    }
                     if arc_cov > 0. {
                         let arc_rgb = color(if left { 100 - pct } else { pct }, dark);
                         add(&mut ring_sum, arc_rgb, 255. * arc_cov);
@@ -166,6 +205,9 @@ fn raster((mark, count, rings, dark, n): Key) -> Vec<u8> {
                     let rem_track = (track_cov - arc_cov).max(0.);
                     if rem_track > 0. {
                         add(&mut ring_sum, track_rgb, track_alpha * rem_track);
+                    }
+                    if tick_cov > 0. {
+                        add(&mut ring_sum, tick_rgb, 255. * tick_cov);
                     }
                 }
                 if ring_sum[3] > 0. {
@@ -203,11 +245,11 @@ fn raster((mark, count, rings, dark, n): Key) -> Vec<u8> {
     }
     rgba
 }
-pub(super) fn icon(name: &str, rings: &[(u32, bool)], dark: bool, size: f32, scale: f32) -> El {
+pub(super) fn icon(name: &str, rings: &[Ring], dark: bool, size: f32, scale: f32) -> El {
     thread_local! { static CACHE:RefCell<HashMap<Key,Pixels>>=RefCell::new(HashMap::new()); }
     let n = (size * scale.max(2.)).ceil() as u32;
     let count = rings.len().min(3) as u8;
-    let mut slots = [(0, false); 3];
+    let mut slots = [Ring::default(); 3];
     for (dst, &src) in slots.iter_mut().zip(rings.iter().take(3)) {
         *dst = src;
     }
@@ -224,6 +266,7 @@ pub(super) fn icon(name: &str, rings: &[(u32, bool)], dark: bool, size: f32, sca
 }
 #[test]
 fn deterministic_antialiased_rings_and_distinct_icons() {
+    let ring = |pct, left, target| Ring { pct, left, target };
     let mut seen = std::collections::HashSet::new();
     for name in [
         "Claude",
@@ -236,7 +279,7 @@ fn deterministic_antialiased_rings_and_distinct_icons() {
         let key = (
             mark(name),
             1,
-            [(58, false), (0, false), (0, false)],
+            [ring(58, false, None), Ring::default(), Ring::default()],
             false,
             52,
         );
@@ -246,7 +289,24 @@ fn deterministic_antialiased_rings_and_distinct_icons() {
         assert!(pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
         assert_ne!(
             pixels,
-            raster((key.0, 1, [(0, false), (0, false), (0, false)], false, 52))
+            raster((
+                key.0,
+                1,
+                [ring(0, false, None), Ring::default(), Ring::default()],
+                false,
+                52,
+            ))
+        );
+        // Even-pace target tick alters pixels cleanly.
+        assert_ne!(
+            pixels,
+            raster((
+                key.0,
+                1,
+                [ring(58, false, Some(37)), Ring::default(), Ring::default()],
+                false,
+                52,
+            ))
         );
         assert!(seen.insert(pixels));
     }
@@ -254,28 +314,40 @@ fn deterministic_antialiased_rings_and_distinct_icons() {
     let single = raster((
         Mark::Codex,
         1,
-        [(10, false), (0, false), (0, false)],
+        [ring(10, false, None), Ring::default(), Ring::default()],
         true,
         60,
     ));
     let dual_a = raster((
         Mark::Codex,
         2,
-        [(10, false), (58, false), (0, false)],
+        [
+            ring(10, false, Some(40)),
+            ring(58, false, Some(65)),
+            Ring::default(),
+        ],
         true,
         60,
     ));
     let dual_b = raster((
         Mark::Codex,
         2,
-        [(10, false), (90, false), (0, false)],
+        [
+            ring(10, false, Some(40)),
+            ring(90, false, Some(65)),
+            Ring::default(),
+        ],
         true,
         60,
     ));
     let triple = raster((
         Mark::Prism,
         3,
-        [(100, false), (28, false), (6, false)],
+        [
+            ring(100, false, Some(80)),
+            ring(28, false, Some(50)),
+            ring(6, false, Some(25)),
+        ],
         true,
         60,
     ));
@@ -300,7 +372,7 @@ fn official_sources_and_theme_colors() {
             let src = logo(m, dark).unwrap();
             assert_eq!(src.dimensions(), (128, 128));
             assert!(std::ptr::eq(src, logo(m, dark).unwrap()));
-            let pixels = raster((m, 0, [(0, false); 3], dark, 31));
+            let pixels = raster((m, 0, [Ring::default(); 3], dark, 31));
             assert!(pixels.chunks_exact(4).any(|p| (1..255).contains(&p[3])));
             if matches!(m, Mark::Codex | Mark::Devin | Mark::Grok) {
                 let ink = if dark { [245; 3] } else { [26; 3] };
