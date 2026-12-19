@@ -172,6 +172,11 @@ pub(crate) fn snap_start_resize(
     (cols, height)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaMarquee {
+    Pill(u64),
+    Flyout,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum TooltipKind {
     AiUsage(Vec<String>),
@@ -226,6 +231,7 @@ pub struct Shell {
     phone: Option<(Rect, WindowHandle)>,
     pub tooltip: Option<Tooltip>,
     pending_tooltip: Option<PendingTooltip>,
+    pub media_marquee: Option<(MediaMarquee, Instant, String)>,
     appearance: Option<(bool, bool)>,
 
     scale: f32,
@@ -383,6 +389,13 @@ impl Shell {
         self.right.scrollbar = Default::default();
         self.right.selected = None;
         self.seek = None;
+        if self
+            .media_marquee
+            .as_ref()
+            .is_some_and(|(m, _, _)| *m == MediaMarquee::Flyout)
+        {
+            self.media_marquee = None;
+        }
     }
     pub fn toggle_start(&mut self, id: u64, size: (f32, f32), phone: bool) {
         self.dismiss();
@@ -861,16 +874,30 @@ impl State {
         }
         let active = motion.active();
         self.shell.motion = motion;
+        if self.shell.media_marquee.as_ref().is_some_and(|(m, _, _)| {
+            !animate
+                || (*m == MediaMarquee::Flyout
+                    && !self
+                        .shell
+                        .popup
+                        .as_ref()
+                        .is_some_and(|p| p.kind == Surface::NowPlaying))
+        }) {
+            self.shell.media_marquee = None;
+        }
+        let marquee_active = self.shell.media_marquee.is_some();
         if rising && self.shell.motion.entrance().0 == 0. {
             self.sync_dwm_preview();
         }
         if active {
             tx.wake_after(Duration::from_millis(8));
+        } else if marquee_active {
+            tx.wake_after(Duration::from_millis(16));
         }
-        if was_active || active {
+        if was_active || active || marquee_active {
             tx.instant();
         }
-        was_active || active
+        was_active || active || marquee_active
     }
     pub fn apply_taskbar_size(&mut self, size: TaskbarSize, tx: &mut Tx) {
         self.prefs.taskbar.size = size;
@@ -1427,6 +1454,8 @@ impl State {
                 spec = spec
                     .open_inactive()
                     .poll(|s, _, tx| s.poll_shell(tx) | s.poll_motion(tx));
+            } else if kind == Surface::NowPlaying {
+                spec = spec.poll(|s, _, tx| s.poll_motion(tx));
             }
             self.shell
                 .motion

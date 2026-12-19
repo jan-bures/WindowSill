@@ -119,6 +119,66 @@ fn text_width(text: &str, font: f32) -> f32 {
         .sum::<f32>()
         * font
 }
+fn measure_width(value: &str, font: f32, weight: f32) -> f32 {
+    let scale = if weight >= 580. { 1.08 } else { 1.02 };
+    (text_width(value, font) * scale).ceil()
+}
+pub(crate) fn marquee_offset(elapsed: f32, full_w: f32, viewport_w: f32) -> Option<(f32, f32)> {
+    if full_w <= viewport_w + 1. {
+        return None;
+    }
+    const LEAD_PAUSE: f32 = 0.35;
+    const LOOP_PAUSE: f32 = 0.65;
+    const SPEED: f32 = 34.;
+    const GAP: f32 = 36.;
+    if elapsed < LEAD_PAUSE {
+        return None;
+    }
+    let span = full_w + GAP + 6.;
+    let scroll_dur = span / SPEED;
+    let cycle = scroll_dur + LOOP_PAUSE;
+    let t = (elapsed - LEAD_PAUSE) % cycle;
+    Some(((t * SPEED).min(span), span))
+}
+fn marquee_line(
+    value: &str,
+    font_size: f32,
+    weight: f32,
+    line_h: f32,
+    color: Color,
+    viewport_w: f32,
+    elapsed: Option<f32>,
+) -> El {
+    let f = style(font_size, weight).lh(line_h);
+    let full_w = measure_width(value, font_size, weight);
+    if let Some((offset, span)) = elapsed.and_then(|e| marquee_offset(e, full_w, viewport_w)) {
+        let copy_w = full_w + 48.;
+        el().size(viewport_w, line_h)
+            .clip_rounded(0.)
+            .inert()
+            .child(
+                text(value)
+                    .font(f)
+                    .color(color)
+                    .w(copy_w)
+                    .absolute(-offset, 0.),
+            )
+            .child(
+                text(value)
+                    .font(f)
+                    .color(color)
+                    .w(copy_w)
+                    .absolute(span - offset, 0.),
+            )
+    } else {
+        text(value)
+            .font(f)
+            .color(color)
+            .size(viewport_w, line_h)
+            .truncate()
+            .inert()
+    }
+}
 mod gauges;
 use crate::taskbar::AiPillStyle;
 
@@ -376,20 +436,26 @@ pub(super) fn width(s: &State, w: Widget, mode: u8) -> f32 {
         }
         (1, NowPlaying) => size.pick(72., 60.),
         (_, NowPlaying) => {
-            let title = source(s, NowPlaying)
+            let (title, artist) = source(s, NowPlaying)
                 .and_then(|(_, v)| match &v.payload {
-                    LivePayload::Spotify { title, .. } => Some(title.as_str()),
+                    LivePayload::Spotify { title, artist, .. } => {
+                        Some((title.as_str(), artist.as_str()))
+                    }
                     _ => None,
                 })
-                .unwrap_or("Music");
+                .unwrap_or(("Music", ""));
+            let title_font = size.pick(12., 11.);
+            let artist_font = size.pick(10.5, 9.5);
+            let text_w = measure_width(title, title_font, 600.).max(measure_width(
+                artist,
+                artist_font,
+                450.,
+            ));
             let controls = size.pick(28., 24.) * 2. + 4.;
-            let face_w = (size.pick(16., 12.)
-                + size.pick(24., 20.)
-                + size.pick(6., 4.)
-                + text_width(title, font))
-            .ceil()
-            .clamp(size.pick(84., 72.), size.pick(134., 116.));
-            (face_w + controls + 4.).min(size.pick(198., 172.))
+            let face_w = (size.pick(16., 12.) + size.pick(26., 22.) + size.pick(7., 5.) + text_w)
+                .ceil()
+                .clamp(size.pick(84., 72.), size.pick(144., 124.));
+            (face_w + controls + 4.).min(size.pick(208., 180.))
         }
         _ => unreachable!(),
     }
@@ -409,6 +475,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
         });
     let mut tint = t.accent;
     let mut title = String::new();
+    let mut artist = String::new();
     let mut art = None;
     let mut controls = 0.;
     let mut badge_count = 0u32;
@@ -437,10 +504,11 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
                 && let LivePayload::Spotify {
                     playing,
                     title: track,
+                    artist: track_artist,
                     ..
                 } = &v.payload
             {
-                art = Some(cover(v, t, size.pick(24., 20.)));
+                art = Some(cover(v, t, size.pick(26., 22.)));
                 if n >= size.pick(72., 60.) {
                     let button = size.pick(28., 24.);
                     let y = (h - button) / 2.;
@@ -457,6 +525,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
                     );
                     if n > 120. {
                         title = track.clone();
+                        artist = track_artist.trim().to_owned();
                         item = item.child(
                             media_button(t, binding, v, SpotifyNext, Some(button))
                                 .absolute(n - button - 4., y),
@@ -469,8 +538,9 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
         }
         _ => unreachable!(),
     }
+    let face_w = n - controls - 4.;
     let mut face = btn(format!("widget-{widget:?}"), name, t)
-        .size(n - controls - 4., h - 6.)
+        .size(face_w, h - 6.)
         .absolute(2., 3.)
         .gap(size.pick(6., 4.))
         .radius(size.pick(9., 7.))
@@ -480,6 +550,84 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
     let face_h = h - 6.;
     if widget == AiUsage {
         face = usage_face(s, t, id, center, n, face);
+    } else if widget == NowPlaying && n - controls >= size.pick(44., 38.) && !title.is_empty() {
+        let art_s = size.pick(26., 22.);
+        let pad_l = size.pick(6., 5.);
+        let pad_r = size.pick(6., 5.);
+        let gap = size.pick(7., 5.);
+        let (cover_el, icon_w) = if let Some(a) = art {
+            (a.absolute(pad_l, ((face_h - art_s) / 2.).round()), art_s)
+        } else {
+            let gs = size.pick(18., 16.);
+            (
+                glyph(icon, gs, tint).absolute(pad_l, ((face_h - gs) / 2.).round()),
+                gs,
+            )
+        };
+        let text_x = pad_l + icon_w + gap;
+        let text_w = (face_w - text_x - pad_r).max(16.);
+        let title_font = size.pick(12., 11.);
+        let title_lh = size.pick(15., 13.5);
+        let artist_font = size.pick(10.5, 9.5);
+        let artist_lh = size.pick(13.5, 12.);
+        let has_artist = !artist.is_empty();
+        let overflows = measure_width(&title, title_font, 600.) > text_w + 1.
+            || (has_artist && measure_width(&artist, artist_font, 450.) > text_w + 1.);
+        let elapsed = s
+            .shell
+            .media_marquee
+            .as_ref()
+            .filter(|(m, _, track_key)| {
+                *m == crate::taskbar::MediaMarquee::Pill(id) && track_key == &title
+            })
+            .map(|(_, started, _)| started.elapsed().as_secs_f32());
+        let total_h = if has_artist {
+            title_lh + artist_lh
+        } else {
+            title_lh
+        };
+        let text_y = ((face_h - total_h) / 2.).round();
+        let mut stack = el()
+            .size(text_w, total_h)
+            .absolute(text_x, text_y)
+            .inert()
+            .child(marquee_line(
+                &title, title_font, 600., title_lh, t.fg, text_w, elapsed,
+            ));
+        if has_artist {
+            stack = stack.child(
+                marquee_line(
+                    &artist,
+                    artist_font,
+                    450.,
+                    artist_lh,
+                    t.muted,
+                    text_w,
+                    elapsed,
+                )
+                .absolute(0., title_lh),
+            );
+        }
+        let hover_title = title.clone();
+        face = face
+            .child(cover_el)
+            .child(stack)
+            .on_hover_change(move |s: &mut State, on, tx| {
+                let target = crate::taskbar::MediaMarquee::Pill(id);
+                if on && overflows {
+                    s.shell.media_marquee = Some((target, Instant::now(), hover_title.clone()));
+                    s.poll_motion(tx);
+                    tx.instant();
+                } else if !on
+                    && s.shell
+                        .media_marquee
+                        .as_ref()
+                        .is_some_and(|(m, _, _)| *m == target)
+                {
+                    s.shell.media_marquee = None;
+                    tx.instant();
+                }
+            });
     } else if badge_count > 0 {
         let icon_s = size.pick(17., 15.);
         let extra = phone_badge_extra(badge_count, size);
@@ -499,7 +647,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
         };
         face = face.child(art.unwrap_or_else(|| glyph(icon, icon_s, tint)));
     }
-    if widget != AiUsage && n - controls >= size.pick(44., 38.) {
+    if widget != AiUsage && widget != NowPlaying && n - controls >= size.pick(44., 38.) {
         let (font_size, font_weight) = if widget == Phone {
             (size.pick(12., 11.), 500.)
         } else {
@@ -707,29 +855,30 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
     let jump_artist = artist.clone();
     let jump_album = album.clone();
     let jump_playing = *playing;
+    let flyout_overflows =
+        measure_width(title, 17., 650.) > 171. || measure_width(artist, 13., 450.) > 186.;
+    let flyout_elapsed = s
+        .shell
+        .media_marquee
+        .as_ref()
+        .filter(|(m, _, track_key)| {
+            *m == crate::taskbar::MediaMarquee::Flyout && track_key == title
+        })
+        .map(|(_, started, _)| started.elapsed().as_secs_f32());
+    let flyout_hover_title = title.clone();
     let header = btn("player-open", format!("Open {}", media_source.label()), t)
         .size(300., 96.)
         .absolute(10., 8.)
         .radius(8.)
         .child(cover(v, t, 80.).absolute(8., 8.))
-        .child(
-            label(title, 17., 650., t.fg)
-                .w(170.)
-                .truncate()
-                .absolute(103., 12.)
-                .inert(),
-        )
+        .child(marquee_line(title, 17., 650., 22., t.fg, 170., flyout_elapsed).absolute(103., 12.))
         .child(
             glyph('\u{e8a7}', 11., t.muted.alpha(0.75))
                 .absolute(281., 14.)
                 .inert(),
         )
         .child(
-            label(artist, 13., 450., t.muted)
-                .w(185.)
-                .truncate()
-                .absolute(103., 37.)
-                .inert(),
+            marquee_line(artist, 13., 450., 18., t.muted, 185., flyout_elapsed).absolute(103., 37.),
         )
         .child(
             row()
@@ -741,6 +890,22 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
                 .inert()
                 .child(label(media_source.label(), 11., 600., badge_ink)),
         )
+        .on_hover_change(move |s: &mut State, on, tx| {
+            let target = crate::taskbar::MediaMarquee::Flyout;
+            if on && flyout_overflows {
+                s.shell.media_marquee = Some((target, Instant::now(), flyout_hover_title.clone()));
+                s.poll_motion(tx);
+                tx.instant();
+            } else if !on
+                && s.shell
+                    .media_marquee
+                    .as_ref()
+                    .is_some_and(|(m, _, _)| *m == target)
+            {
+                s.shell.media_marquee = None;
+                tx.instant();
+            }
+        })
         .on_press(move |s: &mut State| {
             s.focus_media_source(
                 jump_source,
@@ -928,4 +1093,20 @@ pub(super) fn preview_actions(s: &State, t: Theme, p: &crate::taskbar::Popup, wi
         actions = actions.child(b);
     }
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marquee_waits_for_lead_pause_and_loops_smoothly() {
+        assert_eq!(marquee_offset(1.0, 90., 100.), None);
+        assert_eq!(marquee_offset(0.1, 180., 100.), None);
+        let (off1, span) = marquee_offset(1.35, 180., 100.).unwrap();
+        assert!((off1 - 34.).abs() < 0.01);
+        assert!((span - 222.).abs() < 0.01);
+        let (off_end, _) = marquee_offset(0.35 + span / 34. + 0.2, 180., 100.).unwrap();
+        assert!((off_end - span).abs() < 0.01);
+    }
 }
