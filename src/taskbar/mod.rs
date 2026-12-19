@@ -23,6 +23,7 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Surface {
     Preview,
+    AppOverflow,
     Menu,
     Weather,
     Phone,
@@ -1463,7 +1464,9 @@ impl State {
                 }
             });
         }
-        if p.kind == Surface::Preview {
+        let kind = p.kind;
+        let mon = p.monitor;
+        if kind == Surface::Preview {
             let monitors = self.shell.monitors();
             let p = self.shell.popup.as_mut().unwrap();
             if p.set_sources(group, &self.shell.windows, &monitors, m.dpi) {
@@ -1471,6 +1474,9 @@ impl State {
             } else {
                 self.shell.dismiss();
             }
+        } else if kind == Surface::AppOverflow && ui::taskbar::overflow_groups(self, mon).is_empty()
+        {
+            self.shell.dismiss();
         }
     }
     pub fn transport(&self, op: i32) {
@@ -1801,11 +1807,16 @@ impl State {
                 dirty |= self.sync_dwm_preview();
             }
             self.sync_preview_peek(cursor, tx);
-        } else if resize_usage
+        } else if (list_changed
             && shell
                 .popup
                 .as_ref()
-                .is_some_and(|p| p.kind == Surface::AiUsage)
+                .is_some_and(|p| p.kind == Surface::AppOverflow))
+            || (resize_usage
+                && shell
+                    .popup
+                    .as_ref()
+                    .is_some_and(|p| p.kind == Surface::AiUsage))
         {
             self.fit_popup();
         }

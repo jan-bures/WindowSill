@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 pub struct HourForecast {
     pub time: String,
     pub temp: String,
+    pub temp_val: f32,
     pub weather_code: u64,
     pub precip_prob: Option<u32>,
     pub is_day: bool,
@@ -190,6 +191,7 @@ pub fn forecast(client: &dyn HttpClient, g: &Value, now: u64) -> Result<Forecast
         hourly_detail.push(HourForecast {
             time: clock,
             temp: temp_str,
+            temp_val: tv,
             weather_code: hourly["weather_code"][i].as_u64().unwrap_or(current_code),
             precip_prob: hourly["precipitation_probability"][i]
                 .as_f64()

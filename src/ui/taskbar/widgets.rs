@@ -504,6 +504,7 @@ mod usage;
 use usage::usage;
 pub(super) use usage::usage_height;
 mod weather;
+mod weather_art;
 use weather::forecast;
 pub(super) use weather::weather_height;
 fn launch(t: Theme, name: &str, y: f32) -> El {

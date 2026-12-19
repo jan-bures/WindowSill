@@ -381,9 +381,75 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or(1);
     strip(s, id, cx.window_size().0, cx.env().scale)
 }
+const OVERFLOW_MAX_COLS: usize = 6;
+
+pub(crate) fn app_overflow_split(width: f32, m: TaskbarMetrics, count: usize) -> (usize, bool) {
+    if count == 0 {
+        return (0, false);
+    }
+    let offset = 5. + m.pitch;
+    let space = (width - offset).max(0.);
+    if count as f32 * m.pitch <= space + 0.5 {
+        return (count, false);
+    }
+    // Reserve one clean button at the right end of the pill for the overflow trigger (`···`).
+    let reserve = m.slot + 5.;
+    let visible = ((space - reserve).max(0.) / m.pitch).floor().max(0.) as usize;
+    (visible.min(count.saturating_sub(1)), true)
+}
+
+pub fn overflow_groups(s: &State, id: u64) -> Vec<Group> {
+    let list = ordered(s, id);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let monitor = s
+        .shell
+        .monitors()
+        .into_iter()
+        .find(|m| m.id == id)
+        .unwrap_or_default();
+    let bar_w = if monitor.bounds.width() > 0 {
+        monitor.bounds.width() as f32 * 96. / monitor.dpi.max(96) as f32
+    } else {
+        1280.
+    };
+    let zones = zones(s, id, bar_w, list.len());
+    let Some(apps_w) = zones
+        .iter()
+        .flat_map(|z| z.slots.iter())
+        .find(|slot| slot.1 == Widget::Apps)
+        .map(|slot| slot.3)
+    else {
+        return Vec::new();
+    };
+    let (visible, has_overflow) = app_overflow_split(apps_w, metrics(s), list.len());
+    if has_overflow && visible < list.len() {
+        list[visible..].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+fn app_overflow_size(count: usize, m: TaskbarMetrics) -> (f32, f32) {
+    let count = count.max(1);
+    let cols = count.min(OVERFLOW_MAX_COLS);
+    let rows = count.div_ceil(OVERFLOW_MAX_COLS);
+    let w = 16. + cols as f32 * m.pitch - (m.pitch - m.slot);
+    let h = 16. + rows as f32 * m.slot + rows.saturating_sub(1) as f32 * 4.;
+    (w, h)
+}
+
 fn apps(s: &State, t: Theme, id: u64, x: f32, width: f32, list: &[Group]) -> El {
     let m = metrics(s);
     let offset = 5. + m.pitch;
+    let (visible, has_overflow) = app_overflow_split(width, m, list.len());
+    let visible_list = &list[..visible.min(list.len())];
+    let overflow_list = if has_overflow {
+        &list[visible.min(list.len())..]
+    } else {
+        &[]
+    };
     let start = chrome(s, t, "task-start", "Start", s.shell.open == Some(id))
         .absolute(5., 2.)
         .child(start_icon(m.start_icon * s.shell.motion.bounce(id, "").0))
@@ -404,15 +470,22 @@ fn apps(s: &State, t: Theme, id: u64, x: f32, width: f32, list: &[Group]) -> El 
         });
     let mut center = el().size(width, m.pill_h).key("switcher").child(start);
     let bar = s.shell.motion.bars.get(&id);
-    if !list.is_empty() || bar.is_some_and(|b| !b.apps.is_empty()) {
+    if !visible_list.is_empty() || bar.is_some_and(|b| !b.apps.is_empty()) {
+        let apps_w = if has_overflow {
+            visible as f32 * m.pitch
+        } else {
+            (width - offset).max(0.)
+        };
         let mut apps = row()
             .key("task-apps")
-            .size((width - offset).max(0.), m.slot)
-            .absolute(offset, 2.)
-            .scroll_x();
+            .size(apps_w, m.slot)
+            .absolute(offset, 2.);
+        if has_overflow {
+            apps = apps.clip_rounded(0.);
+        }
         let mut cursor = 0.;
         let mut lifted = None;
-        for g in list {
+        for g in visible_list {
             let a = bar.and_then(|b| b.apps.get(&g.key));
             let n = a.map_or(m.pitch, |a| a.width(m.pitch));
             let left = a.map_or(cursor, |a| a.x.value) - (m.pitch - n) / 2.;
@@ -457,6 +530,101 @@ fn apps(s: &State, t: Theme, id: u64, x: f32, width: f32, list: &[Group]) -> El 
             apps = apps.child(face)
         }
         center = center.child(apps);
+    }
+    if has_overflow && !overflow_list.is_empty() {
+        let open = s
+            .shell
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.kind == Surface::AppOverflow && p.monitor == id);
+        let any_active = overflow_list
+            .iter()
+            .any(|g| g.windows.iter().any(|w| w.is_foreground && !w.is_minimized));
+        let any_running = overflow_list.iter().any(|g| !g.windows.is_empty());
+        let any_flashing = overflow_list
+            .iter()
+            .any(|g| g.windows.iter().any(|w| w.is_flashing));
+        let mut badge_count = 0u32;
+        let mut badge_dot = false;
+        for g in overflow_list {
+            match s.app_badge_for_group(g) {
+                Some(attention::Mark::Count(n)) => badge_count = badge_count.saturating_add(n),
+                Some(attention::Mark::Dot) => badge_dot = true,
+                None => {}
+            }
+        }
+        let btn_x = (offset + visible as f32 * m.pitch).min((width - m.slot - 5.).max(offset));
+        let center_x = x + btn_x + m.slot / 2.;
+        let tip_label = if overflow_list.len() == 1 {
+            "1 more app".into()
+        } else {
+            format!("{} more apps", overflow_list.len())
+        };
+        let mut overflow_btn = chrome(
+            s,
+            t,
+            "task-apps-overflow",
+            "Taskbar overflow",
+            open || any_active,
+        )
+        .absolute(btn_x, 2.)
+        .child(glyph('\u{e712}', m.icon * 0.72, t.fg))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.show_surface(id, String::new(), center_x, Surface::AppOverflow, tx)
+        });
+        if any_flashing {
+            overflow_btn = overflow_btn.fill(rgb(0xffa632).alpha(0.25));
+        }
+        if any_running {
+            let (_, top, ind_w, ind_h) = indicator(m, any_active);
+            overflow_btn = overflow_btn.child(
+                el().size(ind_w, ind_h)
+                    .absolute((m.slot - ind_w) / 2., top)
+                    .radius(ind_h / 2.)
+                    .fill(if any_active {
+                        rgb(s.system_accent)
+                    } else {
+                        t.muted
+                    })
+                    .inert(),
+            );
+        }
+        if badge_count > 0 || badge_dot {
+            let size = s.prefs.taskbar.size;
+            let (badge_fill, badge_ink) = notification_badge_palette(s);
+            let badge = if badge_count > 0 {
+                let text = if badge_count > 99 {
+                    "99+".into()
+                } else {
+                    badge_count.to_string()
+                };
+                let bh = size.pick(15., 13.);
+                let bw = match text.len() {
+                    3.. => bh + 10.,
+                    2 => bh + 5.,
+                    _ => bh,
+                };
+                row()
+                    .key("task-overflow-badge")
+                    .absolute((m.slot - bw - 1.).max(0.), 1.)
+                    .size(bw, bh)
+                    .center()
+                    .radius(bh / 2.)
+                    .fill(badge_fill)
+                    .inert()
+                    .child(label(text, size.pick(9.5, 8.5), 650., badge_ink))
+            } else {
+                let d = size.pick(9., 8.);
+                el().key("task-overflow-badge")
+                    .absolute((m.slot - d - 3.).max(0.), 3.)
+                    .size(d, d)
+                    .radius(d / 2.)
+                    .fill(badge_fill)
+                    .inert()
+            };
+            overflow_btn = overflow_btn.child(badge);
+        }
+        center = center.child(tip(s, overflow_btn, tip_label));
     }
     center
 }
@@ -533,8 +701,17 @@ fn zones(s: &State, id: u64, w: f32, count: usize) -> [Zone; 3] {
             for (_, m, x, n) in &mut z.slots {
                 *x -= shift;
                 if *m == Widget::Apps {
-                    shift = extra.min(*n - start_w);
-                    *n -= shift;
+                    let shrunk = (*n - extra).max(start_w);
+                    let (visible, has_overflow) = app_overflow_split(shrunk, metrics, count);
+                    let snapped = if has_overflow {
+                        (5. + metrics.pitch + visible as f32 * metrics.pitch + metrics.slot + 5.)
+                            .min(shrunk)
+                            .max(start_w)
+                    } else {
+                        shrunk
+                    };
+                    shift = *n - snapped;
+                    *n = snapped;
                 }
             }
             z.width -= shift;
@@ -796,6 +973,7 @@ pub fn popup_size(
             220.,
             right::overflow_height(s.shell.right.hidden_count(&s.prefs.taskbar)),
         ),
+        Surface::AppOverflow => app_overflow_size(overflow_groups(s, p.monitor).len(), metrics(s)),
         Surface::Calendar => (336., 440.),
         Surface::Notifications => (348., right::notification_height(s, work)),
         Surface::QuickSettings => (348., 370.),
@@ -1066,6 +1244,108 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
                         }),
                 );
             }
+        }
+        return panel;
+    }
+    if p.kind == Surface::AppOverflow {
+        let m = metrics(s);
+        let items = overflow_groups(s, p.monitor);
+        let mon_id = p.monitor;
+        let anchor_x = p.center;
+        for (idx, g) in items.iter().enumerate() {
+            let col_i = idx % OVERFLOW_MAX_COLS;
+            let row_i = idx / OVERFLOW_MAX_COLS;
+            let sx = 8. + col_i as f32 * m.pitch;
+            let sy = 8. + row_i as f32 * (m.slot + 4.);
+            let active = g.windows.iter().any(|w| w.is_foreground && !w.is_minimized);
+            let stack = g.windows.len() > 1;
+            let flash = g.windows.iter().any(|w| w.is_flashing);
+            let accent = rgb(s.system_accent);
+            let mut item = chrome(s, t, format!("overflow-task-{}", g.key), g.name(s), active);
+            if stack && !active && !flash {
+                item = item
+                    .fill(WHITE.alpha(if s.prefs.dark { 0.05 } else { 0.34 }))
+                    .border(
+                        1. / t.scale,
+                        WHITE.alpha(if s.prefs.dark { 0.11 } else { 0.62 }),
+                    );
+            }
+            if flash {
+                item = item.fill(rgb(0xffa632).alpha(0.25));
+            }
+            let inset = (m.slot - m.icon) / 2.;
+            item = item.child(image(s, g, t, m.icon).absolute(inset, inset));
+            if let Some(mark) = s.app_badge_for_group(g) {
+                let size = s.prefs.taskbar.size;
+                let (badge_fill, badge_ink) = notification_badge_palette(s);
+                let badge = match mark {
+                    attention::Mark::Count(n) => {
+                        let text = if n > 99 { "99+".into() } else { n.to_string() };
+                        let bh = size.pick(15., 13.);
+                        let bw = match text.len() {
+                            3.. => bh + 10.,
+                            2 => bh + 5.,
+                            _ => bh,
+                        };
+                        row()
+                            .key(format!("overflow-badge-{}", g.key))
+                            .absolute((m.slot - bw - 1.).max(0.), 1.)
+                            .size(bw, bh)
+                            .center()
+                            .radius(bh / 2.)
+                            .fill(badge_fill)
+                            .inert()
+                            .child(label(text, size.pick(9.5, 8.5), 650., badge_ink))
+                    }
+                    attention::Mark::Dot => {
+                        let d = size.pick(9., 8.);
+                        el().key(format!("overflow-badge-{}", g.key))
+                            .absolute((m.slot - d - 3.).max(0.), 3.)
+                            .size(d, d)
+                            .radius(d / 2.)
+                            .fill(badge_fill)
+                            .inert()
+                    }
+                };
+                item = item.child(badge);
+            }
+            if !g.windows.is_empty() {
+                let (_, top, ind_w, ind_h) = indicator(m, active);
+                item = item.child(
+                    el().size(ind_w, ind_h)
+                        .absolute((m.slot - ind_w) / 2., top)
+                        .radius(ind_h / 2.)
+                        .fill(if active { accent } else { t.muted })
+                        .inert(),
+                );
+            }
+            let (a, b, c) = (g.key.clone(), g.key.clone(), g.key.clone());
+            let tip_name = if g.windows.len() > 1 {
+                format!("{} ({})", g.name(s), g.windows.len())
+            } else {
+                g.name(s)
+            };
+            let btn_el = item
+                .absolute(sx, sy)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    let Some(g) = s.groups(mon_id).into_iter().find(|g| g.key == a) else {
+                        return;
+                    };
+                    match g.windows.as_slice() {
+                        [] => s.new_instance(&g),
+                        [w] => s.window_action(w, i32::from(w.is_foreground && !w.is_minimized)),
+                        _ => preview(mon_id, a.clone(), anchor_x, tx),
+                    }
+                })
+                .on_middle_press(move |s: &mut State| {
+                    if let Some(g) = s.groups(mon_id).into_iter().find(|g| g.key == b) {
+                        s.new_instance(&g)
+                    }
+                })
+                .on_secondary_press(move |s: &mut State, _, tx| {
+                    s.show_surface(mon_id, c.clone(), anchor_x, Surface::Menu, tx)
+                });
+            panel = panel.child(tip(s, btn_el, tip_name));
         }
         return panel;
     }
@@ -1352,6 +1632,21 @@ fn compact_clock_fits_glyphs_and_padding() {
     assert!(width(c) <= short && width(c) < full);
     c.show_seconds = true;
     assert!(width(c) > short);
+}
+
+#[test]
+fn center_apps_overflow_snaps_to_whole_slots_without_clipping() {
+    let m = TaskbarSize::Normal.metrics();
+    // 5 icons fit inside their ideal width with zero overflow.
+    let ideal_5 = m.slot + 10. + 5. * m.pitch;
+    assert_eq!(app_overflow_split(ideal_5, m, 5), (5, false));
+    // Shrinking by half an icon triggers overflow and drops to whole icons + `···`.
+    let (vis, ov) = app_overflow_split(ideal_5 - m.pitch * 0.5, m, 5);
+    assert!(ov);
+    assert!(vis < 5);
+    assert!(5. + m.pitch + vis as f32 * m.pitch + m.slot + 5. <= ideal_5 - m.pitch * 0.5 + 0.5);
+    let (ow, oh) = app_overflow_size(8, m);
+    assert!(ow > 200. && oh > m.slot * 2.);
 }
 #[test]
 fn fits_the_left_budget() {
