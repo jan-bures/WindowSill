@@ -29,8 +29,14 @@ namespace {
 struct Slot {
   HWND src;
   DWORD pid;
+  uint32_t id;
   RECT rect, clip;
   int radius;
+};
+struct PeekTarget {
+  HWND src;
+  DWORD pid;
+  RECT rect;
 };
 struct Active {
   Slot slot;
@@ -42,6 +48,40 @@ std::vector<Active> active;
 HWND host{}, owner{};
 RECT bounds{};
 constexpr wchar_t className[] = L"WindowSillDwmPreviewHost";
+
+using LivePreviewFn = HRESULT(WINAPI *)(BOOL, HWND, HWND, UINT, void *);
+LivePreviewFn livePreview() noexcept {
+  static const LivePreviewFn fn = []() -> LivePreviewFn {
+    HMODULE mod =
+        LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod)
+      return nullptr;
+    return reinterpret_cast<LivePreviewFn>(
+        GetProcAddress(mod, MAKEINTRESOURCEA(113)));
+  }();
+  return fn;
+}
+
+bool peekActive = false;
+HWND peekSingle{};
+HWND peekGroupHost{};
+std::vector<HTHUMBNAIL> peekGroupThumbs;
+std::vector<std::pair<HWND, DWORD>> peekGroupIds;
+RECT peekGroupBounds{};
+constexpr wchar_t peekClassName[] = L"WindowSillDwmPeekHost";
+
+void releasePeekGroup() {
+  for (HTHUMBNAIL t : peekGroupThumbs)
+    DwmUnregisterThumbnail(t);
+  peekGroupThumbs.clear();
+  peekGroupIds.clear();
+  peekGroupBounds = {};
+  if (peekGroupHost) {
+    HWND h = peekGroupHost;
+    peekGroupHost = nullptr;
+    DestroyWindow(h);
+  }
+}
 
 void releaseAll() {
   for (auto &a : active)
@@ -61,6 +101,13 @@ LRESULT CALLBACK previewProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
       releaseAll();
       host = owner = nullptr;
       bounds = {};
+    } else if (h == peekGroupHost) {
+      for (HTHUMBNAIL t : peekGroupThumbs)
+        DwmUnregisterThumbnail(t);
+      peekGroupThumbs.clear();
+      peekGroupIds.clear();
+      peekGroupHost = nullptr;
+      peekGroupBounds = {};
     }
     break;
   }
@@ -73,6 +120,13 @@ ATOM registerHost() {
   wc.lpszClassName = className;
   return RegisterClassW(&wc);
 }
+ATOM registerPeekHost() {
+  WNDCLASSW wc{};
+  wc.lpfnWndProc = previewProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = peekClassName;
+  return RegisterClassW(&wc);
+}
 bool createHost(HWND popup, RECT r) {
   static const ATOM atom = registerHost();
   if (!atom)
@@ -81,8 +135,12 @@ bool createHost(HWND popup, RECT r) {
       WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
       MAKEINTATOM(atom), L"", WS_POPUP, r.left, r.top, r.right - r.left,
       r.bottom - r.top, popup, nullptr, GetModuleHandleW(nullptr), nullptr);
-  if (host)
+  if (host) {
     owner = popup;
+    const BOOL exclude = TRUE;
+    DwmSetWindowAttribute(host, DWMWA_EXCLUDED_FROM_PEEK, &exclude,
+                          sizeof(exclude));
+  }
   return host != nullptr;
 }
 
@@ -92,7 +150,8 @@ bool update(const Slot &slot, bool &changed) {
   if (!tb_preview_eligible(slot.src, slot.pid))
     return false;
   auto it = std::find_if(active.begin(), active.end(), [&](const Active &a) {
-    return a.slot.src == slot.src && a.slot.pid == slot.pid;
+    return a.slot.id == slot.id && a.slot.src == slot.src &&
+           a.slot.pid == slot.pid;
   });
   if (it == active.end()) {
     HTHUMBNAIL thumb{};
@@ -158,8 +217,166 @@ bool applyRegion() {
 }
 } // namespace
 
+extern "C" void tb_dwm_peek_clear() noexcept {
+  if (!tb_interactive())
+    return;
+  releasePeekGroup();
+  if (peekActive) {
+    if (auto fn = livePreview())
+      fn(FALSE, nullptr, nullptr, 1, nullptr);
+    peekActive = false;
+    peekSingle = nullptr;
+  }
+}
+
+extern "C" bool tb_dwm_peek_window(HWND popup, HWND src, DWORD pid) noexcept {
+  if (!tb_interactive())
+    return false;
+  DWORD popupPid = 0;
+  if (!popup ||
+      GetWindowThreadProcessId(popup, &popupPid) != GetCurrentThreadId() ||
+      popupPid != GetCurrentProcessId() || !tb_preview_eligible(src, pid)) {
+    tb_dwm_peek_clear();
+    return false;
+  }
+  auto fn = livePreview();
+  if (!fn)
+    return false;
+  releasePeekGroup();
+  if (peekActive && peekSingle == src)
+    return true;
+  if (FAILED(fn(TRUE, src, popup, 1, nullptr))) {
+    tb_dwm_peek_clear();
+    return false;
+  }
+  peekActive = true;
+  peekSingle = src;
+  return true;
+}
+
+extern "C" bool tb_dwm_peek_group(HWND popup, RECT monitorBounds,
+                                  const PeekTarget *targets,
+                                  size_t count) noexcept {
+  if (!tb_interactive())
+    return false;
+  DWORD popupPid = 0;
+  if (!popup ||
+      GetWindowThreadProcessId(popup, &popupPid) != GetCurrentThreadId() ||
+      popupPid != GetCurrentProcessId() || IsRectEmpty(&monitorBounds) ||
+      !targets || !count) {
+    tb_dwm_peek_clear();
+    return false;
+  }
+  std::vector<std::pair<HWND, DWORD>> wanted;
+  wanted.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (tb_preview_eligible(targets[i].src, targets[i].pid) &&
+        !IsRectEmpty(&targets[i].rect))
+      wanted.emplace_back(targets[i].src, targets[i].pid);
+  }
+  if (wanted.empty()) {
+    tb_dwm_peek_clear();
+    return false;
+  }
+  if (peekActive && peekGroupHost && peekGroupIds == wanted &&
+      EqualRect(&peekGroupBounds, &monitorBounds))
+    return true;
+
+  releasePeekGroup();
+  peekSingle = nullptr;
+
+  static const ATOM atom = registerPeekHost();
+  if (!atom)
+    return false;
+  const int mw = monitorBounds.right - monitorBounds.left;
+  const int mh = monitorBounds.bottom - monitorBounds.top;
+  peekGroupHost = CreateWindowExW(
+      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+      MAKEINTATOM(atom), L"", WS_POPUP, monitorBounds.left, monitorBounds.top,
+      mw, mh, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!peekGroupHost)
+    return false;
+  const BOOL exclude = TRUE;
+  DwmSetWindowAttribute(peekGroupHost, DWMWA_EXCLUDED_FROM_PEEK, &exclude,
+                        sizeof(exclude));
+
+  HRGN combined = CreateRectRgn(0, 0, 0, 0);
+  if (!combined) {
+    releasePeekGroup();
+    return false;
+  }
+  int registered = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto &t = targets[i];
+    if (!tb_preview_eligible(t.src, t.pid) || IsRectEmpty(&t.rect))
+      continue;
+    HTHUMBNAIL thumb{};
+    if (FAILED(DwmRegisterThumbnail(peekGroupHost, t.src, &thumb)) || !thumb)
+      continue;
+    SIZE size{};
+    if (FAILED(DwmQueryThumbnailSourceSize(thumb, &size)) || size.cx <= 0 ||
+        size.cy <= 0) {
+      DwmUnregisterThumbnail(thumb);
+      continue;
+    }
+    RECT localFrame{t.rect.left - monitorBounds.left,
+                    t.rect.top - monitorBounds.top,
+                    t.rect.right - monitorBounds.left,
+                    t.rect.bottom - monitorBounds.top};
+    RECT dest = localFrame;
+    RECT winRect{};
+    if (!IsIconic(t.src) && GetWindowRect(t.src, &winRect) &&
+        !IsRectEmpty(&winRect)) {
+      dest = {winRect.left - monitorBounds.left,
+              winRect.top - monitorBounds.top,
+              winRect.right - monitorBounds.left,
+              winRect.bottom - monitorBounds.top};
+    } else {
+      tb_dwm_fit_rect(size.cx, size.cy, localFrame, &dest);
+    }
+    DWM_THUMBNAIL_PROPERTIES props{};
+    props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE |
+                    DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+    props.rcDestination = dest;
+    props.fVisible = TRUE;
+    props.opacity = 255;
+    props.fSourceClientAreaOnly = FALSE;
+    if (FAILED(DwmUpdateThumbnailProperties(thumb, &props))) {
+      DwmUnregisterThumbnail(thumb);
+      continue;
+    }
+    HRGN rgn = CreateRectRgnIndirect(&localFrame);
+    if (rgn) {
+      CombineRgn(combined, combined, rgn, RGN_OR);
+      DeleteObject(rgn);
+    }
+    peekGroupThumbs.push_back(thumb);
+    ++registered;
+  }
+  if (!registered || !SetWindowRgn(peekGroupHost, combined, TRUE)) {
+    DeleteObject(combined);
+    tb_dwm_peek_clear();
+    return false;
+  }
+  // Place directly behind the preview popup so popup, thumbnail host, and
+  // taskbar remain above the live group preview while desktop windows sit
+  // behind it.
+  SetWindowPos(peekGroupHost, popup, monitorBounds.left, monitorBounds.top, mw,
+               mh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  if (auto fn = livePreview()) {
+    if (SUCCEEDED(fn(TRUE, nullptr, popup, 3, nullptr)))
+      peekActive = true;
+  }
+  peekGroupIds = std::move(wanted);
+  peekGroupBounds = monitorBounds;
+  return true;
+}
+
 extern "C" void tb_dwm_preview_clear() noexcept {
-  if (!tb_interactive() || !host)
+  if (!tb_interactive())
+    return;
+  tb_dwm_peek_clear();
+  if (!host)
     return;
   releaseAll();
   DestroyWindow(

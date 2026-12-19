@@ -1,14 +1,43 @@
 use super::http::{self, Error::Failed, HttpClient, Result};
 use serde_json::{Value, json};
+#[derive(Clone, Debug)]
+pub struct HourForecast {
+    pub time: String,
+    pub temp: String,
+    pub weather_code: u64,
+    pub precip_prob: Option<u32>,
+    pub is_day: bool,
+}
+#[derive(Clone, Debug)]
+pub struct DayForecast {
+    pub label: String,
+    pub weather_code: u64,
+    pub low: String,
+    pub high: String,
+    pub low_val: f32,
+    pub high_val: f32,
+    pub precip_prob: Option<u32>,
+}
 #[derive(Clone)]
 pub struct Forecast {
     pub city: String,
     pub temp: String,
+    pub temp_val: f32,
     pub condition: &'static str,
     pub range: String,
     pub model: u64,
     pub weather_code: u64,
+    pub is_day: bool,
+    pub fahrenheit: bool,
+    pub feels_like: Option<String>,
+    pub humidity: Option<u32>,
+    pub wind: Option<String>,
+    pub uv_index: Option<u32>,
+    pub sunrise: Option<String>,
+    pub sunset: Option<String>,
     pub hours: Vec<(String, String)>,
+    pub hourly_detail: Vec<HourForecast>,
+    pub days: Vec<DayForecast>,
     pub valid_until: u64,
 }
 fn coords(city: &Value) -> Result<(f64, f64)> {
@@ -83,14 +112,44 @@ fn condition(code: u64) -> &'static str {
     }
 }
 fn degrees(v: &Value, f: bool) -> Result<String> {
+    let t = temp_number(v, f)?;
+    Ok(format!("{:.0}°", t))
+}
+fn temp_number(v: &Value, f: bool) -> Result<f32> {
     let t = v.as_f64().filter(|n| n.abs() < 150.).ok_or(Failed)?;
-    Ok(format!("{:.0}°", if f { t * 1.8 + 32. } else { t }))
+    Ok((if f { t * 1.8 + 32. } else { t }) as f32)
+}
+fn compass(deg: f64) -> &'static str {
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let idx = (((deg.rem_euclid(360.) + 22.5) / 45.) as usize) % 8;
+    DIRS[idx]
+}
+fn weekday_label(iso_date: &str, index: usize) -> String {
+    if index == 0 {
+        return "Today".into();
+    }
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let mut parts = iso_date.split('-');
+    if let (Some(y), Some(m), Some(d)) = (
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+        parts.next().and_then(|s| s.parse::<i32>().ok()),
+    ) && (1..=12).contains(&m)
+        && (1..=31).contains(&d)
+    {
+        // Sakamoto's algorithm: 0 = Sunday .. 6 = Saturday.
+        const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+        let y = if m < 3 { y - 1 } else { y };
+        let dow = ((y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d) % 7 + 7) % 7;
+        return DAYS[dow as usize].into();
+    }
+    format!("Day {}", index + 1)
 }
 pub fn forecast(client: &dyn HttpClient, g: &Value, now: u64) -> Result<Forecast> {
     let city = &g["city"];
     let (lat, lon) = coords(city)?;
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&hourly=temperature_2m&timezone=auto&forecast_days=2"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,wind_direction_10m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&hourly=temperature_2m,weather_code,precipitation_probability,is_day&timezone=auto&forecast_days=6"
     );
     let raw = http::json(client, &url, None)?;
     let offset = raw["utc_offset_seconds"]
@@ -108,41 +167,135 @@ pub fn forecast(client: &dyn HttpClient, g: &Value, now: u64) -> Result<Forecast
         return Err(Failed);
     }
     let f = g["fahrenheit"] == true;
+    let current_code = current["weather_code"].as_u64().ok_or(Failed)?;
+    let is_day = current["is_day"].as_u64().is_none_or(|v| v != 0);
+    let temp_val = temp_number(&current["temperature_2m"], f)?;
+
     let mut hours = vec![];
+    let mut hourly_detail = vec![];
     for (i, t) in times.iter().enumerate() {
         if parse(t).ok_or(Failed)? <= now {
             continue;
         }
-        hours.push((
-            t.as_str()
-                .and_then(|s| s.get(11..16))
-                .ok_or(Failed)?
-                .to_string(),
-            degrees(&hourly["temperature_2m"][i], f)?,
-        ));
-        if hours.len() == 5 {
+        let clock = t
+            .as_str()
+            .and_then(|s| s.get(11..16))
+            .ok_or(Failed)?
+            .to_string();
+        let tv = temp_number(&hourly["temperature_2m"][i], f)?;
+        let temp_str = format!("{:.0}°", tv);
+        if hours.len() < 5 {
+            hours.push((clock.clone(), temp_str.clone()));
+        }
+        hourly_detail.push(HourForecast {
+            time: clock,
+            temp: temp_str,
+            weather_code: hourly["weather_code"][i].as_u64().unwrap_or(current_code),
+            precip_prob: hourly["precipitation_probability"][i]
+                .as_f64()
+                .filter(|v| (0. ..=100.).contains(v))
+                .map(|v| v.round() as u32),
+            is_day: hourly["is_day"][i].as_u64().is_none_or(|v| v != 0),
+        });
+        if hourly_detail.len() == 8 {
             break;
         }
     }
     if hours.len() < 4 {
         return Err(Failed);
     }
+
+    let feels_like = degrees(&current["apparent_temperature"], f).ok();
+    let humidity = current["relative_humidity_2m"]
+        .as_f64()
+        .filter(|v| (0. ..=100.).contains(v))
+        .map(|v| v.round() as u32);
+    let wind = current["wind_speed_10m"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0. && *v < 400.)
+        .map(|kmh| {
+            let dir = current["wind_direction_10m"]
+                .as_f64()
+                .filter(|d| d.is_finite())
+                .map(|d| format!(" {}", compass(d)))
+                .unwrap_or_default();
+            if f {
+                format!("{:.0} mph{dir}", kmh * 0.621_371)
+            } else {
+                format!("{:.0} km/h{dir}", kmh)
+            }
+        });
+    let uv_index = daily["uv_index_max"][0]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0. && *v <= 20.)
+        .map(|v| v.round() as u32);
+    let clock_from_iso = |v: &Value| v.as_str().and_then(|s| s.get(11..16)).map(str::to_owned);
+    let sunrise = clock_from_iso(&daily["sunrise"][0]);
+    let sunset = clock_from_iso(&daily["sunset"][0]);
+
+    let mut days = vec![];
+    if let (Some(maxs), Some(mins)) = (
+        daily["temperature_2m_max"].as_array(),
+        daily["temperature_2m_min"].as_array(),
+    ) {
+        let dates = daily["time"].as_array();
+        let count = maxs.len().min(mins.len()).min(6);
+        for i in 0..count {
+            let Ok(hi) = temp_number(&maxs[i], f) else {
+                continue;
+            };
+            let Ok(lo) = temp_number(&mins[i], f) else {
+                continue;
+            };
+            let label = dates
+                .and_then(|d| d.get(i))
+                .and_then(Value::as_str)
+                .map(|s| weekday_label(s, i))
+                .unwrap_or_else(|| {
+                    if i == 0 {
+                        "Today".into()
+                    } else {
+                        format!("Day {}", i + 1)
+                    }
+                });
+            days.push(DayForecast {
+                label,
+                weather_code: daily["weather_code"][i].as_u64().unwrap_or(current_code),
+                low: format!("{:.0}°", lo),
+                high: format!("{:.0}°", hi),
+                low_val: lo,
+                high_val: hi,
+                precip_prob: daily["precipitation_probability_max"][i]
+                    .as_f64()
+                    .filter(|v| (0. ..=100.).contains(v))
+                    .map(|v| v.round() as u32),
+            });
+        }
+    }
+
     Ok(Forecast {
         city: city["name"].as_str().ok_or(Failed)?.into(),
-        temp: format!(
-            "{}{}",
-            degrees(&current["temperature_2m"], f)?,
-            if f { "F" } else { "C" }
-        ),
-        condition: condition(current["weather_code"].as_u64().ok_or(Failed)?),
+        temp: format!("{:.0}°{}", temp_val, if f { "F" } else { "C" }),
+        temp_val,
+        condition: condition(current_code),
         range: format!(
             "H {}   L {}",
             degrees(&daily["temperature_2m_max"][0], f)?,
             degrees(&daily["temperature_2m_min"][0], f)?
         ),
         model,
-        weather_code: current["weather_code"].as_u64().ok_or(Failed)?,
+        weather_code: current_code,
+        is_day,
+        fahrenheit: f,
+        feels_like,
+        humidity,
+        wind,
+        uv_index,
+        sunrise,
+        sunset,
         hours,
+        hourly_detail,
+        days,
         valid_until,
     })
 }
@@ -157,17 +310,62 @@ mod tests {
         assert_ne!(matches[0]["label"], matches[1]["label"]);
         assert_eq!(degrees(&json!(20), true).unwrap(), "68°");
         assert_eq!(degrees(&json!(20), false).unwrap(), "20°");
+        assert_eq!(weekday_label("2026-12-19", 0), "Today");
+        assert_eq!(weekday_label("2026-12-20", 1), "Sun");
+        assert_eq!(weekday_label("2026-12-21", 2), "Mon");
+        assert_eq!(compass(315.), "NW");
         let g = json!({"city":matches[0]});
         assert!(matches!(
             forecast(&Fake::new(&[(429, "")]), &g, 0),
             Err(http::Error::Throttle(Some(47)))
         ));
         assert!(forecast(&Fake::new(&[]), &Value::Null, 0).is_err());
-        let raw=json!({"utc_offset_seconds":3600,"current":{"time":http::utc(7200),"weather_code":1,"temperature_2m":4},"daily":{"temperature_2m_max":[6],"temperature_2m_min":[2]},"hourly":{"time":(1..10).map(|i|http::utc(i*3600)).collect::<Vec<_>>(),"temperature_2m":[1,2,3,4,5,6,7,8,9]}}).to_string();
+        let raw = json!({
+            "utc_offset_seconds": 3600,
+            "current": {
+                "time": http::utc(7200),
+                "weather_code": 1,
+                "temperature_2m": 4,
+                "apparent_temperature": 1.4,
+                "relative_humidity_2m": 78,
+                "wind_speed_10m": 12.2,
+                "wind_direction_10m": 310,
+                "is_day": 1
+            },
+            "daily": {
+                "time": ["2026-12-19", "2026-12-20", "2026-12-21"],
+                "weather_code": [1, 61, 3],
+                "temperature_2m_max": [6, 5, 3],
+                "temperature_2m_min": [2, 1, -1],
+                "precipitation_probability_max": [10, 75, 20],
+                "uv_index_max": [1.8, 0.9, 1.1],
+                "sunrise": ["2026-12-19T07:54"],
+                "sunset": ["2026-12-19T16:02"]
+            },
+            "hourly": {
+                "time": (1..12).map(|i| http::utc(i * 3600)).collect::<Vec<_>>(),
+                "temperature_2m": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+                "weather_code": [1, 2, 3, 61, 61, 2, 1, 0, 0, 1, 2],
+                "precipitation_probability": [0, 5, 20, 60, 40, 10, 0, 0, 0, 5, 10],
+                "is_day": [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+            }
+        })
+        .to_string();
         let f = Fake::new(&[(200, &raw), (200, &raw)]);
         let v = forecast(&f, &g, 3750).unwrap();
         assert_eq!((v.model, v.valid_until), (3600, 10800));
         assert_eq!(v.hours.len(), 5);
+        assert_eq!(v.hourly_detail.len(), 8);
+        assert_eq!(v.feels_like.as_deref(), Some("1°"));
+        assert_eq!(v.humidity, Some(78));
+        assert_eq!(v.wind.as_deref(), Some("12 km/h NW"));
+        assert_eq!(v.uv_index, Some(2));
+        assert_eq!(v.sunrise.as_deref(), Some("07:54"));
+        assert_eq!(v.sunset.as_deref(), Some("16:02"));
+        assert_eq!(v.days.len(), 3);
+        assert_eq!(v.days[0].label, "Today");
+        assert_eq!(v.days[1].label, "Sun");
+        assert_eq!(v.days[1].precip_prob, Some(75));
         assert!(forecast(&f, &g, 10800).is_err());
     }
 }

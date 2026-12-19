@@ -68,12 +68,14 @@ extern "C" bool tb_apply_acrylic(HWND h, bool dark, int corner_pref, bool enable
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
   }
   const BOOL mode = dark;
+  const BOOL exclude_peek = TRUE;
   const DWORD none = 0xfffffffe;
   const bool active = enabled && tb_transparency();
   const int type = active ? 3 : 1;
   const MARGINS margins = active ? MARGINS{-1,-1,-1,-1} : MARGINS{};
   const auto policy = DWMNCRP_USEWINDOWSTYLE;
   DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
+  DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &exclude_peek, sizeof(exclude_peek));
   DwmSetWindowAttribute(h, 20, &mode, sizeof(mode));
   DwmSetWindowAttribute(h, 33, &corner_pref, sizeof(corner_pref));
   DwmSetWindowAttribute(h, 34, &none, sizeof(none));
@@ -549,6 +551,8 @@ extern "C" bool tb_changed() noexcept { return display.exchange(false); }
 extern "C" void tb_dock(HWND h, HMONITOR monitor) noexcept {
   if (!enabled)
     return;
+  const BOOL exclude_peek = TRUE;
+  DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &exclude_peek, sizeof(exclude_peek));
   auto d = new Dock{monitor};
   if (!SetWindowSubclass(h, procedure, callback,
                          reinterpret_cast<DWORD_PTR>(d))) {
@@ -634,8 +638,8 @@ bool eligible(HWND h, DWORD &pid) {
   DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
   return !cloaked;
 }
-using Receiver = void (*)(void *, HWND, DWORD, HMONITOR, UINT, const wchar_t *,
-                          const wchar_t *, const wchar_t *);
+using Receiver = void (*)(void *, HWND, DWORD, HMONITOR, UINT, const RECT *,
+                          const wchar_t *, const wchar_t *, const wchar_t *);
 struct Sink {
   Receiver receive;
   void *context;
@@ -674,12 +678,19 @@ BOOL CALLBACK visit(HWND h, LPARAM p) {
         !wcscmp(cls, L"CabinetWClass"))
       wcsncpy_s(aumid, L"Microsoft.Windows.Explorer", _TRUNCATE);
   }
+  const bool iconic = IsIconic(h) != FALSE;
+  RECT frame{};
+  if (!iconic) {
+    if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &frame,
+                                     sizeof(frame))))
+      GetWindowRect(h, &frame);
+  }
   auto &sink = *reinterpret_cast<Sink *>(p);
   sink.receive(sink.context, h, pid,
                MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST),
-               (GetForegroundWindow() == h ? 1 : 0) | (IsIconic(h) ? 2 : 0) |
-                   (attention.count(h) ? 4 : 0),
-               title, path, aumid);
+               (GetForegroundWindow() == h ? 1 : 0) | (iconic ? 2 : 0) |
+                   (attention.count(h) ? 4 : 0) | (IsZoomed(h) ? 8 : 0),
+               &frame, title, path, aumid);
   return TRUE;
 }
 struct Canvas {
@@ -716,7 +727,7 @@ extern "C" void tb_hooks(bool start) noexcept {
          {EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
           EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_NAMECHANGE,
           EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
-          EVENT_SYSTEM_ALERT})
+          EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_ALERT})
       if (auto hook =
               SetWinEventHook(e, e, nullptr, event, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
@@ -756,6 +767,45 @@ extern "C" void tb_action(HWND h, DWORD expected, int action) noexcept {
       ShowWindowAsync(h, SW_RESTORE);
     SetForegroundWindow(h);
   }
+}
+extern "C" void tb_action_group(const HWND *hwnds, const DWORD *pids,
+                                size_t count, int action) noexcept {
+  if (!enabled || !hwnds || !pids || !count)
+    return;
+  if (action == 2) {
+    for (size_t i = 0; i < count; ++i) {
+      DWORD pid = 0;
+      if (eligible(hwnds[i], pid) && pid == pids[i])
+        PostMessageW(hwnds[i], WM_CLOSE, 0, 0);
+    }
+    return;
+  }
+  if (action == 1) {
+    for (size_t i = 0; i < count; ++i) {
+      DWORD pid = 0;
+      if (eligible(hwnds[i], pid) && pid == pids[i])
+        ShowWindowAsync(hwnds[i], SW_MINIMIZE);
+    }
+    return;
+  }
+  // Restore and bring every member of the snap group to the front together,
+  // finishing with the primary (first) window in the foreground.
+  std::vector<HWND> valid;
+  valid.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    DWORD pid = 0;
+    if (eligible(hwnds[i], pid) && pid == pids[i])
+      valid.push_back(hwnds[i]);
+  }
+  if (valid.empty())
+    return;
+  for (auto it = valid.rbegin(); it != valid.rend(); ++it) {
+    if (IsIconic(*it))
+      ShowWindowAsync(*it, SW_RESTORE);
+    SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
+  SetForegroundWindow(valid.front());
 }
 extern "C" bool tb_icon(HWND h, DWORD expected, const wchar_t *path,
                         BYTE *out) noexcept {

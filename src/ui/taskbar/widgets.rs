@@ -489,7 +489,7 @@ pub(super) fn item(s: &State, t: Theme, id: u64, widget: Widget, center: f32, n:
 pub(super) fn panel(s: &State, t: Theme, kind: Surface, panel: El, height: f32) -> El {
     match kind {
         Surface::AiUsage => usage(s, t, panel, height),
-        Surface::Weather => forecast(s, t, panel),
+        Surface::Weather => forecast(s, t, panel, height),
         Surface::Phone => phone(s, t, panel),
         Surface::NowPlaying => player(s, t, panel),
         _ => panel,
@@ -503,6 +503,9 @@ fn heading(t: Theme, text: &str) -> El {
 mod usage;
 use usage::usage;
 pub(super) use usage::usage_height;
+mod weather;
+use weather::forecast;
+pub(super) use weather::weather_height;
 fn launch(t: Theme, name: &str, y: f32) -> El {
     btn(format!("launch-{name}"), name, t)
         .size(268., 34.)
@@ -512,80 +515,6 @@ fn launch(t: Theme, name: &str, y: f32) -> El {
         .gap(9.)
         .child(label(name, 13., 550., t.fg))
         .child(glyph('\u{e8a7}', 12., t.accent))
-}
-fn forecast(s: &State, t: Theme, mut panel: El) -> El {
-    let app = s
-        .apps
-        .iter()
-        .find(|a| adapters::supports(&a.source, "Weather"))
-        .map(|a| a.source.clone());
-    let data = source(s, Weather);
-    panel = panel.child(
-        launch(t, "Open Weather", 200.)
-            .disabled(app.is_none() && data.is_none())
-            .on_press(move |s: &mut State| {
-                s.shell.dismiss();
-                if s.interactive && !s.private_test && !cfg!(test) && !s.live.locked {
-                    if let (Some(a), Some(w)) = (&app, &s.workers) {
-                        let _ = w.launch.send(Target::App(a.clone()));
-                    } else if let Some((b, v)) = source(s, Weather) {
-                        s.live.invoke(b, v.generation, v.checked_at, OpenForecast);
-                    }
-                }
-            }),
-    );
-    let Some((_, v)) = data else {
-        return panel.child(heading(t, "Weather")).child(
-            label(
-                "Enable a live Weather tile in Start to see the forecast here.",
-                14.,
-                450.,
-                t.muted,
-            )
-            .w(252.)
-            .absolute(18., 74.),
-        );
-    };
-    let LivePayload::Weather(f) = &v.payload else {
-        return panel;
-    };
-    panel = panel
-        .child(heading(t, &f.city).w(264.).truncate())
-        .child(
-            glyph(
-                tiles::sky(f.weather_code).2,
-                46.,
-                if f.weather_code < 3 {
-                    rgb(0xe99d14)
-                } else {
-                    t.accent
-                },
-            )
-            .absolute(19., 55.),
-        )
-        .child(label(&f.temp, 33., 550., t.fg).absolute(79., 58.))
-        .child(
-            label(f.condition, 13., 600., t.fg)
-                .w(104.)
-                .truncate()
-                .absolute(181., 59.),
-        )
-        .child(label(&f.range, 12., 450., t.muted).absolute(181., 82.));
-    let width = 268. / f.hours.len().max(1) as f32;
-    for (i, (time, temp)) in f.hours.iter().enumerate() {
-        panel = panel.child(
-            col()
-                .size(width - 3., 56.)
-                .center()
-                .gap(4.)
-                .radius(8.)
-                .fill(t.field.alpha(0.55))
-                .absolute(17. + i as f32 * width, 127.)
-                .child(label(time, 11., 450., t.muted))
-                .child(label(temp, 14., 600., t.fg)),
-        );
-    }
-    panel
 }
 fn phone(s: &State, t: Theme, mut panel: El) -> El {
     use phone_card::Link;

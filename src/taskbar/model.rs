@@ -839,7 +839,9 @@ pub struct Window {
     pub monitor_id: u64,
     pub is_foreground: bool,
     pub is_minimized: bool,
+    pub is_maximized: bool,
     pub is_flashing: bool,
+    pub frame: Rect,
     pub icon: Option<Pixels>,
 }
 #[derive(Clone, Default)]

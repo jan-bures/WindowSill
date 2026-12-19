@@ -303,22 +303,25 @@ fn live_preview_requires_exact_identity_even_when_minimized() {
         ..Default::default()
     };
     assert!(matches!(
-        p.preview(&w, false),
+        p.preview_slot(0, 0, &w, false),
         Preview::Fallback("Preview unavailable")
     ));
-    p.live_dwm.insert((42, 13));
-    assert!(matches!(p.preview(&w, false), Preview::Live));
+    p.live_dwm.insert((preview::slot_id(0, 0), (42, 13)));
+    assert!(matches!(p.preview_slot(0, 0, &w, false), Preview::Live));
     w.is_minimized = true;
-    assert!(matches!(p.preview(&w, false), Preview::Live));
+    assert!(matches!(p.preview_slot(0, 0, &w, false), Preview::Live));
     w.pid = 14;
     p.synthetic
         .insert((42, 14), Pixels::from_rgba(1, 1, vec![0, 0, 0, 255]));
     assert!(matches!(
-        p.preview(&w, false),
+        p.preview_slot(0, 0, &w, false),
         Preview::Fallback("Minimized")
     ));
-    assert!(matches!(p.preview(&w, true), Preview::Synthetic(_)));
-    assert!(!p.set_sources(None, 96));
+    assert!(matches!(
+        p.preview_slot(0, 0, &w, true),
+        Preview::Synthetic(_)
+    ));
+    assert!(!p.set_sources(None, &[], &[], 96));
 }
 
 #[test]
@@ -326,7 +329,7 @@ fn popup_lifetime_bounds_dwm_state() {
     let mut s = State::new(Prefs::default(), true);
     for lock in [false, true] {
         let mut p = Popup::new(Surface::Preview, 1, String::new());
-        p.live_dwm.insert((1, 2));
+        p.live_dwm.insert((preview::slot_id(0, 0), (1, 2)));
         s.shell.popup = Some(p);
         if lock {
             s.on_session_lock();

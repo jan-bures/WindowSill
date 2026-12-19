@@ -6,7 +6,10 @@ mod native_flyout;
 use animation::StartAnim;
 mod model;
 mod preview;
-pub use preview::{CARD_WIDTH, Preview, preview_slot_rects};
+pub use preview::{
+    CARD_WIDTH, PeekState, Preview, PreviewCard, SnapGroup, map_snap_tile, preview_cards,
+    preview_slot_rects,
+};
 pub mod right;
 use super::*;
 pub use desktop::Jump;
@@ -47,8 +50,10 @@ pub struct Popup {
     refresh: Option<Instant>,
     pub scroll_x: f32,
     dpi: u32,
-    sources: Vec<WindowId>,
-    live_dwm: HashSet<WindowId>,
+    pub cards: Vec<PreviewCard>,
+    live_dwm: HashSet<(u32, WindowId)>,
+    peek: PeekState,
+    hover_card: Option<usize>,
     pub synthetic: HashMap<WindowId, Pixels>,
     handle: Option<WindowHandle>,
 }
@@ -69,8 +74,10 @@ impl Popup {
             refresh: None,
             scroll_x: 0.,
             dpi: 96,
-            sources: Vec::new(),
+            cards: Vec::new(),
             live_dwm: HashSet::new(),
+            peek: PeekState::default(),
+            hover_card: None,
             synthetic: HashMap::new(),
             handle: None,
         }
@@ -1304,6 +1311,12 @@ impl State {
             }
             let groups = self.groups(id);
             let group = groups.iter().find(|g| g.key == popup.key);
+            let monitors = self.shell.monitors();
+            if kind == Surface::Preview
+                && !popup.set_sources(group, &self.shell.windows, &monitors, m.dpi)
+            {
+                return;
+            }
             let size = ui::taskbar::popup_size(
                 self,
                 &popup,
@@ -1313,9 +1326,6 @@ impl State {
             let center = bar.x + m.px(x);
             let r = m.above(bar, center, size);
             popup.bounds = r;
-            if kind == Surface::Preview && !popup.set_sources(group, m.dpi) {
-                return;
-            }
             popup.anchor = Rect {
                 x: center - m.px(24.),
                 right: center + m.px(24.),
@@ -1454,7 +1464,9 @@ impl State {
             });
         }
         if p.kind == Surface::Preview {
-            if p.set_sources(group, m.dpi) {
+            let monitors = self.shell.monitors();
+            let p = self.shell.popup.as_mut().unwrap();
+            if p.set_sources(group, &self.shell.windows, &monitors, m.dpi) {
                 self.sync_dwm_preview();
             } else {
                 self.shell.dismiss();
@@ -1522,6 +1534,33 @@ impl State {
             });
         }
     }
+    pub fn preview_cards_for(&self, group: &Group) -> Vec<PreviewCard> {
+        let monitors = self.shell.monitors();
+        preview_cards(group, &self.shell.windows, &monitors)
+    }
+    pub fn window_icon(&self, w: &Window, size: f32) -> Option<Pixels> {
+        if let Some(im) = &w.icon {
+            return Some(im.clone());
+        }
+        let win_aumid = w.aumid.as_deref().filter(|id| !id.is_empty());
+        if let Some(app) = self.apps.iter().find(|a| {
+            win_aumid.is_some_and(|id| {
+                a.key.eq_ignore_ascii_case(id) || a.source.identity.eq_ignore_ascii_case(id)
+            }) || (!w.exe_path.is_empty() && a.source.path.eq_ignore_ascii_case(&w.exe_path))
+        }) && let Some(icon) = &app.icon
+        {
+            return Some(icon.at(size));
+        }
+        self.shell.pin_icons.get(&w.exe_path).cloned().or_else(|| {
+            win_aumid.and_then(|id| {
+                self.shell
+                    .pin_icons
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(id))
+                    .map(|(_, im)| im.clone())
+            })
+        })
+    }
     pub fn window_action(&mut self, w: &Window, action: i32) {
         #[cfg(test)]
         {
@@ -1530,6 +1569,22 @@ impl State {
         self.shell.dismiss();
         if self.interactive && self.shell.enabled && !self.private_test && !cfg!(test) {
             unsafe { desktop::tb_action(w.hwnd, w.pid, action) }
+        }
+    }
+    pub fn snap_group_action(&mut self, sg: &SnapGroup, action: i32) {
+        #[cfg(test)]
+        {
+            if let Some(w) = sg.windows.first() {
+                self.shell.last_window_action = Some((w.hwnd, action));
+            }
+        }
+        self.shell.dismiss();
+        if self.interactive && self.shell.enabled && !self.private_test && !cfg!(test) {
+            let hwnds: Vec<u64> = sg.windows.iter().map(|w| w.hwnd).collect();
+            let pids: Vec<u32> = sg.windows.iter().map(|w| w.pid).collect();
+            unsafe {
+                desktop::tb_action_group(hwnds.as_ptr(), pids.as_ptr(), hwnds.len(), action);
+            }
         }
     }
     pub fn new_instance(&mut self, g: &Group) {
@@ -1725,8 +1780,8 @@ impl State {
         if let Some(p) = &mut shell.popup
             && p.kind == Surface::Preview
         {
-            let inside =
-                desktop::cursor().is_some_and(|pt| p.bounds.contains(pt) || p.anchor.contains(pt));
+            let cursor = desktop::cursor();
+            let inside = cursor.is_some_and(|pt| p.bounds.contains(pt) || p.anchor.contains(pt));
             if inside {
                 p.leave = None
             }
@@ -1745,6 +1800,7 @@ impl State {
             {
                 dirty |= self.sync_dwm_preview();
             }
+            self.sync_preview_peek(cursor, tx);
         } else if resize_usage
             && shell
                 .popup

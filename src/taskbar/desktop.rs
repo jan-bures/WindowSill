@@ -7,6 +7,7 @@ type Emit = unsafe extern "C" fn(
     u32,
     u64,
     u32,
+    *const Rect,
     *const u16,
     *const u16,
     *const u16,
@@ -50,6 +51,7 @@ unsafe extern "C" {
     fn tb_wait() -> bool;
     fn tb_icon(hwnd: u64, pid: u32, path: *const u16, dest: *mut u8) -> bool;
     pub fn tb_action(hwnd: u64, pid: u32, action: i32);
+    pub fn tb_action_group(hwnds: *const u64, pids: *const u32, count: usize, action: i32);
 }
 pub(super) fn open_native_quick_settings() -> bool {
     !cfg!(test) && unsafe { tb_native_quick_settings() }
@@ -103,12 +105,18 @@ unsafe extern "C" fn emit(
     pid: u32,
     monitor_id: u64,
     flags: u32,
+    frame: *const Rect,
     title: *const u16,
     path: *const u16,
     id: *const u16,
 ) {
     unsafe {
         let id = windows::string(id);
+        let frame = if frame.is_null() {
+            Rect::default()
+        } else {
+            *frame
+        };
         (*dest.cast::<Vec<Window>>()).push(Window {
             hwnd,
             pid,
@@ -116,6 +124,8 @@ unsafe extern "C" fn emit(
             is_foreground: flags & 1 != 0,
             is_minimized: flags & 2 != 0,
             is_flashing: flags & 4 != 0,
+            is_maximized: flags & 8 != 0,
+            frame,
             title: windows::string(title),
             exe_path: windows::string(path),
             aumid: (!id.is_empty()).then_some(id),
@@ -130,6 +140,8 @@ type WindowMeta = (
     bool,
     bool,
     bool,
+    bool,
+    Rect,
     String,
     String,
     Option<String>,
@@ -141,7 +153,9 @@ fn window_meta(w: &Window) -> WindowMeta {
         w.monitor_id,
         w.is_foreground,
         w.is_minimized,
+        w.is_maximized,
         w.is_flashing,
+        w.frame,
         w.title.clone(),
         w.exe_path.clone(),
         w.aumid.clone(),
@@ -193,11 +207,23 @@ impl Tracker {
                 }
                 unsafe { tb_hooks(true) };
                 let mut cache = HashMap::new();
+                let mut last_frames = HashMap::<(u64, u32), Rect>::new();
                 let mut prev: Option<Vec<WindowMeta>> = None;
                 loop {
                     let mut list = Vec::<Window>::new();
                     unsafe { tb_windows(emit, (&mut list as *mut Vec<Window>).cast()) };
                     cache.retain(|pair, _| list.iter().any(|w| *pair == (w.hwnd, w.pid)));
+                    last_frames.retain(|pair, _| list.iter().any(|w| *pair == (w.hwnd, w.pid)));
+                    for w in &mut list {
+                        let key = (w.hwnd, w.pid);
+                        if !w.is_minimized && w.frame.width() > 0 && w.frame.height() > 0 {
+                            last_frames.insert(key, w.frame);
+                        } else if w.is_minimized
+                            && let Some(&saved) = last_frames.get(&key)
+                        {
+                            w.frame = saved;
+                        }
+                    }
                     let meta: Vec<WindowMeta> = list.iter().map(window_meta).collect();
                     if prev.as_ref() != Some(&meta) {
                         for w in &mut list {

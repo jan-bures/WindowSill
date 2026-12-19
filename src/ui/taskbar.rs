@@ -1,8 +1,9 @@
 use super::*;
 use crate::taskbar::animation::BarMotion;
 use crate::taskbar::{
-    CARD_WIDTH, Group, Preview, Section, Surface, TaskbarMetrics, TaskbarModule as Widget,
-    TaskbarMonitorMode as Mode, TaskbarSize, preview_slot_rects, reorder,
+    CARD_WIDTH, Group, Preview, PreviewCard, Rect, Section, Surface, TaskbarMetrics,
+    TaskbarModule as Widget, TaskbarMonitorMode as Mode, TaskbarSize, map_snap_tile,
+    preview_slot_rects, reorder,
 };
 use std::time::{Duration, Instant};
 fn metrics(s: &State) -> TaskbarMetrics {
@@ -780,6 +781,15 @@ pub fn popup_size(
     work: f32,
 ) -> (f32, f32) {
     let count = group.map_or(0, |g| g.windows.len());
+    let preview_count = if p.kind == Surface::Preview {
+        if !p.cards.is_empty() {
+            p.cards.len()
+        } else {
+            group.map_or(0, |g| s.preview_cards_for(g).len())
+        }
+    } else {
+        count
+    };
     let kind = p.kind;
     match kind {
         Surface::Overflow => (
@@ -790,13 +800,13 @@ pub fn popup_size(
         Surface::Notifications => (348., right::notification_height(s, work)),
         Surface::QuickSettings => (348., 370.),
         Surface::Keyboard => (336., 216.),
-        Surface::Weather => (300., 250.),
+        Surface::Weather => (380., widgets::weather_height(s, work)),
         Surface::Phone => (300., 320.),
         Surface::AiUsage => (396., widgets::usage_height(s, work)),
         Surface::NowPlaying => (320., 210.),
         Surface::Settings => (460., (work - 72.).clamp(1., 560.)),
         Surface::Preview => (
-            16. + CARD_WIDTH * count.max(1) as f32,
+            16. + CARD_WIDTH * preview_count.max(1) as f32,
             if p.media != 0 || p.spotify_tile {
                 208.
             } else {
@@ -845,10 +855,20 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
     let mut panel = glass(s, t, width, height).key("task-flyout");
     if p.kind == Surface::Preview {
         let Some(g) = group else { return panel };
+        let preview_items = if !p.cards.is_empty() {
+            p.cards.clone()
+        } else {
+            s.preview_cards_for(g)
+        };
         if p.media != 0 || p.spotify_tile {
             panel = panel.child(widgets::preview_actions(s, t, p, width));
         }
-        let layout = preview_slot_rects(width, (scale * 96.).round() as u32, n, p.scroll_x);
+        let layout = preview_slot_rects(
+            width,
+            (scale * 96.).round() as u32,
+            preview_items.len(),
+            p.scroll_x,
+        );
         let max = layout.max;
         let mut cards = row()
             .key("preview-cards")
@@ -865,62 +885,153 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
                 true
             });
         }
+        let synthetic = s.private_test || !s.interactive;
         for slot in layout.cards {
-            let w = &g.windows[slot.index];
-            let (a, b) = (w.clone(), w.clone());
-            let mut card = btn(format!("preview-{}", w.hwnd), &w.title, t)
-                .size(CARD_WIDTH, 164.)
-                .absolute(slot.left, 0.)
-                .radius(9.)
-                .child(image(s, g, t, 16.).absolute(8., 9.))
-                .child(
-                    label(&w.title, 12., 500., t.fg)
-                        .size(144., 21.)
-                        .absolute(31., 8.)
-                        .truncate(),
-                )
-                .on_press(move |s: &mut State| s.window_action(&a, 0));
-            let mut thumb = row()
-                .key(format!("thumb-{}", w.hwnd))
-                .size(
-                    slot.thumb.width() as f32 / scale,
-                    slot.thumb.height() as f32 / scale,
-                )
-                .absolute(
-                    (slot.thumb.x - layout.clip.x) as f32 / scale - slot.left,
-                    slot.thumb.y as f32 / scale,
-                )
-                .center()
-                .clip_rounded(6.)
-                .fill(t.field);
-            thumb = match p.preview(w, s.private_test || !s.interactive) {
-                Preview::Live => thumb,
-                Preview::Synthetic(im) => thumb.pixels(im),
-                Preview::Fallback(status) => {
-                    let pill = if w.is_minimized { 82. } else { 134. };
-                    thumb
-                        .gradient(t.field, t.hot.alpha(0.7))
-                        .child(image(s, g, t, 44.).absolute(78., 24.))
+            let card_idx = slot.index;
+            let thumb_w = slot.thumb.width() as f32 / scale;
+            let thumb_h = slot.thumb.height() as f32 / scale;
+            let thumb_x = (slot.thumb.x - layout.clip.x) as f32 / scale - slot.left;
+            let thumb_y = slot.thumb.y as f32 / scale;
+            let card = match &preview_items[card_idx] {
+                PreviewCard::Window(w) => {
+                    let (a, b) = (w.clone(), w.clone());
+                    let mut card = btn(format!("preview-{}", w.hwnd), &w.title, t)
+                        .size(CARD_WIDTH, 164.)
+                        .absolute(slot.left, 0.)
+                        .radius(9.)
+                        .child(image(s, g, t, 16.).absolute(8., 9.))
                         .child(
-                            row()
-                                .size(pill, 22.)
-                                .absolute((200. - pill) / 2., 84.)
-                                .center()
-                                .radius(11.)
-                                .fill(t.hot.alpha(0.65))
-                                .child(label(status, 11.5, 550., t.muted)),
+                            label(&w.title, 12., 500., t.fg)
+                                .size(144., 21.)
+                                .absolute(31., 8.)
+                                .truncate(),
                         )
+                        .on_hover_change(move |s: &mut State, on, tx| {
+                            s.hover_preview_card(card_idx, on, tx)
+                        })
+                        .on_press(move |s: &mut State| s.window_action(&a, 0));
+                    let mut thumb = row()
+                        .key(format!("thumb-{}", w.hwnd))
+                        .size(thumb_w, thumb_h)
+                        .absolute(thumb_x, thumb_y)
+                        .center()
+                        .clip_rounded(6.)
+                        .fill(t.field);
+                    thumb = match p.preview_slot(card_idx, 0, w, synthetic) {
+                        Preview::Live => thumb,
+                        Preview::Synthetic(im) => thumb.pixels(im),
+                        Preview::Fallback(status) => {
+                            let pill = if w.is_minimized { 82. } else { 134. };
+                            thumb
+                                .gradient(t.field, t.hot.alpha(0.7))
+                                .child(image(s, g, t, 44.).absolute(78., 24.))
+                                .child(
+                                    row()
+                                        .size(pill, 22.)
+                                        .absolute((200. - pill) / 2., 84.)
+                                        .center()
+                                        .radius(11.)
+                                        .fill(t.hot.alpha(0.65))
+                                        .child(label(status, 11.5, 550., t.muted)),
+                                )
+                        }
+                    };
+                    card = card.child(thumb).child(
+                        btn(format!("close-{}", w.hwnd), "Close window", t)
+                            .size(28., 28.)
+                            .absolute(182., 3.)
+                            .radius(6.)
+                            .hover_fill(rgb(0xd83b3b))
+                            .child(glyph('\u{e711}', 11., t.fg))
+                            .on_press(move |s: &mut State| s.window_action(&b, 2)),
+                    );
+                    card
+                }
+                PreviewCard::Group(sg) => {
+                    let (sg_open, sg_close) = (sg.clone(), sg.clone());
+                    let key_id = sg.windows.first().map_or(card_idx as u64, |w| w.hwnd);
+                    let mut header_icons = row().absolute(8., 9.).center_y().gap(3.);
+                    for (j, w) in sg.windows.iter().take(4).enumerate() {
+                        let ic = if let Some(im) = s.window_icon(w, 14.) {
+                            el().size(14., 14.).pixels(&im)
+                        } else {
+                            glyph('\u{e737}', 12., t.muted)
+                        };
+                        header_icons = header_icons.child(
+                            el().key(format!("snap-icon-{key_id}-{j}"))
+                                .size(14., 14.)
+                                .child(ic),
+                        );
+                    }
+                    let icons_w = (sg.windows.len().min(4) as f32 * 17. - 3.).max(14.);
+                    let title_x = 12. + icons_w;
+                    let title_w = (176. - title_x).max(40.);
+                    let mut card = btn(format!("preview-group-{key_id}"), "Group", t)
+                        .size(CARD_WIDTH, 164.)
+                        .absolute(slot.left, 0.)
+                        .radius(9.)
+                        .child(header_icons)
+                        .child(
+                            label("Group", 12., 550., t.fg)
+                                .size(title_w, 21.)
+                                .absolute(title_x, 8.)
+                                .truncate(),
+                        )
+                        .on_hover_change(move |s: &mut State, on, tx| {
+                            s.hover_preview_card(card_idx, on, tx)
+                        })
+                        .on_press(move |s: &mut State| s.snap_group_action(&sg_open, 0));
+
+                    let thumb_dip = Rect {
+                        x: 0,
+                        y: 0,
+                        right: thumb_w.round() as i32,
+                        bottom: thumb_h.round() as i32,
+                    };
+                    let mut thumb = el()
+                        .key(format!("thumb-group-{key_id}"))
+                        .size(thumb_w, thumb_h)
+                        .absolute(thumb_x, thumb_y)
+                        .clip_rounded(6.)
+                        .fill(t.field);
+                    for (j, w) in sg.windows.iter().enumerate() {
+                        let sub = map_snap_tile(w.frame, sg.work, thumb_dip, 4, 4);
+                        let (sw, sh) = (sub.width() as f32, sub.height() as f32);
+                        let mut pane = row()
+                            .key(format!("snap-pane-{key_id}-{j}"))
+                            .size(sw, sh)
+                            .absolute(sub.x as f32, sub.y as f32)
+                            .center()
+                            .clip_rounded(4.);
+                        pane = match p.preview_slot(card_idx, j, w, synthetic) {
+                            Preview::Live => pane,
+                            Preview::Synthetic(im) => pane.pixels(im),
+                            Preview::Fallback(_) => {
+                                let mut box_el = pane
+                                    .gradient(t.hot.alpha(0.55), t.field.alpha(0.9))
+                                    .border(1. / t.scale, t.fg.alpha(0.16));
+                                if let Some(im) = s.window_icon(w, 24.) {
+                                    box_el = box_el.child(el().size(24., 24.).pixels(&im));
+                                } else {
+                                    box_el = box_el.child(glyph('\u{e737}', 18., t.muted));
+                                }
+                                box_el
+                            }
+                        };
+                        thumb = thumb.child(pane);
+                    }
+                    card = card.child(thumb).child(
+                        btn(format!("close-group-{key_id}"), "Close group", t)
+                            .size(28., 28.)
+                            .absolute(182., 3.)
+                            .radius(6.)
+                            .hover_fill(rgb(0xd83b3b))
+                            .child(glyph('\u{e711}', 11., t.fg))
+                            .on_press(move |s: &mut State| s.snap_group_action(&sg_close, 2)),
+                    );
+                    card
                 }
             };
-            card = card.child(thumb).child(
-                btn(format!("close-{}", w.hwnd), "Close window", t)
-                    .size(28., 28.)
-                    .absolute(182., 3.)
-                    .radius(6.)
-                    .hover_fill(rgb(0xd83b3b))
-                    .child(glyph('\u{e711}', 11., t.fg))
-                    .on_press(move |s: &mut State| s.window_action(&b, 2)),
-            );
             cards = cards.child(card);
         }
         panel = panel.child(cards);
