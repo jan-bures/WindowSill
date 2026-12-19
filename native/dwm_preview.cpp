@@ -422,12 +422,16 @@ extern "C" bool tb_dwm_preview_sync(HWND popup, RECT r, const Slot *slots,
     return true;
   }
   // Clip before showing to avoid one frame of opaque margins on first open.
-  if (changed &&
-      (!applyRegion() ||
-       !SetWindowPos(host, HWND_TOPMOST, r.left, r.top, r.right - r.left,
-                     r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW))) {
-    tb_dwm_preview_clear();
-    return false;
+  // Keep both the preview popup and its DWM thumbnail host above Start/overflow.
+  if (changed) {
+    SetWindowPos(popup, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!applyRegion() ||
+        !SetWindowPos(host, HWND_TOPMOST, r.left, r.top, r.right - r.left,
+                      r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+      tb_dwm_preview_clear();
+      return false;
+    }
   }
   bounds = r;
   return true;

@@ -345,8 +345,21 @@ pub fn details(
     std::thread::spawn(move || {
         let publish = move |details| {
             handle.update(move |s, tx| {
-                if s.interactive_bar()
-                    && s.shell.serial == serial
+                if !s.interactive_bar() {
+                    return;
+                }
+                if kind == Surface::Preview
+                    && s.shell.overflow_serial == serial
+                    && let Some(p) = &mut s.shell.overflow_preview
+                {
+                    if let Details::Media(flags) = details {
+                        p.media = flags;
+                    }
+                    s.fit_overflow_preview();
+                    tx.instant();
+                    return;
+                }
+                if s.shell.serial == serial
                     && let Some(p) = &mut s.shell.popup
                     && p.kind == kind
                 {

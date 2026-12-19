@@ -230,10 +230,12 @@ pub struct Shell {
     pub slide_y: f32,
     pub start_alpha: Option<f32>,
     pub popup: Option<Popup>,
+    pub overflow_preview: Option<Popup>,
     pub clock: [u16; 5],
     pub drag: Option<TaskDrag>,
     pub right: right::Right,
     pub serial: u64,
+    pub overflow_serial: u64,
 }
 impl Shell {
     pub fn monitors(&self) -> Vec<Monitor> {
@@ -340,7 +342,25 @@ impl Shell {
         }
         true
     }
+    pub fn active_preview_mut(&mut self) -> Option<&mut Popup> {
+        if self.overflow_preview.is_some() {
+            self.overflow_preview.as_mut()
+        } else {
+            self.popup.as_mut().filter(|p| p.kind == Surface::Preview)
+        }
+    }
+    pub fn dismiss_overflow_preview(&mut self) {
+        if let Some(p) = self.overflow_preview.take()
+            && let Some(h) = p.handle
+        {
+            if !cfg!(test) {
+                preview::clear();
+            }
+            h.close();
+        }
+    }
     pub fn dismiss(&mut self) {
+        self.dismiss_overflow_preview();
         self.hide_tooltip();
         self.settings_choice = None;
         self.settings_drag = None;
@@ -1267,12 +1287,11 @@ impl State {
             return;
         }
         if kind == Surface::Preview
-            && (self.shell.open.is_some()
-                || self
-                    .shell
-                    .popup
-                    .as_ref()
-                    .is_some_and(|p| p.kind != Surface::Preview))
+            && self
+                .shell
+                .popup
+                .as_ref()
+                .is_some_and(|p| p.kind != Surface::Preview)
         {
             return;
         }
@@ -1424,6 +1443,181 @@ impl State {
         tx.instant();
         tx.wake_after(Duration::from_millis(32));
     }
+    pub fn show_overflow_preview(&mut self, id: u64, key: String, screen_x: i32, tx: &mut Tx) {
+        if self.shell.drag.is_some() || self.live.locked {
+            return;
+        }
+        let Some(overflow_bounds) = self
+            .shell
+            .popup
+            .as_ref()
+            .filter(|p| p.kind == Surface::AppOverflow && p.monitor == id)
+            .map(|p| p.bounds)
+        else {
+            return;
+        };
+        if self
+            .shell
+            .overflow_preview
+            .as_ref()
+            .is_some_and(|p| p.monitor == id && p.key == key)
+        {
+            return;
+        }
+        let groups = self.groups(id);
+        let Some(group) = groups
+            .iter()
+            .find(|g| g.key == key && !g.windows.is_empty())
+        else {
+            self.shell.dismiss_overflow_preview();
+            return;
+        };
+        self.shell.dismiss_overflow_preview();
+        let mut popup = Popup::new(Surface::Preview, id, key);
+        popup.spotify_tile = ui::taskbar::spotify_tile(self, group);
+        let monitors = self.shell.monitors();
+        if self.shell.enabled && self.interactive && !self.private_test && !cfg!(test) {
+            let Some((m, _)) = desktop::placement(id) else {
+                return;
+            };
+            if !popup.set_sources(Some(group), &self.shell.windows, &monitors, m.dpi) {
+                return;
+            }
+            let size = ui::taskbar::popup_size(
+                self,
+                &popup,
+                Some(group),
+                m.work.height() as f32 * 96. / m.dpi as f32,
+            );
+            let r = m.above(overflow_bounds, screen_x, size);
+            popup.center = (screen_x - overflow_bounds.x) as f32 * 96. / m.dpi.max(96) as f32;
+            popup.bounds = r;
+            popup.anchor = Rect {
+                x: overflow_bounds.x,
+                y: r.bottom,
+                right: overflow_bounds.right,
+                bottom: overflow_bounds.bottom,
+            };
+            self.shell.overflow_serial += 1;
+            let serial = self.shell.overflow_serial;
+            let name = format!("task-overflow-preview-{serial}");
+            let launcher = self.shell.launcher.clone();
+            let (dark, on) = (self.prefs.dark, self.acrylic());
+            let spec = SharedWindowSpec::new(
+                name,
+                "WindowSill Flyout",
+                size,
+                ui::taskbar::overflow_preview_flyout,
+            )
+            .options(card_options(r))
+            .window_backdrop(backdrop(on))
+            .open_inactive()
+            .poll(|s, _, tx| s.poll_shell(tx) | s.poll_motion(tx))
+            .on_created(move |h| {
+                style_card(&h, dark, on, true);
+                if let Some(app) = launcher {
+                    app.update(move |s, tx| {
+                        if s.shell.overflow_serial == serial && s.sync_dwm_preview() {
+                            tx.instant();
+                        }
+                    });
+                }
+            });
+            popup.handle = Some(tx.open_shared_window(spec));
+            if let Some(h) = self.shell.launcher.clone() {
+                let w = group.windows.first();
+                let source = group
+                    .app
+                    .and_then(|i| self.apps.get(i))
+                    .and_then(|a| a.source.identity.lines().next())
+                    .unwrap_or(&group.key);
+                let app = w.and_then(|w| w.aumid.as_deref()).unwrap_or(source);
+                let exe = w
+                    .map(|w| w.exe_path.as_str())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or(if local_exe(source) { source } else { "" });
+                popup.transport = desktop::details(
+                    h,
+                    self.shell.overflow_serial,
+                    Surface::Preview,
+                    app.into(),
+                    exe.into(),
+                );
+            }
+        } else {
+            let dpi = monitors
+                .iter()
+                .find(|m| m.id == id)
+                .map_or(96, |m| m.dpi.max(96));
+            if !popup.set_sources(Some(group), &self.shell.windows, &monitors, dpi) {
+                return;
+            }
+        }
+        self.shell.overflow_preview = Some(popup);
+        tx.instant();
+        tx.wake_after(Duration::from_millis(32));
+    }
+    pub(super) fn fit_overflow_preview(&mut self) {
+        if !self.interactive_bar() {
+            return;
+        }
+        let Some(p) = &self.shell.overflow_preview else {
+            return;
+        };
+        let Some(overflow_bounds) = self
+            .shell
+            .popup
+            .as_ref()
+            .filter(|o| o.kind == Surface::AppOverflow && o.monitor == p.monitor)
+            .map(|o| o.bounds)
+        else {
+            self.shell.dismiss_overflow_preview();
+            return;
+        };
+        let Some((m, _)) = desktop::placement(p.monitor) else {
+            return;
+        };
+        let groups = self.groups(p.monitor);
+        let group = groups
+            .iter()
+            .find(|g| g.key == p.key && !g.windows.is_empty());
+        let Some(group) = group else {
+            self.shell.dismiss_overflow_preview();
+            return;
+        };
+        let monitors = self.shell.monitors();
+        let dpi = m.dpi;
+        let center_x = overflow_bounds.x + m.px(p.center);
+        let size = ui::taskbar::popup_size(
+            self,
+            p,
+            Some(group),
+            m.work.height() as f32 * 96. / dpi as f32,
+        );
+        let bounds = m.above(overflow_bounds, center_x, size);
+        let p = self.shell.overflow_preview.as_mut().unwrap();
+        if bounds != p.bounds
+            && let Some(h) = &p.handle
+        {
+            p.bounds = bounds;
+            p.anchor = Rect {
+                x: overflow_bounds.x,
+                y: bounds.bottom,
+                right: overflow_bounds.right,
+                bottom: overflow_bounds.bottom,
+            };
+            let _ = h.with_raw_handle(move |raw| {
+                if let rune::raw_window_handle::RawWindowHandle::Win32(win) = raw.as_raw() {
+                    unsafe { desktop::tb_fit_popup(win.hwnd.get() as u64, &bounds) }
+                }
+            });
+        }
+        if p.set_sources(Some(group), &self.shell.windows, &monitors, dpi) {
+            self.sync_dwm_preview();
+        } else {
+            self.shell.dismiss_overflow_preview();
+        }
+    }
     pub fn fit_notifications(&mut self) {
         if self
             .shell
@@ -1481,7 +1675,12 @@ impl State {
     }
     pub fn transport(&self, op: i32) {
         if self.interactive_bar()
-            && let Some(tx) = self.shell.popup.as_ref().and_then(|p| p.transport.as_ref())
+            && let Some(tx) = self
+                .shell
+                .overflow_preview
+                .as_ref()
+                .or(self.shell.popup.as_ref())
+                .and_then(|p| p.transport.as_ref())
         {
             let _ = tx.try_send(op);
         }
@@ -1572,6 +1771,7 @@ impl State {
         {
             self.shell.last_window_action = Some((w.hwnd, action));
         }
+        self.shell.hide_start();
         self.shell.dismiss();
         if self.interactive && self.shell.enabled && !self.private_test && !cfg!(test) {
             unsafe { desktop::tb_action(w.hwnd, w.pid, action) }
@@ -1584,6 +1784,7 @@ impl State {
                 self.shell.last_window_action = Some((w.hwnd, action));
             }
         }
+        self.shell.hide_start();
         self.shell.dismiss();
         if self.interactive && self.shell.enabled && !self.private_test && !cfg!(test) {
             let hwnds: Vec<u64> = sg.windows.iter().map(|w| w.hwnd).collect();
@@ -1653,6 +1854,11 @@ impl State {
                 && let Some(h) = &p.handle
             {
                 style_card(h, dark, on, p.kind == Surface::Preview)
+            }
+            if let Some(p) = &shell.overflow_preview
+                && let Some(h) = &p.handle
+            {
+                style_card(h, dark, on, true)
             }
             tx.instant();
         }
@@ -1783,7 +1989,30 @@ impl State {
             shell.windows.clear();
             return dirty;
         }
-        if let Some(p) = &mut shell.popup
+        if let Some(p) = &mut shell.overflow_preview {
+            let cursor = desktop::cursor();
+            let inside = cursor.is_some_and(|pt| p.bounds.contains(pt) || p.anchor.contains(pt));
+            if inside {
+                p.leave = None;
+            }
+            if !inside
+                && p.leave.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(240)
+            {
+                shell.dismiss_overflow_preview();
+                return true;
+            }
+            tx.wake_after(Duration::from_millis(60));
+            if list_changed {
+                self.fit_popup();
+                self.fit_overflow_preview();
+            } else if p
+                .refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+            {
+                dirty |= self.sync_dwm_preview();
+            }
+            self.sync_preview_peek(cursor, tx);
+        } else if let Some(p) = &mut shell.popup
             && p.kind == Surface::Preview
         {
             let cursor = desktop::cursor();

@@ -590,15 +590,14 @@ impl Popup {
 
 impl State {
     pub(super) fn sync_dwm_preview(&mut self) -> bool {
-        if !self.interactive_bar() || self.shell.motion.entrance().0 > 0. {
+        if !self.interactive_bar() {
             return false;
         }
-        let Some(p) = self
-            .shell
-            .popup
-            .as_mut()
-            .filter(|p| p.kind == Surface::Preview)
-        else {
+        let is_overflow_preview = self.shell.overflow_preview.is_some();
+        if !is_overflow_preview && self.shell.motion.entrance().0 > 0. {
+            return false;
+        }
+        let Some(p) = self.shell.active_preview_mut() else {
             return false;
         };
         let live = p.sync();
@@ -608,15 +607,14 @@ impl State {
     }
 
     pub(super) fn sync_preview_peek(&mut self, cursor: Option<[i32; 2]>, tx: &mut Tx) {
-        if !self.interactive_bar() || self.shell.motion.entrance().0 > 0. {
+        if !self.interactive_bar() {
             return;
         }
-        let Some(p) = self
-            .shell
-            .popup
-            .as_mut()
-            .filter(|p| p.kind == Surface::Preview)
-        else {
+        let is_overflow_preview = self.shell.overflow_preview.is_some();
+        if !is_overflow_preview && self.shell.motion.entrance().0 > 0. {
+            return;
+        }
+        let Some(p) = self.shell.active_preview_mut() else {
             return;
         };
         let hovered = cursor
@@ -639,12 +637,7 @@ impl State {
     }
 
     pub fn hover_preview_card(&mut self, index: usize, on: bool, tx: &mut Tx) {
-        if let Some(p) = self
-            .shell
-            .popup
-            .as_mut()
-            .filter(|p| p.kind == Surface::Preview)
-        {
+        if let Some(p) = self.shell.active_preview_mut() {
             if on {
                 p.hover_card = Some(index);
             } else if p.hover_card == Some(index) {
@@ -660,12 +653,7 @@ impl State {
     }
 
     pub fn scroll_preview(&mut self, delta: f32, max: f32, tx: &mut Tx) {
-        if let Some(p) = self
-            .shell
-            .popup
-            .as_mut()
-            .filter(|p| p.kind == Surface::Preview)
-        {
+        if let Some(p) = self.shell.active_preview_mut() {
             p.scroll_x = (p.scroll_x + delta).clamp(0., max);
             self.sync_dwm_preview();
             let cursor = if self.interactive_bar() {

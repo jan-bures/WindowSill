@@ -293,7 +293,6 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
         .hover_delays(Duration::from_millis(330), Duration::ZERO)
         .on_hover_change(move |s: &mut State, on, tx| {
             if on
-                && s.shell.open.is_none()
                 && !s
                     .shell
                     .popup
@@ -1024,8 +1023,20 @@ pub fn flyout(s: &State, cx: &mut Cx<State>) -> El {
             .opacity(alpha),
     )
 }
+pub fn overflow_preview_flyout(s: &State, cx: &mut Cx<State>) -> El {
+    let Some(p) = &s.shell.overflow_preview else {
+        return el();
+    };
+    let (w, h) = cx.window_size();
+    el().size(w, h)
+        .instant_changes()
+        .child(popup_for(s, p, (w, h), cx.env().scale))
+}
 pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
     let Some(p) = &s.shell.popup else { return el() };
+    popup_for(s, p, (width, height), scale)
+}
+fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), scale: f32) -> El {
     let t = Theme::new(s.prefs.dark, scale);
     let list = s.groups(p.monitor);
     let group = list.iter().find(|g| g.key == p.key);
@@ -1319,14 +1330,26 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
                         .inert(),
                 );
             }
-            let (a, b, c) = (g.key.clone(), g.key.clone(), g.key.clone());
-            let tip_name = if g.windows.len() > 1 {
-                format!("{} ({})", g.name(s), g.windows.len())
-            } else {
-                g.name(s)
-            };
+            let (a, b, c, d) = (g.key.clone(), g.key.clone(), g.key.clone(), g.key.clone());
+            let has_windows = !g.windows.is_empty();
+            let item_screen_x = p.bounds.x + ((sx + m.slot / 2.) * scale).round() as i32;
+            let tip_name = g.name(s);
             let btn_el = item
                 .absolute(sx, sy)
+                .hover_delays(Duration::from_millis(260), Duration::ZERO)
+                .on_hover_change(move |s: &mut State, on, tx| {
+                    if !on {
+                        return;
+                    }
+                    if s.groups(mon_id)
+                        .iter()
+                        .any(|g| g.key == d && !g.windows.is_empty())
+                    {
+                        s.show_overflow_preview(mon_id, d.clone(), item_screen_x, tx);
+                    } else {
+                        s.shell.dismiss_overflow_preview();
+                    }
+                })
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     let Some(g) = s.groups(mon_id).into_iter().find(|g| g.key == a) else {
                         return;
@@ -1334,7 +1357,15 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
                     match g.windows.as_slice() {
                         [] => s.new_instance(&g),
                         [w] => s.window_action(w, i32::from(w.is_foreground && !w.is_minimized)),
-                        _ => preview(mon_id, a.clone(), anchor_x, tx),
+                        _ if s
+                            .shell
+                            .overflow_preview
+                            .as_ref()
+                            .is_some_and(|op| op.key == a && op.monitor == mon_id) =>
+                        {
+                            s.shell.dismiss_overflow_preview()
+                        }
+                        _ => s.show_overflow_preview(mon_id, a.clone(), item_screen_x, tx),
                     }
                 })
                 .on_middle_press(move |s: &mut State| {
@@ -1345,7 +1376,11 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
                 .on_secondary_press(move |s: &mut State, _, tx| {
                     s.show_surface(mon_id, c.clone(), anchor_x, Surface::Menu, tx)
                 });
-            panel = panel.child(tip(s, btn_el, tip_name));
+            panel = panel.child(if has_windows {
+                btn_el
+            } else {
+                tip(s, btn_el, tip_name)
+            });
         }
         return panel;
     }

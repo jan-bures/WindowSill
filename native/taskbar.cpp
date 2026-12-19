@@ -68,7 +68,9 @@ extern "C" bool tb_apply_acrylic(HWND h, bool dark, int corner_pref, bool enable
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
   }
   const BOOL mode = dark;
-  const BOOL exclude_peek = TRUE;
+  wchar_t title[32]{};
+  const BOOL exclude_peek =
+      !(GetWindowTextW(h, title, ARRAYSIZE(title)) && wcscmp(title, L"WindowSill") == 0);
   const DWORD none = 0xfffffffe;
   const bool active = enabled && tb_transparency();
   const int type = active ? 3 : 1;
@@ -918,10 +920,11 @@ extern "C" void tb_no_activate(HWND h) noexcept {
   const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
   if ((ex & WS_EX_NOACTIVATE) == 0) {
     SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
-    SetWindowPos(h, nullptr, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                     SWP_FRAMECHANGED);
   }
+  // Always raise inactive popups (window previews) above other topmost
+  // surfaces like Start or Taskbar Overflow without stealing focus.
+  SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
   SetWindowSubclass(h, noActivateProc, 0x464D01, 0);
 }
 
