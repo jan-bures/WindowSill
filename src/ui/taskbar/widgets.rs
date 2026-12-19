@@ -684,6 +684,7 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
         playing,
         title,
         artist,
+        album,
         saved,
         can_seek,
         duration_ms,
@@ -703,6 +704,9 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
     let jump_source = *media_source;
     let jump_app = source_app.clone();
     let jump_title = title.clone();
+    let jump_artist = artist.clone();
+    let jump_album = album.clone();
+    let jump_playing = *playing;
     let header = btn("player-open", format!("Open {}", media_source.label()), t)
         .size(300., 96.)
         .absolute(10., 8.)
@@ -737,7 +741,16 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
                 .inert()
                 .child(label(media_source.label(), 11., 600., badge_ink)),
         )
-        .on_press(move |s: &mut State| s.focus_media_source(jump_source, &jump_app, &jump_title));
+        .on_press(move |s: &mut State| {
+            s.focus_media_source(
+                jump_source,
+                &jump_app,
+                &jump_title,
+                &jump_artist,
+                &jump_album,
+                jump_playing,
+            )
+        });
     panel = panel.child(header);
     if is_ytm {
         for (x, a) in [

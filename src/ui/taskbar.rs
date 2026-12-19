@@ -269,7 +269,7 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
             s.press_task(id, &a, g.windows.is_empty(), tx);
             match g.windows.as_slice() {
                 [] => s.new_instance(&g),
-                [w] => s.window_action(w, i32::from(w.is_foreground && !w.is_minimized)),
+                [w] => s.toggle_window(w),
                 _ if s
                     .shell
                     .popup
@@ -1270,7 +1270,10 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
             let row_i = idx / OVERFLOW_MAX_COLS;
             let sx = 8. + col_i as f32 * m.pitch;
             let sy = 8. + row_i as f32 * (m.slot + 4.);
-            let active = g.windows.iter().any(|w| w.is_foreground && !w.is_minimized);
+            let active = g
+                .windows
+                .iter()
+                .any(|w| (w.is_foreground || p.prev_foreground == Some(w.hwnd)) && !w.is_minimized);
             let stack = g.windows.len() > 1;
             let flash = g.windows.iter().any(|w| w.is_flashing);
             let accent = rgb(s.system_accent);
@@ -1358,7 +1361,7 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                     };
                     match g.windows.as_slice() {
                         [] => s.new_instance(&g),
-                        [w] => s.window_action(w, i32::from(w.is_foreground && !w.is_minimized)),
+                        [w] => s.toggle_window(w),
                         _ if s
                             .shell
                             .overflow_preview

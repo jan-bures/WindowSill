@@ -217,6 +217,7 @@ pub enum LivePayload {
         playing: bool,
         title: String,
         artist: String,
+        album: String,
         saved: Option<bool>,
         can_seek: bool,
         duration_ms: u64,
@@ -701,12 +702,14 @@ impl Live {
                             LivePayload::Spotify {
                                 title,
                                 artist,
+                                album,
                                 source_app,
                                 ..
                             },
                             LivePayload::Spotify {
                                 title: t,
                                 artist: a,
+                                album: al,
                                 source_app: sa,
                                 ..
                             },
@@ -714,6 +717,7 @@ impl Live {
                         {
                             *title = t.clone();
                             *artist = a.clone();
+                            *album = al.clone();
                             if source_app.is_empty() {
                                 *source_app = sa.clone();
                             }
@@ -1028,6 +1032,7 @@ mod tests {
             playing: true,
             title: "test".into(),
             artist: String::new(),
+            album: String::new(),
             saved: None,
             can_seek: false,
             duration_ms: 0,

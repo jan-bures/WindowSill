@@ -56,6 +56,7 @@ pub struct Popup {
     peek: PeekState,
     hover_card: Option<usize>,
     pub synthetic: HashMap<WindowId, Pixels>,
+    pub prev_foreground: Option<u64>,
     handle: Option<WindowHandle>,
 }
 impl Popup {
@@ -80,6 +81,7 @@ impl Popup {
             peek: PeekState::default(),
             hover_card: None,
             synthetic: HashMap::new(),
+            prev_foreground: None,
             handle: None,
         }
     }
@@ -1315,6 +1317,19 @@ impl State {
         }
         let mut popup = Popup::new(kind, id, key);
         popup.center = x;
+        if kind == Surface::AppOverflow {
+            popup.prev_foreground =
+                if self.shell.enabled && self.interactive && !self.private_test && !cfg!(test) {
+                    let fg = unsafe { desktop::tb_foreground_window() };
+                    (fg != 0).then_some(fg)
+                } else {
+                    self.shell
+                        .windows
+                        .iter()
+                        .find(|w| w.is_foreground && !w.is_minimized)
+                        .map(|w| w.hwnd)
+                };
+        }
         if kind == Surface::Preview
             && let Some(g) = self.groups(id).iter().find(|g| g.key == popup.key)
         {
@@ -1766,6 +1781,33 @@ impl State {
             })
         })
     }
+    pub fn toggle_window(&mut self, w: &Window) {
+        let overflow_fg = self
+            .shell
+            .popup
+            .as_ref()
+            .filter(|p| p.kind == Surface::AppOverflow)
+            .and_then(|p| p.prev_foreground);
+        let blocking_surface = self.shell.open.is_some()
+            || self
+                .shell
+                .popup
+                .as_ref()
+                .is_some_and(|p| !matches!(p.kind, Surface::Preview | Surface::AppOverflow));
+        let live = self.interactive && self.shell.enabled && !self.private_test && !cfg!(test);
+        let minimized = if live {
+            unsafe { desktop::tb_is_iconic(w.hwnd) }
+        } else {
+            w.is_minimized
+        };
+        let active = if live {
+            unsafe { desktop::tb_is_foreground(w.hwnd) }
+        } else {
+            w.is_foreground
+        };
+        let focused = !blocking_surface && !minimized && (active || overflow_fg == Some(w.hwnd));
+        self.window_action(w, i32::from(focused));
+    }
     pub fn window_action(&mut self, w: &Window, action: i32) {
         #[cfg(test)]
         {
@@ -1799,8 +1841,23 @@ impl State {
         source: crate::adapters::MediaSource,
         source_app: &str,
         title: &str,
+        artist: &str,
+        album: &str,
+        playing: bool,
     ) {
         use crate::adapters::MediaSource;
+        let is_browser_exe = |exe: &str| {
+            matches!(
+                exe,
+                "msedge.exe"
+                    | "chrome.exe"
+                    | "brave.exe"
+                    | "firefox.exe"
+                    | "opera.exe"
+                    | "vivaldi.exe"
+                    | "arc.exe"
+            )
+        };
         let app_low = source_app.trim().to_ascii_lowercase();
         let title_low = title.trim().to_ascii_lowercase();
         let browser_exe = if app_low.starts_with("msedge")
@@ -1823,7 +1880,7 @@ impl State {
         } else {
             None
         };
-        let best = self
+        let mut ranked: Vec<(i32, String, String, Window)> = self
             .shell
             .windows
             .iter()
@@ -1847,6 +1904,15 @@ impl State {
                         {
                             score += 90;
                         }
+                        if w_title.contains("spotify") {
+                            score += 70;
+                        }
+                        if let Some(bexe) = browser_exe
+                            && exe_name == bexe
+                            && !aumid_low.contains("_crx_")
+                        {
+                            score += 40;
+                        }
                     }
                     MediaSource::YouTubeMusic => {
                         if aumid_low.contains(adapters::YOUTUBE_MUSIC_CRX)
@@ -1862,6 +1928,7 @@ impl State {
                         }
                         if let Some(bexe) = browser_exe
                             && exe_name == bexe
+                            && !aumid_low.contains("_crx_")
                         {
                             score += 40;
                         }
@@ -1870,11 +1937,78 @@ impl State {
                         }
                     }
                 }
-                (score > 0).then_some((score, w.clone()))
+                (score > 0).then_some((score, exe_name, aumid_low, w.clone()))
             })
-            .max_by_key(|(score, _)| *score)
-            .map(|(_, w)| w);
-        if let Some(win) = best {
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, top_exe, top_aumid, win)) = ranked.first().cloned() {
+            let top_is_browser = is_browser_exe(&top_exe) && !top_aumid.contains("_crx_");
+            if top_is_browser
+                && self.interactive
+                && self.shell.enabled
+                && !self.private_test
+                && !cfg!(test)
+            {
+                let mut hwnds = Vec::new();
+                let mut pids = Vec::new();
+                for (_, exe, aumid, w) in &ranked {
+                    if exe == &top_exe && !aumid.contains("_crx_") && !hwnds.contains(&w.hwnd) {
+                        hwnds.push(w.hwnd);
+                        pids.push(w.pid);
+                    }
+                }
+                for w in &self.shell.windows {
+                    let exe = w
+                        .exe_path
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let aumid = w.aumid.as_deref().unwrap_or("").to_ascii_lowercase();
+                    if exe == top_exe && !aumid.contains("_crx_") && !hwnds.contains(&w.hwnd) {
+                        hwnds.push(w.hwnd);
+                        pids.push(w.pid);
+                    }
+                }
+                if hwnds.is_empty() {
+                    hwnds.push(win.hwnd);
+                    pids.push(win.pid);
+                }
+                let fallback_hwnd = win.hwnd;
+                let fallback_pid = win.pid;
+                let source_code = match source {
+                    MediaSource::Spotify => 1,
+                    MediaSource::YouTubeMusic => 2,
+                };
+                let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
+                let artist_w: Vec<u16> = artist.encode_utf16().chain([0]).collect();
+                let album_w: Vec<u16> = album.encode_utf16().chain([0]).collect();
+                let handle = self.shell.launcher.clone();
+                std::thread::spawn(move || {
+                    let focused = unsafe {
+                        desktop::tb_focus_media_tab(
+                            hwnds.as_ptr(),
+                            pids.as_ptr(),
+                            hwnds.len(),
+                            source_code,
+                            playing,
+                            title_w.as_ptr(),
+                            artist_w.as_ptr(),
+                            album_w.as_ptr(),
+                        )
+                    };
+                    if !focused {
+                        unsafe { desktop::tb_action(fallback_hwnd, fallback_pid, 0) };
+                    }
+                    if let Some(h) = handle {
+                        h.update(|s, _| {
+                            s.shell.hide_start();
+                            s.shell.dismiss();
+                        });
+                    }
+                });
+                return;
+            }
             self.window_action(&win, 0);
             return;
         }

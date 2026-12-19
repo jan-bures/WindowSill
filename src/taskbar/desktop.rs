@@ -18,6 +18,8 @@ unsafe extern "C" {
     pub fn tb_click_through(hwnd: u64);
     pub fn tb_attach_companion(owner: u64, companion: u64);
     pub fn tb_is_foreground(hwnd: u64) -> bool;
+    pub fn tb_is_iconic(hwnd: u64) -> bool;
+    pub fn tb_foreground_window() -> u64;
     pub fn tb_start_is_foreground() -> bool;
     pub fn tb_apply_acrylic(hwnd: u64, dark: bool, pref: i32, enabled: bool) -> bool;
     pub fn tb_transparency() -> bool;
@@ -52,6 +54,16 @@ unsafe extern "C" {
     fn tb_icon(hwnd: u64, pid: u32, path: *const u16, dest: *mut u8) -> bool;
     pub fn tb_action(hwnd: u64, pid: u32, action: i32);
     pub fn tb_action_group(hwnds: *const u64, pids: *const u32, count: usize, action: i32);
+    pub fn tb_focus_media_tab(
+        hwnds: *const u64,
+        pids: *const u32,
+        count: usize,
+        source: i32,
+        playing: bool,
+        title: *const u16,
+        artist: *const u16,
+        album: *const u16,
+    ) -> bool;
 }
 pub(super) fn open_native_quick_settings() -> bool {
     !cfg!(test) && unsafe { tb_native_quick_settings() }

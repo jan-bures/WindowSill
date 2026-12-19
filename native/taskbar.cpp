@@ -553,6 +553,13 @@ extern "C" bool tb_changed() noexcept { return display.exchange(false); }
 extern "C" void tb_dock(HWND h, HMONITOR monitor) noexcept {
   if (!enabled)
     return;
+  const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+  if ((ex & WS_EX_NOACTIVATE) == 0) {
+    SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+    SetWindowPos(h, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+  }
   const BOOL exclude_peek = TRUE;
   DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &exclude_peek, sizeof(exclude_peek));
   auto d = new Dock{monitor};
@@ -640,6 +647,15 @@ bool eligible(HWND h, DWORD &pid) {
   DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
   return !cloaked;
 }
+bool is_window_active(HWND h) {
+  HWND fg = GetForegroundWindow();
+  if (!fg || !h)
+    return false;
+  if (fg == h)
+    return true;
+  return GetAncestor(fg, GA_ROOT) == h || GetAncestor(fg, GA_ROOTOWNER) == h ||
+         GetWindow(fg, GW_OWNER) == h;
+}
 using Receiver = void (*)(void *, HWND, DWORD, HMONITOR, UINT, const RECT *,
                           const wchar_t *, const wchar_t *, const wchar_t *);
 struct Sink {
@@ -690,7 +706,7 @@ BOOL CALLBACK visit(HWND h, LPARAM p) {
   auto &sink = *reinterpret_cast<Sink *>(p);
   sink.receive(sink.context, h, pid,
                MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST),
-               (GetForegroundWindow() == h ? 1 : 0) | (iconic ? 2 : 0) |
+               (is_window_active(h) ? 1 : 0) | (iconic ? 2 : 0) |
                    (attention.count(h) ? 4 : 0) | (IsZoomed(h) ? 8 : 0),
                &frame, title, path, aumid);
   return TRUE;
@@ -957,7 +973,27 @@ extern "C" void tb_attach_companion(HWND owner, HWND companion) noexcept {
 }
 
 extern "C" bool tb_is_foreground(HWND h) noexcept {
-  return h && GetForegroundWindow() == h;
+  return is_window_active(h);
+}
+
+extern "C" bool tb_is_iconic(HWND h) noexcept {
+  return h && IsIconic(h) != FALSE;
+}
+
+extern "C" HWND tb_foreground_window() noexcept {
+  HWND fg = GetForegroundWindow();
+  if (!fg)
+    return nullptr;
+  DWORD pid = 0;
+  if (eligible(fg, pid))
+    return fg;
+  HWND root = GetAncestor(fg, GA_ROOTOWNER);
+  if (root && root != fg && eligible(root, pid))
+    return root;
+  HWND owner = GetWindow(fg, GW_OWNER);
+  if (owner && owner != fg && eligible(owner, pid))
+    return owner;
+  return nullptr;
 }
 
 extern "C" bool tb_start_is_foreground() noexcept {

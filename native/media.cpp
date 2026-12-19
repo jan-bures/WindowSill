@@ -5,15 +5,19 @@
 #include <atomic>
 #include <cwctype>
 #include <memory>
+#include <ole2.h>
 #include <roapi.h>
 #include <string>
+#include <uiautomation.h>
 #include <vector>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Media.h>
 #include <winrt/Windows.Storage.Streams.h>
+#include <wrl/client.h>
 
 extern "C" int fm_decode(BYTE *, DWORD, BYTE *, UINT) noexcept;
+extern "C" void tb_action(HWND, DWORD, int) noexcept;
 namespace {
 using namespace winrt::Windows::Media;
 using namespace winrt::Windows::Media::Control;
@@ -109,7 +113,7 @@ struct Reading {
   int status, flags, source;
   int64_t start, position, end;
   int art;
-  wchar_t title[256], artist[256], app_id[256];
+  wchar_t title[256], artist[256], album[256], app_id[256];
 };
 struct Feed {
   Apartment apartment;
@@ -359,6 +363,7 @@ extern "C" int fm_media_read(Feed *f, int detail, Reading *out,
       if (props && f->same()) {
         copy_text(out->title, props.Title());
         copy_text(out->artist, props.Artist());
+        copy_text(out->album, props.AlbumTitle());
         copy_text(out->app_id, s.SourceAppUserModelId());
         try {
           if (detail == 2)
@@ -541,4 +546,291 @@ extern "C" int tb_media_match(PCWSTR source, PCWSTR app, PCWSTR exe) noexcept
   return affinity(source, app, media_key(*exe ? exe : app));
 } catch (...) {
   return 0;
+}
+
+namespace {
+using Microsoft::WRL::ComPtr;
+
+struct MtaScope {
+  HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  ~MtaScope() {
+    if (SUCCEEDED(hr))
+      CoUninitialize();
+  }
+};
+
+std::wstring trim_ws(std::wstring s) {
+  auto is_trim = [](wchar_t ch) {
+    return std::iswspace(ch) || ch == 0x2060 || ch == 0xFEFF;
+  };
+  while (!s.empty() && is_trim(s.front()))
+    s.erase(s.begin());
+  while (!s.empty() && is_trim(s.back()))
+    s.pop_back();
+  return s;
+}
+
+std::wstring clean_tab_title(const std::wstring &low) {
+  auto pos = low.find(L" \u2013");
+  if (pos == std::wstring::npos)
+    pos = low.find(L"\u2013\u2060");
+  if (pos != std::wstring::npos)
+    return trim_ws(low.substr(0, pos));
+  return trim_ws(low);
+}
+
+std::wstring bstr_lower(BSTR b) {
+  if (!b)
+    return {};
+  return lower_str(std::wstring(b, SysStringLen(b)));
+}
+
+bool is_close_button(const std::wstring &cls, const std::wstring &aid,
+                     const std::wstring &name) {
+  if (contains_ci(cls, L"close") || contains_ci(aid, L"close"))
+    return true;
+  static constexpr const wchar_t *prefixes[] = {
+      L"close",    L"zav\u0159\u00edt", L"schlie\u00dfen", L"fermer",
+      L"cerrar",   L"chiudi",           L"fechar",         L"sluiten",
+      L"zamknij",  L"\u0437\u0430\u043a\u0440\u044b\u0442\u044c",
+      L"\u9589\u3058\u308b", L"\u5173\u95ed", L"\ub2eb\uae30"};
+  for (auto *p : prefixes) {
+    if (name.starts_with(p))
+      return true;
+  }
+  return false;
+}
+
+bool tab_has_audio_button(IUIAutomationElement *node, int depth = 0) {
+  if (!node || depth >= 4)
+    return false;
+  ComPtr<IUIAutomationElementArray> kids;
+  if (FAILED(node->GetCachedChildren(&kids)) || !kids)
+    return false;
+  int len = 0;
+  if (FAILED(kids->get_Length(&len)) || len <= 0)
+    return false;
+  for (int i = 0; i < len; ++i) {
+    ComPtr<IUIAutomationElement> kid;
+    if (FAILED(kids->GetElement(i, &kid)) || !kid)
+      continue;
+    CONTROLTYPEID ct = 0;
+    if (SUCCEEDED(kid->get_CachedControlType(&ct)) &&
+        ct == UIA_ButtonControlTypeId) {
+      BSTR cls_b = nullptr, aid_b = nullptr, name_b = nullptr;
+      kid->get_CachedClassName(&cls_b);
+      kid->get_CachedAutomationId(&aid_b);
+      kid->get_CachedName(&name_b);
+      auto cls = bstr_lower(cls_b);
+      auto aid = bstr_lower(aid_b);
+      auto name = trim_ws(bstr_lower(name_b));
+      SysFreeString(cls_b);
+      SysFreeString(aid_b);
+      SysFreeString(name_b);
+      if (!is_close_button(cls, aid, name))
+        return true;
+    } else if (tab_has_audio_button(kid.Get(), depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool tab_has_audio_text(const std::wstring &low) {
+  static constexpr const wchar_t *hints[] = {
+      L"audio playing",
+      L"playing audio",
+      L"p\u0159ehr\u00e1v\u00e1 se zvuk",
+      L"reproduciendo audio",
+      L"lecture audio",
+      L"wird wiedergegeben",
+      L"riproduzione audio"};
+  for (auto *h : hints) {
+    if (contains_ci(low, h))
+      return true;
+  }
+  return false;
+}
+
+int score_browser_tab(const std::wstring &name_low, bool has_audio, int source,
+                      bool playing, const std::wstring &title_low,
+                      const std::wstring &artist_low,
+                      const std::wstring &album_low) {
+  int score = 0;
+  auto clean = clean_tab_title(name_low);
+  if (source == 2) {
+    if (contains_ci(name_low, L"youtube music")) {
+      score += 140;
+    } else if (contains_ci(name_low, L" - youtube") ||
+               contains_ci(name_low, L"| youtube")) {
+      score -= 80;
+    }
+  } else if (source == 1) {
+    if (contains_ci(name_low, L"spotify"))
+      score += 140;
+  }
+  if (!title_low.empty()) {
+    if (clean == title_low || name_low.starts_with(title_low + L" | ") ||
+        name_low.starts_with(title_low + L" - ") ||
+        name_low.starts_with(title_low + L" \u2022 ") ||
+        name_low.starts_with(title_low + L" \u00b7 ")) {
+      score += 130;
+    } else if (title_low.size() >= 3 && contains_ci(name_low, title_low.c_str())) {
+      score += 110;
+    }
+  }
+  if (artist_low.size() >= 3 && contains_ci(name_low, artist_low.c_str()))
+    score += 55;
+  if (album_low.size() >= 3) {
+    if (clean == album_low)
+      score += 100;
+    else if (album_low.size() >= 5 && contains_ci(name_low, album_low.c_str()))
+      score += 60;
+  }
+  if (has_audio)
+    score += playing ? 90 : 30;
+  return score;
+}
+
+bool select_tab_element(IUIAutomationElement *tab) {
+  ComPtr<IUIAutomationSelectionItemPattern> sel;
+  if (SUCCEEDED(tab->GetCachedPatternAs(UIA_SelectionItemPatternId,
+                                        IID_PPV_ARGS(&sel))) &&
+      sel && SUCCEEDED(sel->Select()))
+    return true;
+  if (SUCCEEDED(tab->GetCurrentPatternAs(UIA_SelectionItemPatternId,
+                                         IID_PPV_ARGS(&sel))) &&
+      sel && SUCCEEDED(sel->Select()))
+    return true;
+  ComPtr<IUIAutomationInvokePattern> inv;
+  if (SUCCEEDED(tab->GetCachedPatternAs(UIA_InvokePatternId,
+                                        IID_PPV_ARGS(&inv))) &&
+      inv && SUCCEEDED(inv->Invoke()))
+    return true;
+  if (SUCCEEDED(tab->GetCurrentPatternAs(UIA_InvokePatternId,
+                                         IID_PPV_ARGS(&inv))) &&
+      inv && SUCCEEDED(inv->Invoke()))
+    return true;
+  ComPtr<IUIAutomationLegacyIAccessiblePattern> leg;
+  if (SUCCEEDED(tab->GetCachedPatternAs(UIA_LegacyIAccessiblePatternId,
+                                        IID_PPV_ARGS(&leg))) &&
+      leg && SUCCEEDED(leg->DoDefaultAction()))
+    return true;
+  if (SUCCEEDED(tab->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId,
+                                         IID_PPV_ARGS(&leg))) &&
+      leg && SUCCEEDED(leg->DoDefaultAction()))
+    return true;
+  return false;
+}
+} // namespace
+
+extern "C" bool tb_focus_media_tab(const HWND *hwnds, const DWORD *pids,
+                                   size_t count, int source, bool playing,
+                                   PCWSTR title, PCWSTR artist,
+                                   PCWSTR album) noexcept try {
+  if (!hwnds || !pids || !count)
+    return false;
+  MtaScope mta;
+  if (FAILED(mta.hr) && mta.hr != RPC_E_CHANGED_MODE)
+    return false;
+  ComPtr<IUIAutomation> uia;
+  if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
+                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) ||
+      !uia)
+    return false;
+
+  VARIANT v{};
+  v.vt = VT_I4;
+  v.lVal = UIA_TabItemControlTypeId;
+  ComPtr<IUIAutomationCondition> tab_cond;
+  if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v,
+                                          &tab_cond)) ||
+      !tab_cond)
+    return false;
+
+  ComPtr<IUIAutomationCacheRequest> cache;
+  if (FAILED(uia->CreateCacheRequest(&cache)) || !cache)
+    return false;
+  cache->put_TreeScope(TreeScope_Subtree);
+  cache->AddProperty(UIA_NamePropertyId);
+  cache->AddProperty(UIA_ControlTypePropertyId);
+  cache->AddProperty(UIA_ClassNamePropertyId);
+  cache->AddProperty(UIA_AutomationIdPropertyId);
+  cache->AddPattern(UIA_SelectionItemPatternId);
+  cache->AddPattern(UIA_InvokePatternId);
+  cache->AddPattern(UIA_LegacyIAccessiblePatternId);
+
+  const auto title_low = trim_ws(lower_str(title ? title : L""));
+  const auto artist_low = trim_ws(lower_str(artist ? artist : L""));
+  const auto album_low = trim_ws(lower_str(album ? album : L""));
+
+  int best_score = 0;
+  HWND best_hwnd = nullptr;
+  DWORD best_pid = 0;
+  ComPtr<IUIAutomationElement> best_tab;
+
+  for (size_t i = 0; i < count; ++i) {
+    HWND h = hwnds[i];
+    DWORD actual_pid = 0;
+    if (!h || !IsWindow(h) || !GetWindowThreadProcessId(h, &actual_pid) ||
+        actual_pid != pids[i])
+      continue;
+    ComPtr<IUIAutomationElement> win;
+    if (FAILED(uia->ElementFromHandle(h, &win)) || !win)
+      continue;
+    ComPtr<IUIAutomationElementArray> tabs;
+    if (FAILED(win->FindAllBuildCache(TreeScope_Descendants, tab_cond.Get(),
+                                      cache.Get(), &tabs)) ||
+        !tabs)
+      continue;
+    int len = 0;
+    if (FAILED(tabs->get_Length(&len)) || len <= 0)
+      continue;
+    for (int t = 0; t < len; ++t) {
+      ComPtr<IUIAutomationElement> tab;
+      if (FAILED(tabs->GetElement(t, &tab)) || !tab)
+        continue;
+      BSTR name_b = nullptr;
+      tab->get_CachedName(&name_b);
+      auto name_low = bstr_lower(name_b);
+      SysFreeString(name_b);
+      if (name_low.empty())
+        continue;
+      bool audio = tab_has_audio_button(tab.Get()) || tab_has_audio_text(name_low);
+      int score = score_browser_tab(name_low, audio, source, playing, title_low,
+                                    artist_low, album_low);
+      if (score > best_score) {
+        best_score = score;
+        best_hwnd = h;
+        best_pid = actual_pid;
+        best_tab = tab;
+      }
+    }
+  }
+
+  const int threshold = playing ? 60 : 80;
+  if (!best_tab || best_score < threshold)
+    return false;
+
+  if (IsIconic(best_hwnd)) {
+    tb_action(best_hwnd, best_pid, 0);
+    select_tab_element(best_tab.Get());
+    ComPtr<IUIAutomationSelectionItemPattern> sel;
+    BOOL selected = FALSE;
+    if (SUCCEEDED(best_tab->GetCurrentPatternAs(UIA_SelectionItemPatternId,
+                                                IID_PPV_ARGS(&sel))) &&
+        sel) {
+      sel->get_CurrentIsSelected(&selected);
+    }
+    if (!selected) {
+      Sleep(60);
+      select_tab_element(best_tab.Get());
+    }
+  } else {
+    select_tab_element(best_tab.Get());
+    tb_action(best_hwnd, best_pid, 0);
+  }
+  return true;
+} catch (...) {
+  return false;
 }

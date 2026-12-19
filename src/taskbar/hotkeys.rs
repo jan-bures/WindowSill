@@ -256,7 +256,7 @@ impl State {
                         .find(|w| w.is_foreground)
                         .or(g.windows.first())
                     {
-                        self.window_action(w, i32::from(w.is_foreground && !w.is_minimized));
+                        self.toggle_window(w);
                     } else {
                         self.new_instance(g)
                     }

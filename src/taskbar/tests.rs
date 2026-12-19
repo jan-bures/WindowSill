@@ -1420,3 +1420,50 @@ fn notification_badge_color_defaults_red_persists_resets_and_renders_both_surfac
     rt.frame(0.016);
     assert!(rt.find("notifications-badge").is_none());
 }
+
+#[test]
+fn toggle_window_minimizes_focused_and_overflow_previous_foreground() {
+    let mut s = State::new(Prefs::default(), true);
+    let active = Window {
+        hwnd: 42,
+        pid: 100,
+        monitor_id: 1,
+        is_foreground: true,
+        is_minimized: false,
+        title: "Editor".into(),
+        exe_path: r"C:\Apps\Editor.exe".into(),
+        ..Default::default()
+    };
+    let minimized = Window {
+        is_minimized: true,
+        ..active.clone()
+    };
+    let background = Window {
+        is_foreground: false,
+        ..active.clone()
+    };
+
+    // Focused non-minimized window minimizes on click.
+    s.toggle_window(&active);
+    assert_eq!(s.shell.last_window_action, Some((42, 1)));
+
+    // Minimized window restores/focuses on click.
+    s.toggle_window(&minimized);
+    assert_eq!(s.shell.last_window_action, Some((42, 0)));
+
+    // Background window focuses on click.
+    s.toggle_window(&background);
+    assert_eq!(s.shell.last_window_action, Some((42, 0)));
+
+    // Inside AppOverflow, the window that was foreground before opening overflow minimizes.
+    let mut overflow = Popup::new(Surface::AppOverflow, 1, String::new());
+    overflow.prev_foreground = Some(42);
+    s.shell.popup = Some(overflow);
+    s.toggle_window(&background);
+    assert_eq!(s.shell.last_window_action, Some((42, 1)));
+
+    // If Start is open, clicking the window icon focuses it rather than minimizing.
+    s.shell.open = Some(1);
+    s.toggle_window(&active);
+    assert_eq!(s.shell.last_window_action, Some((42, 0)));
+}
