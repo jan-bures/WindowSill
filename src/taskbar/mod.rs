@@ -1794,6 +1794,115 @@ impl State {
             }
         }
     }
+    pub fn focus_media_source(
+        &mut self,
+        source: crate::adapters::MediaSource,
+        source_app: &str,
+        title: &str,
+    ) {
+        use crate::adapters::MediaSource;
+        let app_low = source_app.trim().to_ascii_lowercase();
+        let title_low = title.trim().to_ascii_lowercase();
+        let browser_exe = if app_low.starts_with("msedge")
+            || app_low.starts_with("microsoftedge")
+            || app_low.starts_with("microsoft.microsoftedge")
+        {
+            Some("msedge.exe")
+        } else if app_low.starts_with("chrome") {
+            Some("chrome.exe")
+        } else if app_low.starts_with("brave") {
+            Some("brave.exe")
+        } else if app_low.starts_with("firefox") {
+            Some("firefox.exe")
+        } else if app_low.starts_with("opera") {
+            Some("opera.exe")
+        } else if app_low.starts_with("vivaldi") {
+            Some("vivaldi.exe")
+        } else if app_low.starts_with("arc") {
+            Some("arc.exe")
+        } else {
+            None
+        };
+        let best = self
+            .shell
+            .windows
+            .iter()
+            .filter_map(|w| {
+                let mut score = 0i32;
+                let aumid_low = w.aumid.as_deref().unwrap_or("").to_ascii_lowercase();
+                let exe_name = w
+                    .exe_path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let w_title = w.title.to_ascii_lowercase();
+                if !app_low.is_empty() && aumid_low == app_low {
+                    score += 100;
+                }
+                match source {
+                    MediaSource::Spotify => {
+                        if aumid_low == adapters::SPOTIFY.to_ascii_lowercase()
+                            || exe_name == "spotify.exe"
+                        {
+                            score += 90;
+                        }
+                    }
+                    MediaSource::YouTubeMusic => {
+                        if aumid_low.contains(adapters::YOUTUBE_MUSIC_CRX)
+                            || exe_name.contains("youtube-music")
+                            || exe_name.contains("youtubemusic")
+                            || exe_name.contains("ytmdesktop")
+                            || exe_name.contains("pear-desktop")
+                        {
+                            score += 90;
+                        }
+                        if w_title.contains("youtube music") {
+                            score += 80;
+                        }
+                        if let Some(bexe) = browser_exe
+                            && exe_name == bexe
+                        {
+                            score += 40;
+                        }
+                        if !title_low.is_empty() && w_title.contains(&title_low) {
+                            score += 25;
+                        }
+                    }
+                }
+                (score > 0).then_some((score, w.clone()))
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, w)| w);
+        if let Some(win) = best {
+            self.window_action(&win, 0);
+            return;
+        }
+        self.shell.hide_start();
+        self.shell.dismiss();
+        if !self.interactive || !self.shell.enabled || self.private_test || cfg!(test) {
+            return;
+        }
+        let provider = match source {
+            MediaSource::Spotify => "Spotify",
+            MediaSource::YouTubeMusic => "YouTubeMusic",
+        };
+        if let Some(app) = self
+            .apps
+            .iter()
+            .find(|a| adapters::supports(&a.source, provider))
+            && let Some(w) = &self.workers
+        {
+            let _ = w.launch.send(Target::App(app.source.clone()));
+        } else if shell_aumid(source_app) {
+            let id = source_app.to_owned();
+            std::thread::spawn(move || {
+                let _ = windows::launch_aumid(&id);
+            });
+        } else if source == MediaSource::YouTubeMusic {
+            let _ = adapters::http::open("https://music.youtube.com");
+        }
+    }
     pub fn new_instance(&mut self, g: &Group) {
         self.shell.dismiss();
         if !self.interactive || !self.shell.enabled || self.private_test || cfg!(test) {

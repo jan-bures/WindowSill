@@ -1226,6 +1226,7 @@ fn live_tile(
             duration_ms,
             position_ms,
             track,
+            ..
         } => {
             if small {
                 return playing.then(|| {

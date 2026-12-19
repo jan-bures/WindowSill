@@ -19,6 +19,7 @@ struct Reading {
     art: i32,
     title: [u16; 256],
     artist: [u16; 256],
+    app_id: [u16; 256],
 }
 unsafe extern "C" {
     fn fm_media_start(filter: i32) -> *mut c_void;
@@ -31,6 +32,7 @@ unsafe extern "C" {
 #[derive(Clone)]
 struct Session {
     source: MediaSource,
+    source_app: String,
     identity: String,
     playing: bool,
     flags: i32,
@@ -109,6 +111,7 @@ impl MediaBackend for Native {
         };
         Ok(Some(Session {
             source,
+            source_app: text(&r.app_id),
             identity,
             playing: r.status == 1,
             flags: r.flags,
@@ -152,6 +155,11 @@ fn read(
     }
     view.payload = LivePayload::Spotify {
         source: s.source,
+        source_app: if detail == 2 {
+            s.source_app
+        } else {
+            String::new()
+        },
         playing: s.playing,
         title: if detail == 2 { s.title } else { String::new() },
         artist: if detail == 2 { s.artist } else { String::new() },
@@ -485,6 +493,7 @@ impl Fake {
         Self {
             session: Some(Session {
                 source: MediaSource::Spotify,
+                source_app: SPOTIFY.into(),
                 identity: SPOTIFY.into(),
                 playing: true,
                 flags: 31,
@@ -502,6 +511,7 @@ impl Fake {
         Self {
             session: Some(Session {
                 source: MediaSource::YouTubeMusic,
+                source_app: "MSEdge".into(),
                 identity: "YouTubeMusic".into(),
                 playing: true,
                 flags: 31,

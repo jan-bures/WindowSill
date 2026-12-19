@@ -213,6 +213,7 @@ pub enum LivePayload {
     Empty,
     Spotify {
         source: MediaSource,
+        source_app: String,
         playing: bool,
         title: String,
         artist: String,
@@ -697,16 +698,25 @@ impl Live {
                     Update::SignIn => *notice = Some("Sign in again for Spotify Save".into()),
                     Update::Playback(mut new) => {
                         if let (
-                            LivePayload::Spotify { title, artist, .. },
+                            LivePayload::Spotify {
+                                title,
+                                artist,
+                                source_app,
+                                ..
+                            },
                             LivePayload::Spotify {
                                 title: t,
                                 artist: a,
+                                source_app: sa,
                                 ..
                             },
                         ) = (&mut new.payload, &view.payload)
                         {
                             *title = t.clone();
                             *artist = a.clone();
+                            if source_app.is_empty() {
+                                *source_app = sa.clone();
+                            }
                             new.artwork = view.artwork.clone();
                         }
                         *view = new;
@@ -1014,6 +1024,7 @@ mod tests {
         v.artwork = Some(Pixels::default());
         v.payload = LivePayload::Spotify {
             source: MediaSource::Spotify,
+            source_app: SPOTIFY.into(),
             playing: true,
             title: "test".into(),
             artist: String::new(),

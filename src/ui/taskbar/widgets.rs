@@ -680,6 +680,7 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
     };
     let LivePayload::Spotify {
         source: media_source,
+        source_app,
         playing,
         title,
         artist,
@@ -699,29 +700,45 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
         t.accent
     };
     let badge_w = if is_ytm { 98. } else { 64. };
-    panel = panel
-        .child(cover(v, t, 80.).absolute(18., 16.))
+    let jump_source = *media_source;
+    let jump_app = source_app.clone();
+    let jump_title = title.clone();
+    let header = btn("player-open", format!("Open {}", media_source.label()), t)
+        .size(300., 96.)
+        .absolute(10., 8.)
+        .radius(8.)
+        .child(cover(v, t, 80.).absolute(8., 8.))
         .child(
             label(title, 17., 650., t.fg)
-                .w(185.)
+                .w(170.)
                 .truncate()
-                .absolute(113., 20.),
+                .absolute(103., 12.)
+                .inert(),
+        )
+        .child(
+            glyph('\u{e8a7}', 11., t.muted.alpha(0.75))
+                .absolute(281., 14.)
+                .inert(),
         )
         .child(
             label(artist, 13., 450., t.muted)
                 .w(185.)
                 .truncate()
-                .absolute(113., 45.),
+                .absolute(103., 37.)
+                .inert(),
         )
         .child(
             row()
                 .size(badge_w, 20.)
-                .absolute(113., 70.)
+                .absolute(103., 62.)
                 .center()
                 .radius(5.)
                 .fill(badge_ink.alpha(0.12))
+                .inert()
                 .child(label(media_source.label(), 11., 600., badge_ink)),
-        );
+        )
+        .on_press(move |s: &mut State| s.focus_media_source(jump_source, &jump_app, &jump_title));
+    panel = panel.child(header);
     if is_ytm {
         for (x, a) in [
             (92., SpotifyPrevious),

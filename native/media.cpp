@@ -109,7 +109,7 @@ struct Reading {
   int status, flags, source;
   int64_t start, position, end;
   int art;
-  wchar_t title[256], artist[256];
+  wchar_t title[256], artist[256], app_id[256];
 };
 struct Feed {
   Apartment apartment;
@@ -359,6 +359,7 @@ extern "C" int fm_media_read(Feed *f, int detail, Reading *out,
       if (props && f->same()) {
         copy_text(out->title, props.Title());
         copy_text(out->artist, props.Artist());
+        copy_text(out->app_id, s.SourceAppUserModelId());
         try {
           if (detail == 2)
             out->art = cover(props.Thumbnail(), rgba);
