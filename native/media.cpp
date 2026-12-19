@@ -4,10 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cwctype>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <ole2.h>
 #include <roapi.h>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <uiautomation.h>
 #include <vector>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -30,10 +34,20 @@ constexpr auto spotify_aumid = L"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
 constexpr auto ytm_crx = L"_crx_cinhimbnkkaeohfgghhklpknlkffjgod";
 
 std::wstring lower_str(std::wstring s) {
-  for (auto &ch : s)
-    ch = static_cast<wchar_t>(std::towlower(ch));
+  for (auto &ch : s) {
+    if (ch == 0x2018 || ch == 0x2019)
+      ch = L'\'';
+    else if (ch == 0x201C || ch == 0x201D)
+      ch = L'"';
+    else
+      ch = static_cast<wchar_t>(std::towlower(ch));
+  }
   return s;
 }
+
+void schedule_browser_tab_capture(int source, std::wstring app_id,
+                                  std::wstring title, std::wstring artist,
+                                  std::wstring album);
 
 bool contains_ci(const std::wstring &haystack, const wchar_t *needle) {
   return haystack.find(needle) != std::wstring::npos;
@@ -122,6 +136,8 @@ struct Feed {
   Session session{nullptr};
   int session_source = 0; // 1 = Spotify, 2 = YouTube Music
   Session sticky_ytm{nullptr};
+  std::wstring last_title, last_artist, last_album, last_app_id;
+  bool tab_captured = false;
   std::shared_ptr<std::atomic<int>> events =
       std::make_shared<std::atomic<int>>(0);
   Manager::SessionsChanged_revoker sessions;
@@ -259,6 +275,11 @@ struct Feed {
     metadata.revoke();
     session = next;
     session_source = src;
+    tab_captured = false;
+    last_title.clear();
+    last_artist.clear();
+    last_album.clear();
+    last_app_id.clear();
     if (!session)
       return;
     playback = session.PlaybackInfoChanged(winrt::auto_revoke, notify(1));
@@ -361,10 +382,21 @@ extern "C" int fm_media_read(Feed *f, int detail, Reading *out,
         return 0;
       auto props = wait(s.TryGetMediaPropertiesAsync());
       if (props && f->same()) {
-        copy_text(out->title, props.Title());
-        copy_text(out->artist, props.Artist());
-        copy_text(out->album, props.AlbumTitle());
-        copy_text(out->app_id, s.SourceAppUserModelId());
+        auto t = props.Title();
+        auto ar = props.Artist();
+        auto al = props.AlbumTitle();
+        auto ap = s.SourceAppUserModelId();
+        copy_text(out->title, t);
+        copy_text(out->artist, ar);
+        copy_text(out->album, al);
+        copy_text(out->app_id, ap);
+        std::wstring tw(t.c_str(), t.size());
+        if (tw != f->last_title)
+          f->tab_captured = false;
+        f->last_title = std::move(tw);
+        f->last_artist.assign(ar.c_str(), ar.size());
+        f->last_album.assign(al.c_str(), al.size());
+        f->last_app_id.assign(ap.c_str(), ap.size());
         try {
           if (detail == 2)
             out->art = cover(props.Thumbnail(), rgba);
@@ -372,6 +404,17 @@ extern "C" int fm_media_read(Feed *f, int detail, Reading *out,
           out->art = 0;
         }
       }
+    }
+    if (out->status == 1) {
+      if (!f->tab_captured && !f->last_title.empty() &&
+          is_browser_aumid(lower_str(f->last_app_id))) {
+        f->tab_captured = true;
+        schedule_browser_tab_capture(f->session_source, f->last_app_id,
+                                     f->last_title, f->last_artist,
+                                     f->last_album);
+      }
+    } else {
+      f->tab_captured = false;
     }
   }
   return f->same() && !(f->events->load() & 2);
@@ -692,53 +735,181 @@ int score_browser_tab(const std::wstring &name_low, bool has_audio, int source,
   return score;
 }
 
+struct RememberedTab {
+  HWND hwnd = nullptr;
+  DWORD pid = 0;
+  std::vector<int> runtime_id;
+  bool valid() const { return hwnd && pid && !runtime_id.empty(); }
+  bool operator==(const RememberedTab &o) const {
+    return hwnd == o.hwnd && pid == o.pid && runtime_id == o.runtime_id;
+  }
+};
+
+std::mutex remembered_mu;
+RememberedTab remembered_tabs[3]; // index 1 = Spotify, 2 = YouTube Music
+bool remembered_loaded[3]{};
+
+std::wstring remembered_tab_path(int source) {
+  wchar_t base[MAX_PATH]{};
+  DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+  if (!n || n >= MAX_PATH - 48)
+    return {};
+  std::wstring dir = std::wstring(base, n) + L"\\WindowSill";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  return dir + L"\\media_tab_" + std::to_wstring(source) + L".txt";
+}
+
+RememberedTab get_remembered_tab(int source) {
+  if (source != 1 && source != 2)
+    return {};
+  std::lock_guard lock(remembered_mu);
+  if (!remembered_loaded[source]) {
+    remembered_loaded[source] = true;
+    auto path = remembered_tab_path(source);
+    if (!path.empty()) {
+      try {
+        std::ifstream in(path.c_str());
+        uint64_t raw_hwnd = 0;
+        DWORD pid = 0;
+        std::string ids;
+        if (in >> std::hex >> raw_hwnd >> std::dec >> pid >> ids) {
+          RememberedTab t;
+          t.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(raw_hwnd));
+          t.pid = pid;
+          std::stringstream ss(ids);
+          std::string part;
+          while (std::getline(ss, part, ',')) {
+            if (!part.empty())
+              t.runtime_id.push_back(std::stoi(part));
+          }
+          if (t.valid())
+            remembered_tabs[source] = std::move(t);
+        }
+      } catch (...) {
+      }
+    }
+  }
+  return remembered_tabs[source];
+}
+
+void set_remembered_tab(int source, const RememberedTab &tab) {
+  if ((source != 1 && source != 2) || !tab.valid())
+    return;
+  {
+    std::lock_guard lock(remembered_mu);
+    remembered_loaded[source] = true;
+    if (remembered_tabs[source] == tab)
+      return;
+    remembered_tabs[source] = tab;
+  }
+  auto path = remembered_tab_path(source);
+  if (path.empty())
+    return;
+  std::ofstream out(path.c_str(), std::ios::trunc);
+  if (!out)
+    return;
+  out << std::hex << reinterpret_cast<uintptr_t>(tab.hwnd) << std::dec << ' '
+      << tab.pid << ' ';
+  for (size_t i = 0; i < tab.runtime_id.size(); ++i) {
+    if (i)
+      out << ',';
+    out << tab.runtime_id[i];
+  }
+  out << '\n';
+}
+
+std::vector<int> safearray_ints(SAFEARRAY *sa) {
+  std::vector<int> out;
+  if (!sa)
+    return out;
+  LONG lb = 0, ub = -1;
+  if (FAILED(SafeArrayGetLBound(sa, 1, &lb)) ||
+      FAILED(SafeArrayGetUBound(sa, 1, &ub)) || ub < lb)
+    return out;
+  LONG n = (std::min<LONG>)(ub - lb + 1, 64);
+  out.reserve(static_cast<size_t>(n));
+  for (LONG i = 0; i < n; ++i) {
+    LONG idx = lb + i;
+    int val = 0;
+    if (FAILED(SafeArrayGetElement(sa, &idx, &val))) {
+      out.clear();
+      break;
+    }
+    out.push_back(val);
+  }
+  return out;
+}
+
+std::vector<int> cached_runtime_id(IUIAutomationElement *tab) {
+  VARIANT v{};
+  if (SUCCEEDED(tab->GetCachedPropertyValue(UIA_RuntimeIdPropertyId, &v))) {
+    std::vector<int> ids;
+    if (v.vt == (VT_ARRAY | VT_I4) && v.parray)
+      ids = safearray_ints(v.parray);
+    VariantClear(&v);
+    if (!ids.empty())
+      return ids;
+  }
+  SAFEARRAY *sa = nullptr;
+  if (SUCCEEDED(tab->GetRuntimeId(&sa)) && sa) {
+    auto ids = safearray_ints(sa);
+    SafeArrayDestroy(sa);
+    return ids;
+  }
+  return {};
+}
+
 bool select_tab_element(IUIAutomationElement *tab) {
   ComPtr<IUIAutomationSelectionItemPattern> sel;
-  if (SUCCEEDED(tab->GetCachedPatternAs(UIA_SelectionItemPatternId,
-                                        IID_PPV_ARGS(&sel))) &&
-      sel && SUCCEEDED(sel->Select()))
-    return true;
   if (SUCCEEDED(tab->GetCurrentPatternAs(UIA_SelectionItemPatternId,
                                          IID_PPV_ARGS(&sel))) &&
-      sel && SUCCEEDED(sel->Select()))
-    return true;
+      sel) {
+    if (SUCCEEDED(sel->Select())) {
+      BOOL selected = FALSE;
+      if (SUCCEEDED(sel->get_CurrentIsSelected(&selected)) && selected)
+        return true;
+    }
+    ComPtr<IUIAutomationScrollItemPattern> scroll;
+    if (SUCCEEDED(tab->GetCurrentPatternAs(UIA_ScrollItemPatternId,
+                                           IID_PPV_ARGS(&scroll))) &&
+        scroll) {
+      scroll->ScrollIntoView();
+      if (SUCCEEDED(sel->Select())) {
+        BOOL selected = FALSE;
+        if (SUCCEEDED(sel->get_CurrentIsSelected(&selected)) && selected)
+          return true;
+      }
+    }
+  }
   ComPtr<IUIAutomationInvokePattern> inv;
-  if (SUCCEEDED(tab->GetCachedPatternAs(UIA_InvokePatternId,
-                                        IID_PPV_ARGS(&inv))) &&
-      inv && SUCCEEDED(inv->Invoke()))
-    return true;
   if (SUCCEEDED(tab->GetCurrentPatternAs(UIA_InvokePatternId,
                                          IID_PPV_ARGS(&inv))) &&
       inv && SUCCEEDED(inv->Invoke()))
     return true;
   ComPtr<IUIAutomationLegacyIAccessiblePattern> leg;
-  if (SUCCEEDED(tab->GetCachedPatternAs(UIA_LegacyIAccessiblePatternId,
-                                        IID_PPV_ARGS(&leg))) &&
-      leg && SUCCEEDED(leg->DoDefaultAction()))
-    return true;
   if (SUCCEEDED(tab->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId,
                                          IID_PPV_ARGS(&leg))) &&
       leg && SUCCEEDED(leg->DoDefaultAction()))
     return true;
   return false;
 }
-} // namespace
 
-extern "C" bool tb_focus_media_tab(const HWND *hwnds, const DWORD *pids,
-                                   size_t count, int source, bool playing,
-                                   PCWSTR title, PCWSTR artist,
-                                   PCWSTR album) noexcept try {
-  if (!hwnds || !pids || !count)
-    return false;
-  MtaScope mta;
-  if (FAILED(mta.hr) && mta.hr != RPC_E_CHANGED_MODE)
-    return false;
-  ComPtr<IUIAutomation> uia;
-  if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
-                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) ||
-      !uia)
-    return false;
+struct TabMatch {
+  int total_score = 0;
+  int live_score = 0;
+  HWND hwnd = nullptr;
+  DWORD pid = 0;
+  std::vector<int> runtime_id;
+  ComPtr<IUIAutomationElement> tab;
+};
 
+TabMatch find_best_browser_tab(IUIAutomation *uia, const HWND *hwnds,
+                               const DWORD *pids, size_t count, int source,
+                               bool playing, const std::wstring &title_low,
+                               const std::wstring &artist_low,
+                               const std::wstring &album_low,
+                               const RememberedTab &remembered) {
+  TabMatch best{};
   VARIANT v{};
   v.vt = VT_I4;
   v.lVal = UIA_TabItemControlTypeId;
@@ -746,28 +917,17 @@ extern "C" bool tb_focus_media_tab(const HWND *hwnds, const DWORD *pids,
   if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v,
                                           &tab_cond)) ||
       !tab_cond)
-    return false;
+    return best;
 
   ComPtr<IUIAutomationCacheRequest> cache;
   if (FAILED(uia->CreateCacheRequest(&cache)) || !cache)
-    return false;
+    return best;
   cache->put_TreeScope(TreeScope_Subtree);
   cache->AddProperty(UIA_NamePropertyId);
   cache->AddProperty(UIA_ControlTypePropertyId);
   cache->AddProperty(UIA_ClassNamePropertyId);
   cache->AddProperty(UIA_AutomationIdPropertyId);
-  cache->AddPattern(UIA_SelectionItemPatternId);
-  cache->AddPattern(UIA_InvokePatternId);
-  cache->AddPattern(UIA_LegacyIAccessiblePatternId);
-
-  const auto title_low = trim_ws(lower_str(title ? title : L""));
-  const auto artist_low = trim_ws(lower_str(artist ? artist : L""));
-  const auto album_low = trim_ws(lower_str(album ? album : L""));
-
-  int best_score = 0;
-  HWND best_hwnd = nullptr;
-  DWORD best_pid = 0;
-  ComPtr<IUIAutomationElement> best_tab;
+  cache->AddProperty(UIA_RuntimeIdPropertyId);
 
   for (size_t i = 0; i < count; ++i) {
     HWND h = hwnds[i];
@@ -786,6 +946,8 @@ extern "C" bool tb_focus_media_tab(const HWND *hwnds, const DWORD *pids,
     int len = 0;
     if (FAILED(tabs->get_Length(&len)) || len <= 0)
       continue;
+    const bool rem_win =
+        remembered.valid() && remembered.hwnd == h && remembered.pid == actual_pid;
     for (int t = 0; t < len; ++t) {
       ComPtr<IUIAutomationElement> tab;
       if (FAILED(tabs->GetElement(t, &tab)) || !tab)
@@ -796,39 +958,169 @@ extern "C" bool tb_focus_media_tab(const HWND *hwnds, const DWORD *pids,
       SysFreeString(name_b);
       if (name_low.empty())
         continue;
-      bool audio = tab_has_audio_button(tab.Get()) || tab_has_audio_text(name_low);
-      int score = score_browser_tab(name_low, audio, source, playing, title_low,
-                                    artist_low, album_low);
-      if (score > best_score) {
-        best_score = score;
-        best_hwnd = h;
-        best_pid = actual_pid;
-        best_tab = tab;
+      bool audio =
+          tab_has_audio_button(tab.Get()) || tab_has_audio_text(name_low);
+      int live = score_browser_tab(name_low, audio, source, playing, title_low,
+                                   artist_low, album_low);
+      std::vector<int> rid;
+      int total = live;
+      if (rem_win) {
+        rid = cached_runtime_id(tab.Get());
+        if (rid == remembered.runtime_id)
+          total += 220;
+      }
+      if (total > best.total_score) {
+        if (rid.empty())
+          rid = cached_runtime_id(tab.Get());
+        best.total_score = total;
+        best.live_score = live;
+        best.hwnd = h;
+        best.pid = actual_pid;
+        best.runtime_id = std::move(rid);
+        best.tab = tab;
       }
     }
   }
+  return best;
+}
 
-  const int threshold = playing ? 60 : 80;
-  if (!best_tab || best_score < threshold)
+const wchar_t *browser_exe_for_aumid(const std::wstring &low) {
+  if (low == L"msedge" || low.starts_with(L"msedge.") ||
+      low == L"microsoftedge" || low.starts_with(L"microsoftedge.") ||
+      low.starts_with(L"microsoft.microsoftedge"))
+    return L"msedge.exe";
+  if (low == L"chrome" || low.starts_with(L"chrome."))
+    return L"chrome.exe";
+  if (low.starts_with(L"brave"))
+    return L"brave.exe";
+  if (low.starts_with(L"firefox"))
+    return L"firefox.exe";
+  if (low.starts_with(L"opera"))
+    return L"opera.exe";
+  if (low.starts_with(L"vivaldi"))
+    return L"vivaldi.exe";
+  if (low.starts_with(L"arc"))
+    return L"arc.exe";
+  return nullptr;
+}
+
+std::atomic<bool> capture_busy{false};
+
+void schedule_browser_tab_capture(int source, std::wstring app_id,
+                                  std::wstring title, std::wstring artist,
+                                  std::wstring album) {
+  if (capture_busy.exchange(true))
+    return;
+  std::thread([source, app_id = std::move(app_id), title = std::move(title),
+               artist = std::move(artist), album = std::move(album)]() noexcept {
+    try {
+      Sleep(350);
+      auto target_exe = browser_exe_for_aumid(lower_str(app_id));
+      if (!target_exe) {
+        capture_busy.store(false);
+        return;
+      }
+      struct Collect {
+        const wchar_t *exe;
+        std::vector<HWND> hwnds;
+        std::vector<DWORD> pids;
+      } col{target_exe, {}, {}};
+      EnumWindows(
+          [](HWND h, LPARAM arg) -> BOOL {
+            if (!IsWindowVisible(h))
+              return TRUE;
+            auto &c = *reinterpret_cast<Collect *>(arg);
+            DWORD pid = 0;
+            if (!GetWindowThreadProcessId(h, &pid) || !pid)
+              return TRUE;
+            if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                          FALSE, pid)) {
+              wchar_t path[1024]{};
+              DWORD n = ARRAYSIZE(path);
+              bool ok = QueryFullProcessImageNameW(proc, 0, path, &n) != FALSE;
+              CloseHandle(proc);
+              if (ok) {
+                auto slash = wcsrchr(path, L'\\');
+                const wchar_t *base = slash ? slash + 1 : path;
+                if (!_wcsicmp(base, c.exe)) {
+                  c.hwnds.push_back(h);
+                  c.pids.push_back(pid);
+                }
+              }
+            }
+            return TRUE;
+          },
+          reinterpret_cast<LPARAM>(&col));
+      if (!col.hwnds.empty()) {
+        MtaScope mta;
+        ComPtr<IUIAutomation> uia;
+        if ((SUCCEEDED(mta.hr) || mta.hr == RPC_E_CHANGED_MODE) &&
+            SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
+                                       CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&uia))) &&
+            uia) {
+          RememberedTab none{};
+          auto match = find_best_browser_tab(
+              uia.Get(), col.hwnds.data(), col.pids.data(), col.hwnds.size(),
+              source, true, trim_ws(lower_str(title)),
+              trim_ws(lower_str(artist)), trim_ws(lower_str(album)), none);
+          if (match.tab && match.live_score >= 120 &&
+              !match.runtime_id.empty()) {
+            set_remembered_tab(
+                source,
+                RememberedTab{match.hwnd, match.pid, match.runtime_id});
+          }
+        }
+      }
+    } catch (...) {
+    }
+    capture_busy.store(false);
+  }).detach();
+}
+} // namespace
+
+extern "C" bool tb_focus_media_tab(const HWND *hwnds, const DWORD *pids,
+                                   size_t count, int source, bool playing,
+                                   PCWSTR title, PCWSTR artist,
+                                   PCWSTR album) noexcept try {
+  if (!hwnds || !pids || !count)
+    return false;
+  MtaScope mta;
+  if (FAILED(mta.hr) && mta.hr != RPC_E_CHANGED_MODE)
+    return false;
+  ComPtr<IUIAutomation> uia;
+  if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
+                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) ||
+      !uia)
     return false;
 
-  if (IsIconic(best_hwnd)) {
-    tb_action(best_hwnd, best_pid, 0);
-    select_tab_element(best_tab.Get());
-    ComPtr<IUIAutomationSelectionItemPattern> sel;
-    BOOL selected = FALSE;
-    if (SUCCEEDED(best_tab->GetCurrentPatternAs(UIA_SelectionItemPatternId,
-                                                IID_PPV_ARGS(&sel))) &&
-        sel) {
-      sel->get_CurrentIsSelected(&selected);
-    }
-    if (!selected) {
+  const auto title_low = trim_ws(lower_str(title ? title : L""));
+  const auto artist_low = trim_ws(lower_str(artist ? artist : L""));
+  const auto album_low = trim_ws(lower_str(album ? album : L""));
+  const auto remembered = get_remembered_tab(source);
+
+  auto best = find_best_browser_tab(uia.Get(), hwnds, pids, count, source,
+                                    playing, title_low, artist_low, album_low,
+                                    remembered);
+
+  const int threshold = playing ? 60 : 80;
+  if (!best.tab || best.total_score < threshold)
+    return false;
+
+  if (best.live_score >= 120 && !best.runtime_id.empty()) {
+    set_remembered_tab(source,
+                       RememberedTab{best.hwnd, best.pid, best.runtime_id});
+  }
+
+  if (IsIconic(best.hwnd)) {
+    tb_action(best.hwnd, best.pid, 0);
+    if (!select_tab_element(best.tab.Get())) {
       Sleep(60);
-      select_tab_element(best_tab.Get());
+      select_tab_element(best.tab.Get());
     }
   } else {
-    select_tab_element(best_tab.Get());
-    tb_action(best_hwnd, best_pid, 0);
+    select_tab_element(best.tab.Get());
+    tb_action(best.hwnd, best.pid, 0);
   }
   return true;
 } catch (...) {
