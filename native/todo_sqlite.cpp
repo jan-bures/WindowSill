@@ -98,3 +98,56 @@ try {
     return exec("COMMIT;");
 }
 catch (...) { return 0; }
+
+// Read-only lookup of the active OpenCode credential JSON without touching any
+// other table or launching an OpenCode server process.
+// Returns: 1 = credential found, 0 = no active credential, -1 = read/open error.
+extern "C" int fm_read_opencode_credential(PCWSTR path, BYTE *dest, DWORD cap,
+                                           DWORD *used) noexcept
+try {
+    if (!path || !*path || !dest || !cap || !used) return -1;
+    *used = 0;
+    Api api;
+    if (!api.resolve()) return -1;
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, nullptr, 0, nullptr, nullptr);
+    std::string utf8(n, '\0');
+    if (!n || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, utf8.data(), n, nullptr, nullptr))
+        return -1;
+    Db *db = nullptr;
+    int rc = api.open_v2(utf8.c_str(), &db, ReadOnly, nullptr);
+    std::unique_ptr<Db, decltype(api.close_v2)> connection(db, api.close_v2);
+    if (rc || !db) return -1;
+    if (api.busy_timeout(db, 1000) ||
+        api.exec(db, "PRAGMA query_only = ON;", nullptr, nullptr, nullptr) != 0)
+        return -1;
+    {
+        Statement *tbl_raw = nullptr;
+        rc = api.prepare_v2(
+            db,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential';",
+            -1, &tbl_raw, nullptr);
+        std::unique_ptr<Statement, decltype(api.finalize)> tbl(tbl_raw, api.finalize);
+        if (rc || !tbl) return -1;
+        rc = api.step(tbl.get());
+        if (rc == Done) return 0;
+        if (rc != Row) return -1;
+    }
+    Statement *raw = nullptr;
+    const char *sql =
+        "SELECT value FROM credential "
+        "WHERE integration_id = 'opencode' AND active = 1 "
+        "ORDER BY time_updated DESC LIMIT 1;";
+    rc = api.prepare_v2(db, sql, -1, &raw, nullptr);
+    std::unique_ptr<Statement, decltype(api.finalize)> stmt(raw, api.finalize);
+    if (rc || !stmt) return -1;
+    rc = api.step(stmt.get());
+    if (rc == Done) return 0;
+    if (rc != Row) return -1;
+    const auto *text = api.column_text(stmt.get(), 0);
+    int bytes = api.column_bytes(stmt.get(), 0);
+    if (!text || bytes <= 0 || static_cast<DWORD>(bytes) > cap) return -1;
+    memcpy(dest, text, static_cast<size_t>(bytes));
+    *used = static_cast<DWORD>(bytes);
+    return 1;
+}
+catch (...) { return -1; }

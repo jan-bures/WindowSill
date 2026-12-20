@@ -1,8 +1,8 @@
 //! Built-in local AI subscription usage and pacing engine.
 //!
 //! Queries installed provider CLIs directly with their existing logins (Claude,
-//! Codex, Antigravity, OpenCode Go, Grok Build) and Devin's pinned HTTPS status
-//! endpoint via WinHTTP (no redirects, 2 MiB cap). Raw CLI output, credentials,
+//! Codex, Antigravity, Grok Build) and HTTPS status endpoints via WinHTTP (no
+//! redirects, 2 MiB cap) for OpenCode Go and Devin. Raw CLI output, credentials,
 //! and account identifiers are never logged or persisted.
 
 use super::{Provider, Window, window_name};
@@ -26,6 +26,7 @@ use std::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const OPENCODE_DEFAULT_ORIGIN: &str = "https://opencode.ai";
 const DEVIN_API_ORIGIN: &str = "https://server.codeium.com";
 const DEVIN_STATUS_URL: &str =
     "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus";
@@ -1093,28 +1094,118 @@ fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
 }
 
 // ---------------------------------------------------------------------------
-// 4. OpenCode Go (`opencode api --standalone GET /api/experimental/usage/limits`)
+// 4. OpenCode Go (read-only SQLite credential + direct HTTPS GET /zen/go/v1/usage)
 // ---------------------------------------------------------------------------
 
+unsafe extern "C" {
+    fn fm_read_opencode_credential(path: *const u16, dest: *mut u8, cap: u32, used: *mut u32)
+        -> i32;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenCodeCredential {
+    token: String,
+    org_id: Option<String>,
+    origin: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenCodeCredResult {
+    Ready(OpenCodeCredential),
+    Expired,
+    Invalid,
+}
+
+fn opencode_origin(server: Option<&str>) -> Option<String> {
+    let raw = match server.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => return Some(OPENCODE_DEFAULT_ORIGIN.into()),
+    };
+    let rest = raw.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) if port == "443" => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(format!("https://{host}"))
+}
+
+fn parse_opencode_credential(value: &Value, now: i64) -> OpenCodeCredResult {
+    let Some(obj) = value.as_object() else {
+        return OpenCodeCredResult::Invalid;
+    };
+    let kind = obj.get("type").and_then(Value::as_str);
+    let token = match kind {
+        Some("oauth") => {
+            if let Some(expires_ms) = obj.get("expires").and_then(json_number)
+                && expires_ms <= (now as f64) * 1000.0
+            {
+                return OpenCodeCredResult::Expired;
+            }
+            obj.get("access").and_then(Value::as_str)
+        }
+        Some("key") | Some("api") => obj.get("key").and_then(Value::as_str),
+        None => obj
+            .get("access")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("key").and_then(Value::as_str)),
+        Some(_) => None,
+    };
+    let Some(token) = token.map(str::trim).filter(|t| {
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic())
+    }) else {
+        return OpenCodeCredResult::Invalid;
+    };
+    let meta = obj.get("metadata").and_then(Value::as_object);
+    let org_id = meta
+        .and_then(|m| m.get("orgID"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned);
+    let Some(origin) = opencode_origin(meta.and_then(|m| m.get("server")).and_then(Value::as_str))
+    else {
+        return OpenCodeCredResult::Invalid;
+    };
+    OpenCodeCredResult::Ready(OpenCodeCredential {
+        token: token.to_owned(),
+        org_id,
+        origin,
+    })
+}
+
+fn parse_opencode_reset(v: &Value) -> Option<i64> {
+    if let Some(s) = v.as_str() {
+        return parse_iso8601_utc(s);
+    }
+    let n = json_number(v)?;
+    if n <= 0.0 {
+        return None;
+    }
+    if n > 1e11 {
+        Some((n / 1000.0).round() as i64)
+    } else {
+        Some(n.round() as i64)
+    }
+}
+
 fn parse_opencode_go(result: &Value, now: i64) -> Option<RawProvider> {
-    let obj = result.as_object()?;
-    let data_val = obj.get("data")?;
-    if data_val.is_null() {
-        return Some(RawProvider::sign_in(
-            "OpenCode Go",
-            "Not signed in — run `opencode auth login`",
-        ));
-    }
-    let data = data_val.as_object()?;
-    let go_val = data.get("go");
-    if go_val.is_none_or(Value::is_null) {
-        return Some(RawProvider::issue(
-            "OpenCode Go",
-            "no plan",
-            "No active OpenCode Go subscription",
-        ));
-    }
-    let go = go_val?.as_object()?;
+    let usage = result.as_object()?.get("usage")?.as_object()?;
     let specs = [
         ("rolling", "5h"),
         ("weekly", "weekly"),
@@ -1122,80 +1213,143 @@ fn parse_opencode_go(result: &Value, now: i64) -> Option<RawProvider> {
     ];
     let mut windows = Vec::with_capacity(3);
     for (key, label) in specs {
-        let meter = go.get(key)?.as_object()?;
+        let meter = usage.get(key)?.as_object()?;
         let used = json_number(meter.get("percent")?)?;
-        let limited = meter.get("limited")?.as_bool()?;
-        let resets_ms = json_number(meter.get("resetsAt")?)?;
-        let reset_epoch = (resets_ms / 1000.0).round() as i64;
-        if !(0.0..=100.0).contains(&used) || reset_epoch <= now {
+        if !(0.0..=100.0).contains(&used) {
             return None;
         }
+        let limited = if let Some(status) = meter.get("status") {
+            status.as_str()? == "rate-limited"
+        } else {
+            meter.get("limited")?.as_bool()?
+        };
+        let reset_epoch = parse_opencode_reset(meter.get("resetsAt")?)?;
         windows.push(RawWindow {
             name: label.into(),
             used_exact: used,
-            reset_epoch: Some(reset_epoch),
+            reset_epoch: (reset_epoch > now).then_some(reset_epoch),
             exhausted: limited || used >= 100.0,
         });
     }
     Some(RawProvider::known("OpenCode Go", windows))
 }
 
-fn unwrap_opencode_cmd(path: PathBuf) -> PathBuf {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
-        && let Some(parent) = path.parent()
-    {
-        let direct = parent
-            .join("node_modules")
-            .join("@opencode")
-            .join("cli")
-            .join("bin")
-            .join("opencode.exe");
-        if direct.is_file() {
-            return direct;
-        }
+fn opencode_db_path_from(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(xdg.join("opencode").join("opencode.db"));
     }
-    path
+    Some(
+        home?
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("opencode.db"),
+    )
+}
+
+fn opencode_db_path(home: Option<&Path>) -> Option<PathBuf> {
+    let xdg = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    opencode_db_path_from(xdg.as_deref(), home)
+}
+
+fn read_opencode_credential_file(db_path: &Path) -> Result<Option<Value>, ()> {
+    let wide: Vec<u16> = db_path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut used = 0u32;
+    let rc = unsafe {
+        fm_read_opencode_credential(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut used)
+    };
+    match rc {
+        1 => {
+            buf.truncate(used as usize);
+            serde_json::from_slice::<Value>(&buf).map(Some).map_err(|_| ())
+        }
+        0 => Ok(None),
+        _ => Err(()),
+    }
 }
 
 fn opencode_executable(home: Option<&Path>) -> Option<PathBuf> {
     if let Some(exe) = find_on_path(&["opencode.exe", "opencode.cmd", "opencode"]) {
-        return Some(unwrap_opencode_cmd(exe));
+        return Some(exe);
     }
     let candidate = home?.join(".opencode").join("bin").join("opencode.exe");
     candidate.is_file().then_some(candidate)
 }
 
+fn opencode_usage_response(resp: Result<http::Response, http::Error>, now: i64) -> RawProvider {
+    match resp {
+        Ok(r) if r.status == 200 => serde_json::from_str::<Value>(&r.body)
+            .ok()
+            .and_then(|v| parse_opencode_go(&v, now))
+            .unwrap_or_else(|| {
+                RawProvider::unavailable("OpenCode Go", "OpenCode returned invalid usage data")
+            }),
+        Ok(r) if r.status == 401 => {
+            RawProvider::sign_in("OpenCode Go", "Login expired — run `opencode auth login`")
+        }
+        Ok(r) if r.status == 403 => {
+            RawProvider::issue("OpenCode Go", "no plan", "No active OpenCode Go subscription")
+        }
+        Ok(r) if matches!(r.status, 429 | 503) => {
+            RawProvider::unavailable("OpenCode Go", "OpenCode API rate limited — retry later")
+        }
+        _ => RawProvider::unavailable("OpenCode Go", "OpenCode usage request failed"),
+    }
+}
+
 fn opencode_go_usage(home: Option<&Path>, now: i64) -> RawProvider {
-    let Some(exe) = opencode_executable(home) else {
+    let Some(db_path) = opencode_db_path(home).filter(|p| p.is_file()) else {
+        if opencode_executable(home).is_some() {
+            return RawProvider::sign_in(
+                "OpenCode Go",
+                "Not signed in — run `opencode auth login`",
+            );
+        }
         return RawProvider::not_installed("OpenCode Go", "opencode");
     };
-    let cmd = build_command(
-        &exe,
-        &[
-            "api",
-            "--standalone",
-            "GET",
-            "/api/experimental/usage/limits",
-        ],
-    );
-    let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(25), None) else {
-        return RawProvider::unavailable("OpenCode Go", "OpenCode CLI timed out");
+    let cred_value = match read_opencode_credential_file(&db_path) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return RawProvider::sign_in(
+                "OpenCode Go",
+                "Not signed in — run `opencode auth login`",
+            );
+        }
+        Err(()) => {
+            return RawProvider::unavailable(
+                "OpenCode Go",
+                "OpenCode credentials could not be read",
+            );
+        }
     };
-    if code != 0 {
-        return RawProvider::unavailable(
-            "OpenCode Go",
-            "OpenCode usage request failed — check sign-in",
-        );
+    let cred = match parse_opencode_credential(&cred_value, now) {
+        OpenCodeCredResult::Ready(c) => c,
+        OpenCodeCredResult::Expired => {
+            return RawProvider::sign_in(
+                "OpenCode Go",
+                "Login expired — run `opencode auth login`",
+            );
+        }
+        OpenCodeCredResult::Invalid => {
+            return RawProvider::sign_in(
+                "OpenCode Go",
+                "Not signed in — run `opencode auth login`",
+            );
+        }
+    };
+    let url = format!("{}/zen/go/v1/usage", cred.origin);
+    let auth = format!("Bearer {}", cred.token);
+    let mut headers = vec![("Authorization", auth.as_str())];
+    if let Some(org_id) = cred.org_id.as_deref() {
+        headers.push(("x-opencode-org-id", org_id));
     }
-    serde_json::from_slice::<Value>(&stdout)
-        .ok()
-        .and_then(|v| parse_opencode_go(&v, now))
-        .unwrap_or_else(|| {
-            RawProvider::unavailable("OpenCode Go", "OpenCode returned invalid usage data")
-        })
+    opencode_usage_response(http::get_raw(&url, &headers), now)
 }
 
 // ---------------------------------------------------------------------------
@@ -1623,33 +1777,72 @@ Current week (Fable): 2.5% used · resets Nov 19, 10am (UTC)";
 
     #[test]
     fn parse_opencode_devin_and_grok() {
-        let now = 1_796_530_000;
+        let now = parse_iso8601_utc("2026-12-20T02:00:00Z").unwrap();
         let oc = json!({
-            "data": {
-                "go": {
-                    "rolling": { "percent": 5, "limited": false, "resetsAt": (now + 3600) * 1000 },
-                    "weekly": { "percent": 59, "limited": false, "resetsAt": (now + 86400) * 1000 },
-                    "monthly": { "percent": 100, "limited": true, "resetsAt": (now + 604800) * 1000 }
-                }
+            "usage": {
+                "rolling": { "status": "ok", "percent": 4, "resetsAt": "2026-12-20T03:23:20.000Z" },
+                "weekly": { "status": "ok", "percent": 63, "resetsAt": (now + 86400) * 1000 },
+                "monthly": { "status": "rate-limited", "percent": 100, "resetsAt": "2027-01-06T02:23:50.000Z" }
             }
         });
         let p = parse_opencode_go(&oc, now).unwrap();
         assert_eq!(p.windows.len(), 3);
-        assert!(p.windows[2].exhausted);
-        let oc_unauth = parse_opencode_go(&json!({"data": null}), now).unwrap();
-        assert_eq!(oc_unauth.status, "sign in");
-        assert!(oc_unauth.windows.is_empty());
-        assert!(
-            oc_unauth
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("opencode auth login")
+        assert_eq!(p.windows[0].name, "5h");
+        assert_eq!(p.windows[0].used_exact, 4.0);
+        assert_eq!(
+            p.windows[0].reset_epoch,
+            parse_iso8601_utc("2026-12-20T03:23:20.000Z")
         );
+        assert!(!p.windows[0].exhausted);
+        assert_eq!(p.windows[1].name, "weekly");
+        assert_eq!(p.windows[1].reset_epoch, Some(now + 86400));
+        assert_eq!(p.windows[2].name, "monthly");
+        assert!(p.windows[2].exhausted);
 
-        let oc_no_plan = parse_opencode_go(&json!({"data": {"go": null}}), now).unwrap();
-        assert_eq!(oc_no_plan.status, "no plan");
-        assert!(oc_no_plan.windows.is_empty());
+        let oc_rate_limited_under_100 = json!({
+            "usage": {
+                "rolling": { "status": "rate-limited", "percent": 92, "resetsAt": "2026-12-20T03:23:20.000Z" },
+                "weekly": { "status": "ok", "percent": 50, "resetsAt": "2026-12-21T00:00:00.000Z" },
+                "monthly": { "status": "ok", "percent": 30, "resetsAt": "2027-01-06T02:23:50.000Z" }
+            }
+        });
+        let limited = parse_opencode_go(&oc_rate_limited_under_100, now).unwrap();
+        assert!(limited.windows[0].exhausted);
+        assert!(!limited.windows[1].exhausted);
+
+        let oc_401 = opencode_usage_response(
+            Ok(http::Response {
+                status: 401,
+                retry: String::new(),
+                body: String::new(),
+            }),
+            now,
+        );
+        assert_eq!(oc_401.status, "sign in");
+        assert!(oc_401.windows.is_empty());
+        assert!(oc_401.reason.as_deref().unwrap().contains("opencode auth login"));
+
+        let oc_403 = opencode_usage_response(
+            Ok(http::Response {
+                status: 403,
+                retry: String::new(),
+                body: String::new(),
+            }),
+            now,
+        );
+        assert_eq!(oc_403.status, "no plan");
+        assert!(oc_403.windows.is_empty());
+
+        let oc_200 = opencode_usage_response(
+            Ok(http::Response {
+                status: 200,
+                retry: String::new(),
+                body: oc.to_string(),
+            }),
+            now,
+        );
+        assert_eq!(oc_200.status, "known");
+        assert_eq!(oc_200.windows.len(), 3);
 
         let (key, url) = parse_devin_toml(
             "# comment\nwindsurf_api_key = \"synthetic-key\"\napi_server_url = 'https://server.codeium.com/'\n[other]\nwindsurf_api_key = \"ignored\"\n",
@@ -1689,6 +1882,140 @@ Current week (Fable): 2.5% used · resets Nov 19, 10am (UTC)";
         assert_eq!(gp.name, "Grok Build");
         assert_eq!(gp.windows[0].name, "weekly");
         assert!((gp.windows[0].used_exact - 83.12).abs() < 1e-6);
+    }
+
+    #[test]
+    fn opencode_credentials_origin_path_and_readonly_sqlite() {
+        let now = 1_797_700_000;
+        assert_eq!(
+            opencode_origin(Some("https://opencode.ai/console")).as_deref(),
+            Some("https://opencode.ai")
+        );
+        assert_eq!(opencode_origin(None).as_deref(), Some("https://opencode.ai"));
+        assert_eq!(opencode_origin(Some("http://opencode.ai/console")), None);
+        assert_eq!(opencode_origin(Some("https://user@opencode.ai")), None);
+        assert_eq!(opencode_origin(Some("https://opencode.ai:8443/console")), None);
+
+        assert_eq!(
+            opencode_db_path_from(Some(Path::new(r"D:\xdg")), Some(Path::new(r"C:\Users\me"))),
+            Some(PathBuf::from(r"D:\xdg\opencode\opencode.db"))
+        );
+        assert_eq!(
+            opencode_db_path_from(None, Some(Path::new(r"C:\Users\me"))),
+            Some(PathBuf::from(r"C:\Users\me\.local\share\opencode\opencode.db"))
+        );
+
+        let oauth = json!({
+            "type": "oauth",
+            "access": "tok_oauth_live",
+            "expires": (now + 3600) * 1000,
+            "metadata": { "server": "https://opencode.ai/console", "orgID": "org_123" }
+        });
+        assert_eq!(
+            parse_opencode_credential(&oauth, now),
+            OpenCodeCredResult::Ready(OpenCodeCredential {
+                token: "tok_oauth_live".into(),
+                org_id: Some("org_123".into()),
+                origin: "https://opencode.ai".into(),
+            })
+        );
+
+        let expired = json!({
+            "type": "oauth",
+            "access": "tok_expired",
+            "expires": (now - 10) * 1000,
+            "metadata": { "server": "https://opencode.ai/console", "orgID": "org_123" }
+        });
+        assert_eq!(
+            parse_opencode_credential(&expired, now),
+            OpenCodeCredResult::Expired
+        );
+
+        let api_key = json!({
+            "type": "key",
+            "key": "sk_live_key",
+            "metadata": { "orgID": "org_key" }
+        });
+        assert_eq!(
+            parse_opencode_credential(&api_key, now),
+            OpenCodeCredResult::Ready(OpenCodeCredential {
+                token: "sk_live_key".into(),
+                org_id: Some("org_key".into()),
+                origin: "https://opencode.ai".into(),
+            })
+        );
+
+        // Verify read-only SQLite credential lookup against a real WAL-mode database.
+        #[link(name = "winsqlite3", kind = "raw-dylib")]
+        unsafe extern "C" {
+            fn sqlite3_open_v2(
+                filename: *const std::ffi::c_char,
+                db: *mut *mut std::ffi::c_void,
+                flags: i32,
+                vfs: *const std::ffi::c_char,
+            ) -> i32;
+            fn sqlite3_exec(
+                db: *mut std::ffi::c_void,
+                sql: *const std::ffi::c_char,
+                cb: *mut std::ffi::c_void,
+                arg: *mut std::ffi::c_void,
+                err: *mut *mut std::ffi::c_char,
+            ) -> i32;
+            fn sqlite3_close_v2(db: *mut std::ffi::c_void) -> i32;
+        }
+        let dir = env::temp_dir().join(format!("windowsill-opencode-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("opencode.db");
+        let c_path = std::ffi::CString::new(db_path.to_str().unwrap()).unwrap();
+        let mut db = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db, 6, std::ptr::null()) },
+            0
+        );
+        let setup_sql = std::ffi::CString::new(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE credential (
+               id TEXT PRIMARY KEY,
+               integration_id TEXT,
+               label TEXT NOT NULL,
+               value TEXT NOT NULL,
+               active INTEGER,
+               time_created INTEGER NOT NULL,
+               time_updated INTEGER NOT NULL
+             );
+             INSERT INTO credential VALUES ('other', 'anthropic', 'a', '{\"type\":\"key\",\"key\":\"nope\"}', 1, 1, 500);
+             INSERT INTO credential VALUES ('inactive', 'opencode', 'old', '{\"type\":\"key\",\"key\":\"old_tok\"}', 0, 1, 900);
+             INSERT INTO credential VALUES ('active', 'opencode', 'me', '{\"type\":\"oauth\",\"access\":\"tok_db\",\"expires\":9999999999999,\"metadata\":{\"server\":\"https://opencode.ai/console\",\"orgID\":\"org_db\"}}', 1, 1, 200);",
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                sqlite3_exec(
+                    db,
+                    setup_sql.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { sqlite3_close_v2(db) }, 0);
+
+        let loaded = read_opencode_credential_file(&db_path)
+            .expect("sqlite read should succeed")
+            .expect("active opencode row should be found");
+        assert_eq!(
+            parse_opencode_credential(&loaded, now),
+            OpenCodeCredResult::Ready(OpenCodeCredential {
+                token: "tok_db".into(),
+                org_id: Some("org_db".into()),
+                origin: "https://opencode.ai".into(),
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
