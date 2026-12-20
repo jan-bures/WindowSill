@@ -1965,6 +1965,38 @@ impl State {
                             score += 25;
                         }
                     }
+                    MediaSource::YouTube => {
+                        if aumid_low.contains(adapters::YOUTUBE_CRX) {
+                            score += 90;
+                        }
+                        if (w_title == "youtube"
+                            || w_title.contains(" - youtube")
+                            || w_title.starts_with("youtube "))
+                            && !w_title.contains("youtube music")
+                        {
+                            score += 80;
+                        }
+                        if let Some(bexe) = browser_exe
+                            && exe_name == bexe
+                            && !aumid_low.contains("_crx_")
+                        {
+                            score += 40;
+                        }
+                        if !title_low.is_empty() && w_title.contains(&title_low) {
+                            score += 25;
+                        }
+                    }
+                    MediaSource::Browser => {
+                        if let Some(bexe) = browser_exe
+                            && exe_name == bexe
+                            && !aumid_low.contains("_crx_")
+                        {
+                            score += 40;
+                        }
+                        if !title_low.is_empty() && w_title.contains(&title_low) {
+                            score += 50;
+                        }
+                    }
                 }
                 (score > 0).then_some((score, exe_name, aumid_low, w.clone()))
             })
@@ -2008,6 +2040,8 @@ impl State {
                 let source_code = match source {
                     MediaSource::Spotify => 1,
                     MediaSource::YouTubeMusic => 2,
+                    MediaSource::YouTube => 3,
+                    MediaSource::Browser => 4,
                 };
                 let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
                 let artist_w: Vec<u16> = artist.encode_utf16().chain([0]).collect();
@@ -2047,13 +2081,15 @@ impl State {
             return;
         }
         let provider = match source {
-            MediaSource::Spotify => "Spotify",
-            MediaSource::YouTubeMusic => "YouTubeMusic",
+            MediaSource::Spotify => Some("Spotify"),
+            MediaSource::YouTubeMusic => Some("YouTubeMusic"),
+            MediaSource::YouTube | MediaSource::Browser => None,
         };
-        if let Some(app) = self
-            .apps
-            .iter()
-            .find(|a| adapters::supports(&a.source, provider))
+        if let Some(provider) = provider
+            && let Some(app) = self
+                .apps
+                .iter()
+                .find(|a| adapters::supports(&a.source, provider))
             && let Some(w) = &self.workers
         {
             let _ = w.launch.send(Target::App(app.source.clone()));
@@ -2064,6 +2100,8 @@ impl State {
             });
         } else if source == MediaSource::YouTubeMusic {
             let _ = adapters::http::open("https://music.youtube.com");
+        } else if source == MediaSource::YouTube {
+            let _ = adapters::http::open("https://www.youtube.com");
         }
     }
     pub fn new_instance(&mut self, g: &Group) {

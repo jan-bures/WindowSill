@@ -59,6 +59,8 @@ impl Session {
         match self.source {
             MediaSource::Spotify => self.identity == SPOTIFY,
             MediaSource::YouTubeMusic => self.identity == "YouTubeMusic",
+            MediaSource::YouTube => self.identity == "YouTube",
+            MediaSource::Browser => self.identity == "Browser",
         }
     }
     fn allows(&self, action: TileAction) -> bool {
@@ -109,6 +111,8 @@ impl MediaBackend for Native {
         let (source, identity) = match r.source {
             1 => (MediaSource::Spotify, SPOTIFY.into()),
             2 => (MediaSource::YouTubeMusic, "YouTubeMusic".into()),
+            3 => (MediaSource::YouTube, "YouTube".into()),
+            4 => (MediaSource::Browser, "Browser".into()),
             _ => return Ok(None),
         };
         Ok(Some(Session {
@@ -530,6 +534,25 @@ impl Fake {
             switch: false,
         }
     }
+    #[cfg(test)]
+    pub fn playing_youtube(art: Pixels) -> Self {
+        Self {
+            session: Some(Session {
+                source: MediaSource::YouTube,
+                source_app: "MSEdge".into(),
+                identity: "YouTube".into(),
+                playing: true,
+                flags: 31,
+                title: "Starship - Don't Panic".into(),
+                artist: "SpaceX".into(),
+                album: String::new(),
+                position_ms: 15000,
+                duration_ms: 180000,
+                art: Some(art),
+            }),
+            switch: false,
+        }
+    }
 }
 impl MediaBackend for Fake {
     fn changes(&mut self) -> i32 {
@@ -613,6 +636,30 @@ mod tests {
                 can_seek: true,
                 position_ms: 120000,
                 duration_ms: 240000,
+                ..
+            }
+        ));
+
+        let mut video = Fake::playing_youtube(Pixels::default());
+        assert!(dispatch(&mut video, SpotifySeek(0.5)));
+        let vv = read(
+            &mut video,
+            2,
+            TileSnapshot::empty(
+                &AdapterBinding::NowPlaying("now".into()),
+                1,
+                Status::Inactive,
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            vv.payload,
+            LivePayload::Spotify {
+                source: MediaSource::YouTube,
+                playing: true,
+                can_seek: true,
+                position_ms: 90000,
+                duration_ms: 180000,
                 ..
             }
         ));

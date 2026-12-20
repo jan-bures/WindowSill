@@ -46,6 +46,7 @@ pub fn supports(entry: &Entry, provider: &str) -> bool {
     }
 }
 pub const YOUTUBE_MUSIC_CRX: &str = "cinhimbnkkaeohfgghhklpknlkffjgod";
+pub const YOUTUBE_CRX: &str = "agimnkijcaahngcdmfeangaknmldooml";
 
 fn is_youtube_music_entry(entry: &Entry) -> bool {
     let id = entry.identity.to_ascii_lowercase();
@@ -198,12 +199,46 @@ pub enum MediaSource {
     #[default]
     Spotify,
     YouTubeMusic,
+    YouTube,
+    Browser,
 }
 impl MediaSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Spotify => "Spotify",
             Self::YouTubeMusic => "YouTube Music",
+            Self::YouTube => "YouTube",
+            Self::Browser => "Browser",
+        }
+    }
+    pub fn display_label(self, source_app: &str) -> &'static str {
+        match self {
+            Self::Browser => {
+                let low = source_app.trim().to_ascii_lowercase();
+                if low == "msedge"
+                    || low.starts_with("msedge.")
+                    || low == "microsoftedge"
+                    || low.starts_with("microsoftedge.")
+                    || low.starts_with("microsoft.microsoftedge")
+                {
+                    "Microsoft Edge"
+                } else if low == "chrome" || low.starts_with("chrome.") {
+                    "Chrome"
+                } else if low.starts_with("brave") {
+                    "Brave"
+                } else if low.starts_with("firefox") {
+                    "Firefox"
+                } else if low.starts_with("opera") {
+                    "Opera"
+                } else if low.starts_with("vivaldi") {
+                    "Vivaldi"
+                } else if low.starts_with("arc") {
+                    "Arc"
+                } else {
+                    "Browser"
+                }
+            }
+            _ => self.label(),
         }
     }
 }
@@ -1292,5 +1327,21 @@ mod capability_tests {
                 assert_eq!(restart.layout(id).unwrap().size, size);
             }
         }
+    }
+    #[test]
+    fn media_source_display_labels_distinguish_youtube_and_browsers() {
+        assert_eq!(MediaSource::Spotify.display_label(SPOTIFY), "Spotify");
+        assert_eq!(
+            MediaSource::YouTubeMusic.display_label("MSEdge"),
+            "YouTube Music"
+        );
+        assert_eq!(MediaSource::YouTube.display_label("MSEdge"), "YouTube");
+        assert_eq!(
+            MediaSource::Browser.display_label("MSEdge"),
+            "Microsoft Edge"
+        );
+        assert_eq!(MediaSource::Browser.display_label("Chrome"), "Chrome");
+        assert_eq!(MediaSource::Browser.display_label("Firefox"), "Firefox");
+        assert_eq!(MediaSource::Browser.display_label("Unknown"), "Browser");
     }
 }

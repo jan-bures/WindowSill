@@ -32,6 +32,7 @@ using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
 constexpr auto spotify_aumid = L"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
 constexpr auto ytm_crx = L"_crx_cinhimbnkkaeohfgghhklpknlkffjgod";
+constexpr auto yt_crx = L"_crx_agimnkijcaahngcdmfeangaknmldooml";
 
 std::wstring lower_str(std::wstring s) {
   for (auto &ch : s) {
@@ -45,9 +46,35 @@ std::wstring lower_str(std::wstring s) {
   return s;
 }
 
+std::wstring trim_ws(std::wstring s) {
+  auto is_trim = [](wchar_t ch) {
+    return std::iswspace(ch) || ch == 0x2060 || ch == 0xFEFF || ch == 0x200B;
+  };
+  while (!s.empty() && is_trim(s.front()))
+    s.erase(s.begin());
+  while (!s.empty() && is_trim(s.back()))
+    s.pop_back();
+  return s;
+}
+
+std::wstring clean_tab_title(const std::wstring &low) {
+  auto pos = low.find(L" \u2013");
+  if (pos == std::wstring::npos)
+    pos = low.find(L"\u2013\u2060");
+  if (pos != std::wstring::npos)
+    return trim_ws(low.substr(0, pos));
+  return trim_ws(low);
+}
+
 void schedule_browser_tab_capture(int source, std::wstring app_id,
                                   std::wstring title, std::wstring artist,
                                   std::wstring album);
+
+int classify_browser_media(const std::wstring &app_low, bool playing,
+                           const std::wstring &title_low,
+                           const std::wstring &artist_low,
+                           const std::wstring &album_low, bool has_album,
+                           int prev_source);
 
 bool contains_ci(const std::wstring &haystack, const wchar_t *needle) {
   return haystack.find(needle) != std::wstring::npos;
@@ -67,6 +94,10 @@ bool is_ytm_app_aumid(const std::wstring &low) {
          contains_ci(low, L"pear-desktop");
 }
 
+bool is_youtube_app_aumid(const std::wstring &low) {
+  return contains_ci(low, yt_crx);
+}
+
 bool is_browser_aumid(const std::wstring &low) {
   return low == L"msedge" || low.starts_with(L"msedge.") ||
          low == L"microsoftedge" || low.starts_with(L"microsoftedge.") ||
@@ -76,39 +107,69 @@ bool is_browser_aumid(const std::wstring &low) {
          low.starts_with(L"vivaldi") || low.starts_with(L"arc");
 }
 
-struct WindowTitleScan {
-  bool has_ytm = false;
-  bool foreground_plain_youtube = false;
-};
+bool is_ytm_title(const std::wstring &low) {
+  return contains_ci(low, L"youtube music");
+}
 
-WindowTitleScan scan_browser_titles() {
-  WindowTitleScan scan{};
-  HWND fg = GetForegroundWindow();
-  EnumWindows(
-      [](HWND h, LPARAM arg) -> BOOL {
-        if (!IsWindowVisible(h))
-          return TRUE;
-        wchar_t title[512]{};
-        int len = GetWindowTextW(h, title, ARRAYSIZE(title));
-        if (len <= 0)
-          return TRUE;
-        auto low = lower_str(std::wstring(title, len));
-        if (contains_ci(low, L"youtube music")) {
-          reinterpret_cast<WindowTitleScan *>(arg)->has_ytm = true;
-        }
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&scan));
-  if (fg) {
-    wchar_t title[512]{};
-    int len = GetWindowTextW(fg, title, ARRAYSIZE(title));
-    if (len > 0) {
-      auto low = lower_str(std::wstring(title, len));
-      if (contains_ci(low, L" - youtube") && !contains_ci(low, L"youtube music"))
-        scan.foreground_plain_youtube = true;
+std::wstring strip_notification_count(const std::wstring &s) {
+  if (s.size() >= 4 && s[0] == L'(') {
+    size_t i = 1;
+    while (i < s.size() && s[i] >= L'0' && s[i] <= L'9')
+      ++i;
+    if (i > 1 && i < s.size() && s[i] == L')')
+      return trim_ws(s.substr(i + 1));
+  }
+  return s;
+}
+
+bool is_youtube_boundary(const std::wstring &s, size_t after) {
+  if (after >= s.size())
+    return true;
+  wchar_t ch = s[after];
+  if (std::iswspace(ch) || ch == L'-' || ch == 0x2013 || ch == L'|' ||
+      ch == 0x200B || ch == 0x2060)
+    return true;
+  return false;
+}
+
+bool is_plain_youtube_title(const std::wstring &low) {
+  if (is_ytm_title(low))
+    return false;
+  auto clean = strip_notification_count(clean_tab_title(low));
+  if (clean == L"youtube")
+    return true;
+  static constexpr const wchar_t *prefixes[] = {
+      L"youtube - ", L"youtube | ", L"youtube \u2013 ", L"youtube and ",
+      L"youtube a "};
+  for (auto *p : prefixes) {
+    if (clean.starts_with(p))
+      return true;
+  }
+  static constexpr const wchar_t *markers[] = {L" - youtube", L" | youtube",
+                                               L"| youtube"};
+  for (auto *m : markers) {
+    size_t mlen = wcslen(m);
+    size_t pos = low.find(m);
+    while (pos != std::wstring::npos) {
+      if (is_youtube_boundary(low, pos + mlen))
+        return true;
+      pos = low.find(m, pos + mlen);
     }
   }
-  return scan;
+  return false;
+}
+
+bool is_other_music_site_title(const std::wstring &low) {
+  static constexpr const wchar_t *sites[] = {
+      L"spotify",  L"soundcloud", L"apple music", L"bandcamp",
+      L"tidal",    L"deezer",     L"plex",        L"pandora",
+      L"twitch",   L"vimeo",      L"netflix",     L"prime video",
+      L"disney+"};
+  for (auto *s : sites) {
+    if (contains_ci(low, s))
+      return true;
+  }
+  return false;
 }
 
 struct Apartment {
@@ -132,10 +193,12 @@ struct Reading {
 struct Feed {
   Apartment apartment;
   Manager manager = wait(Manager::RequestAsync());
-  int filter = 1; // 0 = Any (Spotify/YTM), 1 = Spotify, 2 = YouTube Music
+  int filter = 1; // 0 = Any, 1 = Spotify, 2 = YouTube Music
   Session session{nullptr};
-  int session_source = 0; // 1 = Spotify, 2 = YouTube Music
-  Session sticky_ytm{nullptr};
+  int session_source = 0; // 1 = Spotify, 2 = YouTube Music, 3 = YouTube, 4 = Browser
+  Session sticky_session{nullptr};
+  std::wstring sticky_title, sticky_artist;
+  int sticky_source = 0;
   std::wstring last_title, last_artist, last_album, last_app_id;
   bool tab_captured = false;
   std::shared_ptr<std::atomic<int>> events =
@@ -157,50 +220,55 @@ struct Feed {
     current_changed =
         manager.CurrentSessionChanged(winrt::auto_revoke, notify(2));
   }
-  int classify(Session const &candidate, const WindowTitleScan &scan,
-               bool inspect_browser) {
+  int classify(Session const &candidate, bool inspect_browser) {
     auto raw = candidate.SourceAppUserModelId();
     auto low = lower_str(std::wstring(raw.c_str(), raw.size()));
     if (is_spotify_aumid(low))
       return 1;
     if (is_ytm_app_aumid(low))
       return 2;
+    if (is_youtube_app_aumid(low))
+      return 3;
     if (!is_browser_aumid(low))
       return 0;
     if (filter == 1)
       return 0;
     if (!inspect_browser)
-      return (sticky_ytm && sticky_ytm == candidate) ? 2 : 0;
-    bool matched = false;
+      return (sticky_session && sticky_session == candidate) ? sticky_source
+                                                             : 0;
+    auto info = candidate.GetPlaybackInfo();
+    bool playing = info && info.PlaybackStatus() == Status::Playing;
+    std::wstring title_low, artist_low, album_low;
     bool has_album = false;
     try {
       auto props = wait(candidate.TryGetMediaPropertiesAsync());
-      if (props) {
-        has_album = !props.AlbumTitle().empty() || !props.AlbumArtist().empty();
-        bool is_music_type = false;
-        if (auto pt = props.PlaybackType())
-          is_music_type = pt.Value() == MediaPlaybackType::Music;
-        // YouTube Music populates AlbumTitle / AlbumArtist (or Music playback
-        // type), whereas ordinary YouTube videos leave album metadata empty.
-        if (has_album || is_music_type)
-          matched = true;
-        else if (scan.has_ytm && !props.Title().empty())
-          matched = true;
-      }
-    } catch (...) {
-    }
-    if (matched) {
-      sticky_ytm = candidate;
-      return 2;
-    }
-    if (sticky_ytm && sticky_ytm == candidate) {
-      if (scan.foreground_plain_youtube && !has_album) {
-        sticky_ytm = nullptr;
+      if (!props)
         return 0;
-      }
-      return 2;
+      auto t = props.Title();
+      if (t.empty())
+        return 0;
+      auto ar = props.Artist();
+      auto al = props.AlbumTitle();
+      auto aa = props.AlbumArtist();
+      has_album = !al.empty() || !aa.empty();
+      title_low = trim_ws(lower_str(std::wstring(t.c_str(), t.size())));
+      artist_low = trim_ws(lower_str(std::wstring(ar.c_str(), ar.size())));
+      album_low = trim_ws(lower_str(std::wstring(al.c_str(), al.size())));
+    } catch (...) {
+      return 0;
     }
-    return 0;
+    bool same_sticky = sticky_session && sticky_session == candidate &&
+                       sticky_title == title_low && sticky_artist == artist_low;
+    int prev_source = same_sticky ? sticky_source : 0;
+    int src = classify_browser_media(low, playing, title_low, artist_low,
+                                     album_low, has_album, prev_source);
+    if (src != 0) {
+      sticky_session = candidate;
+      sticky_title = std::move(title_low);
+      sticky_artist = std::move(artist_low);
+      sticky_source = src;
+    }
+    return src;
   }
   bool accepts(int src) const {
     if (src == 0)
@@ -213,22 +281,19 @@ struct Feed {
       current = manager.GetCurrentSession();
     } catch (...) {
     }
-    WindowTitleScan scan{};
-    if (inspect_browser && filter != 1)
-      scan = scan_browser_titles();
     int best_score = -1;
     Session best{nullptr};
     int best_source = 0;
     bool ambiguous = false;
     for (auto const &candidate : manager.GetSessions()) {
-      int src = classify(candidate, scan, inspect_browser);
-      if (!accepts(src))
-        continue;
       auto info = candidate.GetPlaybackInfo();
       if (!info)
         continue;
       auto state = info.PlaybackStatus();
       if (state != Status::Playing && state != Status::Paused)
+        continue;
+      int src = classify(candidate, inspect_browser);
+      if (!accepts(src))
         continue;
       auto raw = candidate.SourceAppUserModelId();
       auto low = lower_str(std::wstring(raw.c_str(), raw.size()));
@@ -261,7 +326,7 @@ struct Feed {
           return is_spotify_aumid(low);
         if (filter == 2)
           return is_ytm_app_aumid(low) ||
-                 (is_browser_aumid(low) && sticky_ytm && sticky_ytm == session);
+                 (is_browser_aumid(low) && session_source == 2);
       }
     }
     return false;
@@ -602,26 +667,6 @@ struct MtaScope {
   }
 };
 
-std::wstring trim_ws(std::wstring s) {
-  auto is_trim = [](wchar_t ch) {
-    return std::iswspace(ch) || ch == 0x2060 || ch == 0xFEFF;
-  };
-  while (!s.empty() && is_trim(s.front()))
-    s.erase(s.begin());
-  while (!s.empty() && is_trim(s.back()))
-    s.pop_back();
-  return s;
-}
-
-std::wstring clean_tab_title(const std::wstring &low) {
-  auto pos = low.find(L" \u2013");
-  if (pos == std::wstring::npos)
-    pos = low.find(L"\u2013\u2060");
-  if (pos != std::wstring::npos)
-    return trim_ws(low.substr(0, pos));
-  return trim_ws(low);
-}
-
 std::wstring bstr_lower(BSTR b) {
   if (!b)
     return {};
@@ -702,10 +747,15 @@ int score_browser_tab(const std::wstring &name_low, bool has_audio, int source,
   int score = 0;
   auto clean = clean_tab_title(name_low);
   if (source == 2) {
-    if (contains_ci(name_low, L"youtube music")) {
+    if (is_ytm_title(name_low)) {
       score += 140;
-    } else if (contains_ci(name_low, L" - youtube") ||
-               contains_ci(name_low, L"| youtube")) {
+    } else if (is_plain_youtube_title(name_low)) {
+      score -= 80;
+    }
+  } else if (source == 3) {
+    if (is_plain_youtube_title(name_low)) {
+      score += 140;
+    } else if (is_ytm_title(name_low)) {
       score -= 80;
     }
   } else if (source == 1) {
@@ -746,8 +796,8 @@ struct RememberedTab {
 };
 
 std::mutex remembered_mu;
-RememberedTab remembered_tabs[3]; // index 1 = Spotify, 2 = YouTube Music
-bool remembered_loaded[3]{};
+RememberedTab remembered_tabs[5]; // 1 = Spotify, 2 = YTM, 3 = YouTube, 4 = Browser
+bool remembered_loaded[5]{};
 
 std::wstring remembered_tab_path(int source) {
   wchar_t base[MAX_PATH]{};
@@ -760,7 +810,7 @@ std::wstring remembered_tab_path(int source) {
 }
 
 RememberedTab get_remembered_tab(int source) {
-  if (source != 1 && source != 2)
+  if (source < 1 || source > 4)
     return {};
   std::lock_guard lock(remembered_mu);
   if (!remembered_loaded[source]) {
@@ -793,7 +843,7 @@ RememberedTab get_remembered_tab(int source) {
 }
 
 void set_remembered_tab(int source, const RememberedTab &tab) {
-  if ((source != 1 && source != 2) || !tab.valid())
+  if (source < 1 || source > 4 || !tab.valid())
     return;
   {
     std::lock_guard lock(remembered_mu);
@@ -1004,6 +1054,204 @@ const wchar_t *browser_exe_for_aumid(const std::wstring &low) {
   return nullptr;
 }
 
+struct BrowserWindow {
+  HWND hwnd = nullptr;
+  DWORD pid = 0;
+  std::wstring title_low;
+  bool is_foreground = false;
+};
+
+std::vector<BrowserWindow> collect_browser_windows(const wchar_t *target_exe) {
+  std::vector<BrowserWindow> out;
+  if (!target_exe)
+    return out;
+  struct Collect {
+    const wchar_t *exe;
+    HWND fg;
+    std::vector<BrowserWindow> *out;
+  } col{target_exe, GetForegroundWindow(), &out};
+  EnumWindows(
+      [](HWND h, LPARAM arg) -> BOOL {
+        if (!IsWindowVisible(h))
+          return TRUE;
+        auto &c = *reinterpret_cast<Collect *>(arg);
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(h, &pid) || !pid)
+          return TRUE;
+        if (HANDLE proc =
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+          wchar_t path[1024]{};
+          DWORD n = ARRAYSIZE(path);
+          bool ok = QueryFullProcessImageNameW(proc, 0, path, &n) != FALSE;
+          CloseHandle(proc);
+          if (ok) {
+            auto slash = wcsrchr(path, L'\\');
+            const wchar_t *base = slash ? slash + 1 : path;
+            if (!_wcsicmp(base, c.exe)) {
+              wchar_t title[512]{};
+              int len = GetWindowTextW(h, title, ARRAYSIZE(title));
+              std::wstring low =
+                  len > 0 ? lower_str(std::wstring(title, len)) : L"";
+              c.out->push_back(
+                  BrowserWindow{h, pid, std::move(low), h == c.fg});
+            }
+          }
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&col));
+  return out;
+}
+
+int classify_browser_media(const std::wstring &app_low, bool playing,
+                           const std::wstring &title_low,
+                           const std::wstring &artist_low,
+                           const std::wstring &album_low, bool has_album,
+                           int prev_source) {
+  auto target_exe = browser_exe_for_aumid(app_low);
+  auto windows = collect_browser_windows(target_exe);
+  const auto rem_ytm = get_remembered_tab(2);
+
+  // 1. Inspect browser TabItems via UIA to identify the actual owning tab.
+  if (!windows.empty()) {
+    ComPtr<IUIAutomation> uia;
+    if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
+                                   CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&uia))) &&
+        uia) {
+      VARIANT v{};
+      v.vt = VT_I4;
+      v.lVal = UIA_TabItemControlTypeId;
+      ComPtr<IUIAutomationCondition> tab_cond;
+      ComPtr<IUIAutomationCacheRequest> cache;
+      if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v,
+                                                 &tab_cond)) &&
+          tab_cond && SUCCEEDED(uia->CreateCacheRequest(&cache)) && cache) {
+        cache->put_TreeScope(TreeScope_Subtree);
+        cache->AddProperty(UIA_NamePropertyId);
+        cache->AddProperty(UIA_ControlTypePropertyId);
+        cache->AddProperty(UIA_ClassNamePropertyId);
+        cache->AddProperty(UIA_AutomationIdPropertyId);
+        cache->AddProperty(UIA_RuntimeIdPropertyId);
+
+        int best_score = 0;
+        std::wstring best_name;
+        bool best_audio = false;
+        bool best_ytm = false;
+        bool best_yt = false;
+        bool best_rem_ytm = false;
+
+        for (auto const &w : windows) {
+          ComPtr<IUIAutomationElement> win;
+          if (FAILED(uia->ElementFromHandle(w.hwnd, &win)) || !win)
+            continue;
+          ComPtr<IUIAutomationElementArray> tabs;
+          if (FAILED(win->FindAllBuildCache(
+                  TreeScope_Descendants, tab_cond.Get(), cache.Get(), &tabs)) ||
+              !tabs)
+            continue;
+          int len = 0;
+          if (FAILED(tabs->get_Length(&len)) || len <= 0)
+            continue;
+          const bool rem_win =
+              rem_ytm.valid() && rem_ytm.hwnd == w.hwnd && rem_ytm.pid == w.pid;
+          for (int t = 0; t < len; ++t) {
+            ComPtr<IUIAutomationElement> tab;
+            if (FAILED(tabs->GetElement(t, &tab)) || !tab)
+              continue;
+            BSTR name_b = nullptr;
+            tab->get_CachedName(&name_b);
+            auto name_low = bstr_lower(name_b);
+            SysFreeString(name_b);
+            if (name_low.empty())
+              continue;
+            bool audio =
+                tab_has_audio_button(tab.Get()) || tab_has_audio_text(name_low);
+            bool ytm = is_ytm_title(name_low);
+            bool yt = is_plain_youtube_title(name_low);
+            bool is_rem = false;
+            if (rem_win && !yt) {
+              auto rid = cached_runtime_id(tab.Get());
+              is_rem = (rid == rem_ytm.runtime_id);
+            }
+            int score = 0;
+            if (title_low.size() >= 3 &&
+                contains_ci(name_low, title_low.c_str()))
+              score += 120;
+            if (audio)
+              score += playing ? 100 : 30;
+            if (album_low.size() >= 3 &&
+                contains_ci(name_low, album_low.c_str()))
+              score += 70;
+            if (artist_low.size() >= 3 &&
+                contains_ci(name_low, artist_low.c_str()))
+              score += 40;
+            if (is_rem)
+              score += 50;
+            if (score > best_score) {
+              best_score = score;
+              best_name = std::move(name_low);
+              best_audio = audio;
+              best_ytm = ytm;
+              best_yt = yt;
+              best_rem_ytm = is_rem;
+            }
+          }
+        }
+        if (best_score >= 70) {
+          if (best_ytm)
+            return 2;
+          if (best_yt)
+            return 3;
+          if (best_rem_ytm &&
+              (playing ? best_audio : (has_album || prev_source == 2)))
+            return 2;
+          if (has_album && !is_other_music_site_title(best_name))
+            return 2;
+          if (prev_source == 2 || prev_source == 3)
+            return prev_source;
+          return 4;
+        }
+      }
+    }
+  }
+
+  // 2. Fallback when no tabs were visible (e.g. fullscreen browser video).
+  for (auto const &w : windows) {
+    if (title_low.size() >= 3 && contains_ci(w.title_low, title_low.c_str())) {
+      if (is_ytm_title(w.title_low))
+        return 2;
+      if (is_plain_youtube_title(w.title_low))
+        return 3;
+    }
+  }
+  for (auto const &w : windows) {
+    if (w.is_foreground) {
+      if (is_ytm_title(w.title_low))
+        return 2;
+      if (is_plain_youtube_title(w.title_low))
+        return 3;
+    }
+  }
+  if (prev_source == 2 || prev_source == 3)
+    return prev_source;
+  bool any_ytm = false;
+  bool any_yt = false;
+  for (auto const &w : windows) {
+    if (is_ytm_title(w.title_low))
+      any_ytm = true;
+    else if (is_plain_youtube_title(w.title_low))
+      any_yt = true;
+  }
+  if (any_ytm && !any_yt)
+    return 2;
+  if (any_yt && !any_ytm)
+    return 3;
+  if (has_album)
+    return 2;
+  return 4;
+}
+
 std::atomic<bool> capture_busy{false};
 
 void schedule_browser_tab_capture(int source, std::wstring app_id,
@@ -1016,42 +1264,16 @@ void schedule_browser_tab_capture(int source, std::wstring app_id,
     try {
       Sleep(350);
       auto target_exe = browser_exe_for_aumid(lower_str(app_id));
-      if (!target_exe) {
-        capture_busy.store(false);
-        return;
-      }
-      struct Collect {
-        const wchar_t *exe;
+      auto windows = collect_browser_windows(target_exe);
+      if (!windows.empty()) {
         std::vector<HWND> hwnds;
         std::vector<DWORD> pids;
-      } col{target_exe, {}, {}};
-      EnumWindows(
-          [](HWND h, LPARAM arg) -> BOOL {
-            if (!IsWindowVisible(h))
-              return TRUE;
-            auto &c = *reinterpret_cast<Collect *>(arg);
-            DWORD pid = 0;
-            if (!GetWindowThreadProcessId(h, &pid) || !pid)
-              return TRUE;
-            if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
-                                          FALSE, pid)) {
-              wchar_t path[1024]{};
-              DWORD n = ARRAYSIZE(path);
-              bool ok = QueryFullProcessImageNameW(proc, 0, path, &n) != FALSE;
-              CloseHandle(proc);
-              if (ok) {
-                auto slash = wcsrchr(path, L'\\');
-                const wchar_t *base = slash ? slash + 1 : path;
-                if (!_wcsicmp(base, c.exe)) {
-                  c.hwnds.push_back(h);
-                  c.pids.push_back(pid);
-                }
-              }
-            }
-            return TRUE;
-          },
-          reinterpret_cast<LPARAM>(&col));
-      if (!col.hwnds.empty()) {
+        hwnds.reserve(windows.size());
+        pids.reserve(windows.size());
+        for (auto const &w : windows) {
+          hwnds.push_back(w.hwnd);
+          pids.push_back(w.pid);
+        }
         MtaScope mta;
         ComPtr<IUIAutomation> uia;
         if ((SUCCEEDED(mta.hr) || mta.hr == RPC_E_CHANGED_MODE) &&
@@ -1061,9 +1283,9 @@ void schedule_browser_tab_capture(int source, std::wstring app_id,
             uia) {
           RememberedTab none{};
           auto match = find_best_browser_tab(
-              uia.Get(), col.hwnds.data(), col.pids.data(), col.hwnds.size(),
-              source, true, trim_ws(lower_str(title)),
-              trim_ws(lower_str(artist)), trim_ws(lower_str(album)), none);
+              uia.Get(), hwnds.data(), pids.data(), hwnds.size(), source, true,
+              trim_ws(lower_str(title)), trim_ws(lower_str(artist)),
+              trim_ws(lower_str(album)), none);
           if (match.tab && match.live_score >= 120 &&
               !match.runtime_id.empty()) {
             set_remembered_tab(

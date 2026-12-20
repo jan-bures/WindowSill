@@ -842,13 +842,15 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
     else {
         return panel;
     };
-    let is_ytm = *media_source == crate::adapters::MediaSource::YouTubeMusic;
-    let badge_ink = if is_ytm {
-        rgb(if s.prefs.dark { 0xff4d6d } else { 0xd90429 })
-    } else {
-        t.accent
+    use crate::adapters::MediaSource;
+    let is_spotify = *media_source == MediaSource::Spotify;
+    let badge_label = media_source.display_label(source_app);
+    let badge_ink = match media_source {
+        MediaSource::Spotify | MediaSource::Browser => t.accent,
+        MediaSource::YouTubeMusic => rgb(if s.prefs.dark { 0xff4d6d } else { 0xd90429 }),
+        MediaSource::YouTube => rgb(if s.prefs.dark { 0xff5247 } else { 0xcc0000 }),
     };
-    let badge_w = if is_ytm { 98. } else { 64. };
+    let badge_w = (measure_width(badge_label, 11., 600.) + 18.).clamp(58., 136.);
     let jump_source = *media_source;
     let jump_app = source_app.clone();
     let jump_title = title.clone();
@@ -866,7 +868,7 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
         })
         .map(|(_, started, _)| started.elapsed().as_secs_f32());
     let flyout_hover_title = title.clone();
-    let header = btn("player-open", format!("Open {}", media_source.label()), t)
+    let header = btn("player-open", format!("Open {badge_label}"), t)
         .size(300., 96.)
         .absolute(10., 8.)
         .radius(8.)
@@ -888,7 +890,7 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
                 .radius(5.)
                 .fill(badge_ink.alpha(0.12))
                 .inert()
-                .child(label(media_source.label(), 11., 600., badge_ink)),
+                .child(label(badge_label, 11., 600., badge_ink)),
         )
         .on_hover_change(move |s: &mut State, on, tx| {
             let target = crate::taskbar::MediaMarquee::Flyout;
@@ -917,7 +919,7 @@ fn player(s: &State, t: Theme, mut panel: El) -> El {
             )
         });
     panel = panel.child(header);
-    if is_ytm {
+    if !is_spotify {
         for (x, a) in [
             (92., SpotifyPrevious),
             (146., if *playing { SpotifyPause } else { SpotifyPlay }),
