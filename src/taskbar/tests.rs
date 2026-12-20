@@ -1467,3 +1467,104 @@ fn toggle_window_minimizes_focused_and_overflow_previous_foreground() {
     s.toggle_window(&active);
     assert_eq!(s.shell.last_window_action, Some((42, 0)));
 }
+
+#[test]
+fn non_pinnable_jumplist_height_matches_rendered_chrome_without_bottom_gap() {
+    let mut s = State::new(Prefs::default(), true);
+    s.shell.windows.push(Window {
+        hwnd: 100,
+        pid: 200,
+        monitor_id: 1,
+        title: "Steam".into(),
+        aumid: Some("steamwebhelper".into()),
+        ..Default::default()
+    });
+    let g = s
+        .groups(1)
+        .into_iter()
+        .find(|g| g.key == "steamwebhelper")
+        .expect("steamwebhelper group");
+    assert!(!g.pinned && !pinnable_key(&g.key));
+
+    let mut p = Popup::new(Surface::Menu, 1, "steamwebhelper".into());
+    for i in 0..5 {
+        p.jumps.push(Jump {
+            category: "Recent".into(),
+            title: format!("Game {i}"),
+            file: format!("steam://run/{i}"),
+            ..Default::default()
+        });
+    }
+    for i in 0..5 {
+        p.jumps.push(Jump {
+            category: "Tasks".into(),
+            title: format!("Task {i}"),
+            file: format!("steam://open/{i}"),
+            ..Default::default()
+        });
+    }
+
+    let (w, h) = crate::ui::taskbar::popup_size(&s, &p, Some(&g), 1080.);
+    assert_eq!(w, 248.);
+    // Clamped jump list (312) + divider (9) + 3 running rows & padding (114) + no Pin row (0).
+    assert_eq!(h, 435.);
+
+    s.shell.popup = Some(p);
+    let mut rt = rune::AppSpec::new(
+        "JumpList",
+        (w, h),
+        || State::new(Prefs::default(), true),
+        |s, cx| crate::ui::taskbar::popup(s, cx.window_size(), cx.env().scale),
+    )
+    .with_state(s)
+    .headless_runtime((w, h), rune::Env::new(false, 1.));
+    rt.frame(0.);
+
+    // Bottom button ("Close window", height 33) must sit near the bottom edge (center y = h - 7 - 16.5 = 411.5),
+    // not 34px higher due to subtracting a phantom "Pin to taskbar" row from the jump list height.
+    assert!(rt.find("menu-Pin to taskbar").is_none());
+    let (_, close_center_y) = rt.find("menu-Close window").expect("Close window button");
+    let close_bottom = close_center_y + 16.5;
+    assert!(
+        (h - close_bottom - 7.).abs() <= 1.5,
+        "expected ~7px bottom padding, got {} (h={h}, close_bottom={close_bottom})",
+        h - close_bottom
+    );
+
+    // Also verify non-clamped jump list (2 categories, 4 items = 180px) has no bottom gap.
+    rt.update(|s, _| {
+        let p = s.shell.popup.as_mut().unwrap();
+        p.jumps.clear();
+        for i in 0..2 {
+            p.jumps.push(Jump {
+                category: "Recent".into(),
+                title: format!("Game {i}"),
+                file: format!("steam://run/{i}"),
+                ..Default::default()
+            });
+        }
+        for i in 0..2 {
+            p.jumps.push(Jump {
+                category: "Tasks".into(),
+                title: format!("Task {i}"),
+                file: format!("steam://open/{i}"),
+                ..Default::default()
+            });
+        }
+    });
+    let short_h = {
+        let p = rt.state.shell.popup.as_ref().unwrap();
+        let (_, sh) = crate::ui::taskbar::popup_size(&rt.state, p, Some(&g), 1080.);
+        sh
+    };
+    assert_eq!(short_h, 303.);
+    rt.set_viewport((w, short_h), 1.);
+    rt.frame(0.);
+    let (_, short_close_y) = rt.find("menu-Close window").expect("Close window button");
+    let short_bottom = short_close_y + 16.5;
+    assert!(
+        (short_h - short_bottom - 7.).abs() <= 1.5,
+        "expected ~7px bottom padding for unclamped list, got {} (h={short_h}, close_bottom={short_bottom})",
+        short_h - short_bottom
+    );
+}

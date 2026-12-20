@@ -43,6 +43,7 @@ pub enum Command {
     RetryLive,
     Resize,
     Size(TileSize),
+    Organize,
     Move,
     Styles,
     Style(board::TileStyle),
@@ -52,11 +53,9 @@ pub enum Command {
     ResetBackground,
     FolderColors,
     ColorFolder(board::FolderColor),
-    Surface,
     Paint(TileSurface),
     New,
     Pair(String),
-    Folders,
     Into(String),
     Add,
     Choose(String),
@@ -84,9 +83,8 @@ impl Command {
                 | Self::Accents
                 | Self::FolderColors
                 | Self::Resize
-                | Self::Surface
-                | Self::Folders
                 | Self::Groups
+                | Self::Organize
                 | Self::Live
         )
     }
@@ -1322,6 +1320,9 @@ impl State {
         let title = match hit {
             Hit::App(i) => {
                 let a = &self.apps[i];
+                if matches!(a.source.kind, 0 | 1) {
+                    choices.push(("Open file location".into(), Launch(hit, true)));
+                }
                 if self.can_pin(i) {
                     if let Some(pin) = self.prefs.pin_for(&a.key) {
                         choices.push(("Unpin from Start".into(), Pin(i)));
@@ -1329,9 +1330,6 @@ impl State {
                     } else {
                         choices.push(("Pin to Start".into(), Pin(i)))
                     }
-                }
-                if matches!(a.source.kind, 0 | 1) {
-                    choices.push(("Open file location".into(), Launch(hit, true)))
                 }
                 a.source.name.clone()
             }
@@ -1351,11 +1349,6 @@ impl State {
         self.editor.editing_group = None;
         self.remember(id);
         let folder = self.prefs.folder(id).is_some();
-        let mut choices = if folder {
-            vec![("Open folder".into(), Open), ("Rename".into(), Rename)]
-        } else {
-            vec![("Open".into(), Open)]
-        };
         let parent = self.parent(id);
         let [x, y, w, _] = if parent.is_some() {
             self.editor.children.get()
@@ -1407,54 +1400,45 @@ impl State {
             self.menu(Some(ids[0].clone()), "Selected tiles".into(), bulk, tx);
             return;
         }
-        if self.editor.editing && !folder {
-            choices.clear();
-        }
-        choices.extend([
-            ("Resize".into(), Resize),
-            ("Move to front".into(), Front),
-            ("Move".into(), Move),
-            ("Move to group".into(), Groups),
-        ]);
+        let mut choices = Vec::new();
         if folder {
-            choices.extend([
-                ("Folder color".into(), FolderColors),
-                ("Add existing pin…".into(), Add),
-                ("Ungroup folder".into(), Ungroup),
-                ("Unpin folder".into(), Unpin),
-            ])
-        } else {
-            choices.push(("Tile surface".into(), Surface));
-            choices.push(("Tile style".into(), Styles));
-            if parent.is_some() {
-                choices.push(("Move out of folder".into(), Out))
-            } else {
-                if self.has_other(id) {
-                    choices.push(("New folder with…".into(), New))
-                }
-                if self
-                    .prefs
-                    .roots()
-                    .any(|p| matches!(p, BoardItem::Folder(_)))
-                {
-                    choices.push(("Move to folder".into(), Folders))
-                }
+            choices.push(("Open folder".into(), Open));
+            choices.push(("Rename".into(), Rename));
+            choices.push(("Ungroup folder".into(), Ungroup));
+            if !self.editor.editing {
+                choices.push(("Unpin folder".into(), Unpin));
             }
-            choices.push(("Unpin from Start".into(), Unpin));
+            choices.push(("Resize".into(), Resize));
+            choices.push(("Folder color".into(), FolderColors));
+            choices.push(("Organize".into(), Organize));
+            if self.editor.editing {
+                choices.push(("Unpin folder".into(), Unpin));
+                choices.push(("Done editing".into(), DoneEditing));
+            } else {
+                choices.push(("Edit layout".into(), EditLayout));
+            }
+        } else {
+            if !self.editor.editing {
+                choices.push(("Open".into(), Open));
+                if let Some(i) = self.prefs.app(id).and_then(|a| self.app_index(&a.key))
+                    && matches!(self.apps[i].source.kind, 0 | 1)
+                {
+                    choices.push(("Open file location".into(), Launch(Hit::App(i), true)));
+                }
+                choices.push(("Unpin from Start".into(), Unpin));
+            }
+            choices.push(("Resize".into(), Resize));
             if !self.live.locked && self.live_provider(id).is_some() {
                 choices.push(("Live tile".into(), Live));
             }
-            if let Some(i) = self.prefs.app(id).and_then(|a| self.app_index(&a.key))
-                && matches!(self.apps[i].source.kind, 0 | 1)
-            {
-                choices.push(("Open file location".into(), Launch(Hit::App(i), true)))
+            choices.push(("Appearance".into(), Styles));
+            choices.push(("Organize".into(), Organize));
+            if self.editor.editing {
+                choices.push(("Unpin from Start".into(), Unpin));
+                choices.push(("Done editing".into(), DoneEditing));
+            } else {
+                choices.push(("Edit layout".into(), EditLayout));
             }
-        }
-        if self.editor.editing {
-            choices.retain(|(_, c)| !matches!(c, Launch(..)));
-            choices.push(("Done editing".into(), DoneEditing));
-        } else {
-            choices.insert(2, ("Edit layout".into(), EditLayout));
         }
         self.menu(Some(id.into()), self.title(id), choices, tx)
     }
@@ -1617,26 +1601,97 @@ impl State {
             }
             Styles => {
                 use board::TileStyle::*;
-                let mut choices: Vec<_> = [
-                    (IconColor, "Icon colors"),
-                    (Accent, "Single accent color"),
-                    (Transparent, "Transparent"),
-                    (BackgroundImage, "Background image (WP 8.1)"),
-                ]
-                .into_iter()
-                .map(|(style, name)| {
-                    (
-                        format!("{}{name}", check(self.prefs.tile_style == style)),
-                        Style(style),
-                    )
-                })
-                .collect();
+                let mut choices = Vec::new();
+                if let Some(a) = next.app(id) {
+                    for v in [TileSurface::Accent, TileSurface::Light] {
+                        choices.push((
+                            format!(
+                                "{}{}",
+                                check(v == a.surface),
+                                if v == TileSurface::Accent {
+                                    "App color"
+                                } else {
+                                    "Light surface"
+                                }
+                            ),
+                            Paint(v),
+                        ));
+                    }
+                }
+                choices.extend(
+                    [
+                        (IconColor, "Icon colors"),
+                        (Accent, "Single accent color"),
+                        (Transparent, "Transparent"),
+                        (BackgroundImage, "Background image (WP 8.1)"),
+                    ]
+                    .into_iter()
+                    .map(|(style, name)| {
+                        (
+                            format!("{}{name}", check(self.prefs.tile_style == style)),
+                            Style(style),
+                        )
+                    }),
+                );
                 choices.extend([
                     ("Accent color".into(), Accents),
                     ("Choose background image…".into(), PickBackground),
                     ("Reset to default image".into(), ResetBackground),
                 ]);
-                sub(self, "Tile style", choices, tx);
+                sub(
+                    self,
+                    if next.app(id).is_some() {
+                        "Appearance"
+                    } else {
+                        "Tile style"
+                    },
+                    choices,
+                    tx,
+                );
+            }
+            Organize => {
+                let folder = next.folder(id).is_some();
+                let parent = self.parent(id);
+                let mut choices = vec![
+                    ("Move to front".into(), Front),
+                    ("Move with keyboard".into(), Move),
+                ];
+                for (i, g) in next.groups.iter().enumerate() {
+                    let name = if g.label.is_empty() {
+                        format!("Group {}", i + 1)
+                    } else {
+                        g.label.clone()
+                    };
+                    choices.push((
+                        format!(
+                            "{}{name}",
+                            check(next.root(id).is_some_and(|(gi, _)| gi == i))
+                        ),
+                        ToGroup(g.id.clone()),
+                    ));
+                }
+                choices.push(("New group".into(), NewGroup));
+                if folder {
+                    choices.push(("Add existing pin…".into(), Add));
+                } else if parent.is_some() {
+                    choices.push(("Move out of folder".into(), Out));
+                } else {
+                    if self.has_other(id) {
+                        choices.push(("New folder with…".into(), New));
+                    }
+                    for item in next.roots() {
+                        if let BoardItem::Folder(f) = item
+                            && f.instance_id != id
+                        {
+                            let title = self.title(&f.instance_id);
+                            choices.push((
+                                format!("Move to {title}"),
+                                Into(f.instance_id.clone()),
+                            ));
+                        }
+                    }
+                }
+                sub(self, "Organize", choices, tx);
             }
             Accents => self.palette(true, tx),
             PickBackground => {
@@ -1877,62 +1932,34 @@ impl State {
                     self.focus_tile(id, tx)
                 }
             }
-            Surface => {
-                if let Some(a) = next.app(id) {
-                    sub(
-                        self,
-                        "Surface",
-                        [TileSurface::Accent, TileSurface::Light]
-                            .into_iter()
-                            .map(|v| {
-                                (
-                                    format!(
-                                        "{}{}",
-                                        check(v == a.surface),
-                                        if v == TileSurface::Accent {
-                                            "App color"
-                                        } else {
-                                            "Light surface"
-                                        }
-                                    ),
-                                    Paint(v),
-                                )
-                            })
-                            .collect(),
-                        tx,
-                    )
-                }
-            }
             Paint(v) => {
                 if next.surface(id, v).is_some() {
                     self.commit(next, "Surface changed", tx);
                     self.focus_tile(id, tx)
                 }
             }
-            New | Add | Folders => {
+            New | Add => {
                 let choices = next
                     .roots()
-                    .filter(|p| {
-                        p.instance_id != id && matches!(p, BoardItem::Folder(_)) == (cmd == Folders)
-                    })
+                    .filter(|p| p.instance_id != id && matches!(p, BoardItem::App(_)))
                     .map(|p| {
                         let target = p.instance_id.clone();
                         (
                             self.title(&target),
-                            match cmd {
-                                New => Pair(target),
-                                Add => Choose(target),
-                                _ => Into(target),
+                            if cmd == New {
+                                Pair(target)
+                            } else {
+                                Choose(target)
                             },
                         )
                     })
                     .collect();
                 sub(
                     self,
-                    match cmd {
-                        New => "New folder with",
-                        Add => "Add existing pin",
-                        _ => "Move to folder",
+                    if cmd == New {
+                        "New folder with"
+                    } else {
+                        "Add existing pin"
                     },
                     choices,
                     tx,

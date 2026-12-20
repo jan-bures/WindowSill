@@ -1397,12 +1397,17 @@ pub(super) fn tile_groups(out: &Path) {
     assert_eq!(rt.state.prefs.groups[0].label, "Productivity");
     let named = rt.state.prefs.board.clone();
     context(&mut rt, &tile(6));
-    choose(&mut rt, Groups);
+    choose(&mut rt, Organize);
     settle(&mut rt);
     assert!(
-        rt.state.fly.sub.as_ref().unwrap().choices[0]
-            .0
-            .starts_with('✓')
+        rt.state
+            .fly
+            .sub
+            .as_ref()
+            .unwrap()
+            .choices
+            .iter()
+            .any(|(label, cmd)| matches!(cmd, ToGroup(_)) && label.starts_with('✓'))
     );
     choose(&mut rt, NewGroup);
     settle(&mut rt);
@@ -1414,7 +1419,7 @@ pub(super) fn tile_groups(out: &Path) {
     assert_eq!(rt.state.prefs.groups[1].label, "Media");
     let two = rt.state.prefs.board.clone();
     context(&mut rt, &tile(6));
-    choose(&mut rt, Groups);
+    choose(&mut rt, Organize);
     settle(&mut rt);
     capture(&mut rt, out, "MoveToGroup");
     choose(&mut rt, ToGroup("group-1".into()));
@@ -1552,7 +1557,7 @@ pub(super) fn tile_groups(out: &Path) {
     settle(&mut rt);
     assert_eq!(rt.state.prefs.board, fixture);
     context(&mut rt, &folder_key);
-    choose(&mut rt, Groups);
+    choose(&mut rt, Organize);
     choose(&mut rt, ToGroup("group-1".into()));
     settle(&mut rt);
     assert_eq!(rt.state.prefs.owner(&ids[8]), Some(0));
@@ -1632,6 +1637,7 @@ fn edits(out: &Path) {
     let (ka, kb, kc) = (tile_key(&rt, 0), tile_key(&rt, 1), tile_key(&rt, 2));
     let original = rt.state.prefs.board.clone();
     context(&mut rt, &ka);
+    choose(&mut rt, Organize);
     choose(&mut rt, New);
     choose(&mut rt, Pair(b.clone()));
     assert_eq!(focus(&rt), "rename-field");
@@ -1653,11 +1659,13 @@ fn edits(out: &Path) {
     key(&mut rt, Key::Escape);
     assert_eq!(focus(&rt), ka);
     context(&mut rt, &kf);
+    choose(&mut rt, Organize);
     choose(&mut rt, Add);
     choose(&mut rt, Choose(c.clone()));
     choose(&mut rt, Insert(c.clone(), folder.clone(), 2));
     assert_eq!(focus(&rt), kc);
     key(&mut rt, Key::Command('k'));
+    choose(&mut rt, Organize);
     choose(&mut rt, Move);
     assert!(rt.state.editor.moving.is_some());
     key(&mut rt, Key::Home);
@@ -1671,7 +1679,7 @@ fn edits(out: &Path) {
     assert_eq!(rt.state.prefs.app(&c).unwrap().size, TileSize::Wide);
     settle(&mut rt);
     context(&mut rt, &kc);
-    choose(&mut rt, Surface);
+    choose(&mut rt, Styles);
     choose(&mut rt, Paint(TileSurface::Light));
     assert_eq!(rt.state.prefs.app(&c).unwrap().surface, TileSurface::Light);
     let before = rt.state.prefs.board.clone();
@@ -1716,6 +1724,7 @@ fn edits(out: &Path) {
     assert_eq!(focus(&rt), ka);
     assert!(rt.state.home());
     context(&mut rt, &kc);
+    choose(&mut rt, Organize);
     choose(&mut rt, Out);
     assert!(rt.state.prefs.root(&c).is_some());
     assert_eq!(rt.state.prefs.app(&c).unwrap().size, TileSize::Wide);
@@ -1734,11 +1743,13 @@ fn edits(out: &Path) {
     }
     assert_eq!(rt.state.prefs.board, original);
     context(&mut rt, &ka);
+    choose(&mut rt, Organize);
     choose(&mut rt, Move);
     key(&mut rt, Key::Right);
     key(&mut rt, Key::Escape);
     assert_eq!(rt.state.prefs.board, original);
     context(&mut rt, &ka);
+    choose(&mut rt, Organize);
     choose(&mut rt, Move);
     key(&mut rt, Key::Right);
     key(&mut rt, Key::Enter);
@@ -1755,6 +1766,7 @@ fn edits(out: &Path) {
     settle(&mut rt);
     key(&mut rt, Key::Command('z'));
     context(&mut rt, &ka);
+    choose(&mut rt, Organize);
     choose(&mut rt, Move);
     settle(&mut rt);
     let [x, y, _, _] = rt.state.editor.root.get();
@@ -1873,6 +1885,7 @@ fn edits(out: &Path) {
     rt.set_viewport((430., 680.), 1.);
     settle(&mut rt);
     context(&mut rt, &ka);
+    choose(&mut rt, Organize);
     choose(&mut rt, Move);
     key(&mut rt, Key::Down);
     key(&mut rt, Key::Enter);
@@ -3984,12 +3997,24 @@ fn ux(out: &Path) {
     );
     let (x, y) = rt.find(&second).unwrap();
     assert_eq!(rt.state.fly.anchor, [x, y]);
-    key(&mut rt, Key::Down);
+    let resize_idx = rt
+        .state
+        .panel
+        .as_ref()
+        .unwrap()
+        .choices
+        .iter()
+        .position(|v| v.1 == Command::Resize)
+        .unwrap();
+    for _ in 0..resize_idx {
+        key(&mut rt, Key::Down);
+    }
     key(&mut rt, Key::Right);
     assert!(rt.find("sub-0").is_some());
     capture(&mut rt, out, "ContextSubmenu");
     key(&mut rt, Key::Left);
     assert!(rt.state.fly.sub.is_none() && rt.state.panel.is_some());
+    choose(&mut rt, Command::Organize);
     choose(&mut rt, Command::Front);
     assert_eq!(rt.state.prefs.app(&tile_id(&rt, 4)).unwrap().anchor, (0, 0));
     key(&mut rt, Key::Command('z'));
@@ -4002,7 +4027,7 @@ fn ux(out: &Path) {
         .unwrap()
         .choices
         .iter()
-        .position(|v| v.1 == Command::Folders)
+        .position(|v| v.1 == Command::Organize)
         .unwrap();
     let (x, y) = rt.find(&format!("action-{i}")).unwrap();
     rt.pointer_move(x, y);
@@ -4079,7 +4104,36 @@ fn headless_commands_and_power_are_isolated() {
     let first = tile_key(&rt, 0);
     let second = tile_key(&rt, 1);
     let third = tile_key(&rt, 2);
+    // Verify desktop shortcuts expose "Open file location" right under "Open",
+    // while packaged apps omit it (matching native Windows Start).
+    rt.update(|s, _| {
+        let desktop = s.prefs.groups[0].items[1].apps()[0].key.clone();
+        if let Some(i) = s.app_index(&desktop) {
+            s.apps[i].source.kind = 0;
+        }
+        let packaged = s.prefs.groups[0].items[0].apps()[0].key.clone();
+        if let Some(i) = s.app_index(&packaged) {
+            s.apps[i].source.kind = 2;
+        }
+    });
+    context(&mut rt, &first);
+    assert!(
+        rt.state
+            .panel
+            .as_ref()
+            .unwrap()
+            .choices
+            .iter()
+            .all(|(label, _)| label != "Open file location")
+    );
+    key(&mut rt, Key::Escape);
     context(&mut rt, &second);
+    let choices = &rt.state.panel.as_ref().unwrap().choices;
+    assert!(choices.len() <= 8);
+    assert_eq!(choices[0].0, "Open");
+    assert_eq!(choices[1].0, "Open file location");
+    assert!(matches!(choices[1].1, Command::Launch(_, true)));
+    choose(&mut rt, Command::Organize);
     choose(&mut rt, Command::Front);
     assert_eq!(
         rt.state.prefs.groups[0].items[0].instance_id,
@@ -4092,7 +4146,7 @@ fn headless_commands_and_power_are_isolated() {
     settle(&mut rt);
     assert!(rt.find(&first).is_none());
     context(&mut rt, &third);
-    choose(&mut rt, Command::Folders);
+    choose(&mut rt, Command::Organize);
     choose(&mut rt, Command::Into(f.clone()));
     assert_eq!(rt.state.parent(&tile_id(&rt, 2)), Some(f));
     for n in 0..4 {

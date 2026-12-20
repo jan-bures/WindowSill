@@ -938,6 +938,11 @@ pub(crate) fn spotify_tile(s: &State, g: &Group) -> bool {
         || g.app.is_some_and(|i| spotify(&s.apps[i].source.identity)))
         && widgets::source(s, Widget::NowPlaying).is_some()
 }
+fn menu_chrome_height(has_jumps: bool, window_count: usize, can_pin: bool) -> f32 {
+    (if has_jumps { 9. } else { 0. })
+        + if window_count > 0 { 114. } else { 46. }
+        + if can_pin { 34. } else { 0. }
+}
 fn jump_height(p: &crate::taskbar::Popup) -> f32 {
     let mut last = None;
     p.jumps
@@ -1004,10 +1009,7 @@ pub fn popup_size(
                 edit::menu_height(s, &p.key)
             } else if let Some(g) = group {
                 let can_pin = g.pinned || crate::taskbar::pinnable_key(&g.key);
-                jump_height(p)
-                    + if p.jumps.is_empty() { 0. } else { 9. }
-                    + if count > 0 { 114. } else { 46. }
-                    + if can_pin { 34. } else { 0. }
+                jump_height(p) + menu_chrome_height(!p.jumps.is_empty(), count, can_pin)
             } else {
                 250.
             },
@@ -1426,8 +1428,10 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
             .child(label(title, 13., 450., t.fg).absolute(39., 7.))
     };
     if let Some(g) = group {
+        let can_pin = g.pinned || crate::taskbar::pinnable_key(&g.key);
         if !p.jumps.is_empty() {
-            let h = jump_height(p).min((height - if n > 0 { 157. } else { 89. }).max(0.));
+            let chrome = menu_chrome_height(true, n, can_pin);
+            let h = jump_height(p).min((height - chrome).max(0.));
             let mut list = col()
                 .key("jump-list")
                 .size(width - 12., h)
@@ -1439,8 +1443,8 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                     list = list.child(
                         label(&j.category, 12., 600., t.muted)
                             .padding(5.)
+                            .size(width - 16., 26.)
                             .min_h(26.)
-                            .w(width - 16.)
                             .truncate(),
                     );
                     last = Some(&j.category);
@@ -1505,7 +1509,6 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                 .on_press(move |s: &mut State| s.new_instance(&target)),
         );
         y += 34.;
-        let can_pin = g.pinned || crate::taskbar::pinnable_key(&g.key);
         if can_pin {
             let key = g.key.clone();
             let fallback_icon = g.windows.iter().find_map(|w| w.icon.clone());

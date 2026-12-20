@@ -21,7 +21,7 @@ fn icon(cmd: &Command) -> char {
         Launch(_, false) | Open => '\u{e8a7}',
         Resize | Size(_) => '\u{e740}',
         Groups | ToGroup(_) => '\u{e80a}',
-        NewGroup | NewBelow => '\u{e710}',
+        NewGroup | NewBelow | Add => '\u{e710}',
         ShiftGroup(-1) => '\u{e70e}',
         ShiftGroup(_) => '\u{e70d}',
         MergeAbove => '\u{e8b5}',
@@ -30,20 +30,20 @@ fn icon(cmd: &Command) -> char {
         UnpinSelection => '\u{e77a}',
         GroupSelection => '\u{e8f4}',
         RenameGroup => '\u{e8ac}',
-        Move => '\u{e7c2}',
+        Organize | Move => '\u{e7c2}',
         Front => '\u{e74a}',
-        Styles | Style(_) | Accents | FolderColors | Surface | Paint(_) => '\u{e790}',
+        Styles | Style(_) | Accents | FolderColors | Paint(_) => '\u{e790}',
         New | Pair(_) => '\u{e8f4}',
-        Folders | Into(_) | Out => '\u{e8b7}',
+        Into(_) | Out => '\u{e8b7}',
         Rename => '\u{e8ac}',
         Ungroup => '\u{e8a4}',
         Unpin => '\u{e77a}',
         Pin(_) => '\u{e718}',
         Locate(_) => '\u{e721}',
         Disconnect => '\u{e8cd}',
-        RetryLive => '\u{e72c}',
+        RetryLive | ResetBackground => '\u{e72c}',
         ToggleLive => '\u{e8a9}',
-        PickPhotos => '\u{e8e5}',
+        PickPhotos | PickBackground => '\u{e8e5}',
         Setup(editor::Step::SignIn(..)) => '\u{e77b}',
         Setup(editor::Step::Forecast) => '\u{e8a7}',
         Setup(editor::Step::Begin("Weather", _)) => '\u{e721}',
@@ -59,14 +59,17 @@ fn divider(p: &Panel, i: usize) -> bool {
             RefreshPhone => matches!(p.choices[i - 1].1, PhoneAction(..)),
             Accents
             | DoneEditing
-            | NewGroup
             | NewBelow
-            | Ungroup
-            | New
-            | Out
+            | Organize
             | System(SystemAction::Power(0)) => true,
-            Folders | Unpin => matches!(p.choices[i - 1].1, Surface),
-            Live | Launch(_, true) => !matches!(p.choices[i - 1].1, Live | Disconnect),
+            Resize => !matches!(p.choices[i - 1].1, Resize),
+            Style(_) => matches!(p.choices[i - 1].1, Paint(_)),
+            ToGroup(_) => matches!(p.choices[i - 1].1, Move | Front),
+            NewGroup => !matches!(p.choices[i - 1].1, ToGroup(_)),
+            New | Out | Add | Into(_) => {
+                matches!(p.choices[i - 1].1, NewGroup | ToGroup(_) | Move | Front)
+            }
+            Pin(_) => matches!(p.choices[i - 1].1, Launch(..)),
             _ => false,
         }
 }
