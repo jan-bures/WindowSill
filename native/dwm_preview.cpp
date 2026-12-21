@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <commctrl.h>
 #include <cstdint>
 #include <dwmapi.h>
 #include <vector>
@@ -88,7 +89,55 @@ void releaseAll() {
     DwmUnregisterThumbnail(a.thumb);
   active.clear();
 }
+// Winit tracks leave on the popup. Crossing onto the thumbnail ends that
+// tracking even though the pointer is still on the same logical card.
+LRESULT CALLBACK popupProc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR id,
+                           DWORD_PTR) {
+  if (msg == WM_MOUSELEAVE && h == owner && host) {
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+      HWND hit = WindowFromPoint(pt);
+      if (hit == host || hit == h) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hit, 0};
+        if (TrackMouseEvent(&track))
+          return 0;
+      }
+    }
+  }
+  if (msg == WM_NCDESTROY)
+    RemoveWindowSubclass(h, popupProc, id);
+  return DefSubclassProc(h, msg, w, l);
+}
 LRESULT CALLBACK previewProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+  // The clipped thumbnail is a separate top-level window. Route its input
+  // to the owning Rune popup on this same UI thread. The full-screen group
+  // peek must remain completely click-through.
+  if (h == host && owner) {
+    switch (msg) {
+    case WM_NCHITTEST:
+      return HTCLIENT;
+    case WM_MOUSELEAVE:
+      return SendMessageW(owner, msg, w, l);
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP: {
+      POINT pt{SHORT(LOWORD(l)), SHORT(HIWORD(l))};
+      MapWindowPoints(h, owner, &pt, 1);
+      return SendMessageW(owner, msg, w, MAKELPARAM(pt.x, pt.y));
+    }
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+      // Wheel coordinates are already screen-relative.
+      return SendMessageW(owner, msg, w, l);
+    case WM_SETCURSOR:
+      return SendMessageW(owner, msg, reinterpret_cast<WPARAM>(owner), l);
+    }
+  }
   switch (msg) {
   case WM_NCHITTEST:
     return HTTRANSPARENT;
@@ -98,6 +147,7 @@ LRESULT CALLBACK previewProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return 1;
   case WM_DESTROY:
     if (h == host) {
+      RemoveWindowSubclass(owner, popupProc, 1);
       releaseAll();
       host = owner = nullptr;
       bounds = {};
@@ -132,11 +182,12 @@ bool createHost(HWND popup, RECT r) {
   if (!atom)
     return false;
   host = CreateWindowExW(
-      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
       MAKEINTATOM(atom), L"", WS_POPUP, r.left, r.top, r.right - r.left,
       r.bottom - r.top, popup, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (host) {
     owner = popup;
+    SetWindowSubclass(owner, popupProc, 1, 0);
     const BOOL exclude = TRUE;
     DwmSetWindowAttribute(host, DWMWA_EXCLUDED_FROM_PEEK, &exclude,
                           sizeof(exclude));

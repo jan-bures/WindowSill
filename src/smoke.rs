@@ -5508,6 +5508,30 @@ fn unified_launch_closes_start() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn grouped_preview_hover_and_activation() {
+    let path = std::env::temp_dir().join(adapters::store::new_id().unwrap());
+    let mut rt = taskbar_fixture(path, 400.);
+    let key = format!("task-{}", rt.state.apps[9].key);
+    for (first, target) in [(2, 3), (3, 2)] {
+        click(&mut rt, &key);
+        settle(&mut rt);
+        for id in [first, target] {
+            let (x, y) = rt.find(&format!("thumb-{id}")).unwrap();
+            rt.pointer_move(x, y);
+            rt.frame(1. / 60.);
+            assert_eq!(
+                rt.state.shell.popup.as_ref().unwrap().hover_card,
+                Some((id - 2) as usize)
+            );
+        }
+        click(&mut rt, &format!("thumb-{target}"));
+        assert_eq!(rt.state.shell.last_window_action, Some((target, 0)));
+        assert!(rt.state.shell.popup.is_none());
+        settle(&mut rt);
+    }
+}
+
+#[test]
 fn taskbar_controls_isolated() {
     let dir = std::env::temp_dir().join(adapters::store::new_id().unwrap());
     std::fs::create_dir(&dir).unwrap();

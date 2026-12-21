@@ -54,7 +54,7 @@ pub struct Popup {
     pub cards: Vec<PreviewCard>,
     live_dwm: HashSet<(u32, WindowId)>,
     peek: PeekState,
-    hover_card: Option<usize>,
+    pub(crate) hover_card: Option<usize>,
     pub synthetic: HashMap<WindowId, Pixels>,
     pub prev_foreground: Option<u64>,
     handle: Option<WindowHandle>,
@@ -202,7 +202,7 @@ pub struct Shell {
     search_requested: bool,
     hotkeys: Option<std::sync::mpsc::Receiver<hotkeys::ShellHotkey>>,
     #[cfg(test)]
-    last_window_action: Option<(u64, i32)>,
+    pub(crate) last_window_action: Option<(u64, i32)>,
     native_fallback: Option<(Surface, u64, f32, u64)>,
     pub edit_mode: bool,
     pub drop_target: Option<ModuleDrag>,
@@ -1433,10 +1433,13 @@ impl State {
                         }
                     })
                     .on_focus(|s, on, tx| {
+                        // Previews open inactive. Their bounds/anchor leave timer
+                        // owns dismissal, just as for overflow previews.
                         if !on
                             && s.shell
                                 .popup
                                 .as_ref()
+                                .filter(|p| p.kind != Surface::Preview)
                                 .and_then(|p| p.handle.as_ref())
                                 .is_some_and(|h| Some(h.key()) == tx.window_key())
                         {
