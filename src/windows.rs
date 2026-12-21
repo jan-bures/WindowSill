@@ -2,6 +2,59 @@
 use std::{collections::HashSet, ffi::c_void, io::Write, path::Path};
 
 type Emit = unsafe extern "C" fn(*mut c_void, i32, *const u16, *const u16, *const u16);
+
+/// Read the package app ID from an execution alias without starting its target.
+pub fn execution_alias_id(path: &Path) -> Option<String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            file: *mut c_void,
+            code: u32,
+            input: *const c_void,
+            input_len: u32,
+            output: *mut c_void,
+            capacity: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x900a8;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000001b;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut buf = [0u16; 8192];
+    let mut bytes = 0;
+    // The synchronous call borrows the open handle and the bounded output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0
+        || bytes < 12
+        || u32::from(buf[0]) | (u32::from(buf[1]) << 16) != IO_REPARSE_TAG_APPEXECLINK
+    {
+        return None;
+    }
+    // Eight-byte reparse header, four-byte version, then NUL-terminated UTF-16 strings.
+    let data = buf.get(6..bytes as usize / 2)?;
+    let mut strings = data.split(|&ch| ch == 0);
+    let family = String::from_utf16(strings.next()?).ok()?;
+    let id = String::from_utf16(strings.next()?).ok()?;
+    strings.next()?;
+    (id.split_once('!')?.0 == family).then_some(id)
+}
 unsafe extern "C" {
     fn fm_install_resize_snap(first: u32, minimum: f32, phone: i32) -> i32;
     fn fm_set_resize_phone(phone: i32, adjust: i32);
@@ -24,7 +77,7 @@ unsafe extern "C" {
     fn fm_catalog(emit: Emit, ctx: *mut c_void) -> i32;
     fn fm_check_art(path: *const u16) -> i32;
     fn fm_icon(kind: i32, path: *const u16, rgba: *mut u8, cap: i32, advertised: *mut i32) -> i32;
-    fn fm_launch(kind: i32, path: *const u16, expected: *const u16) -> i32;
+    fn fm_launch(kind: i32, path: *const u16, expected: *const u16, admin: i32) -> i32;
     fn fm_launch_aumid(value: *const u16) -> i32;
     fn fm_aumid_info(
         value: *const u16,
@@ -301,11 +354,15 @@ impl Entry {
         format!("{hash:016x}")
     }
     pub fn launch(&self) -> bool {
+        self.launch_with_admin(false)
+    }
+    pub fn launch_with_admin(&self, admin: bool) -> bool {
         unsafe {
             fm_launch(
                 self.kind,
                 wide(&self.path).as_ptr(),
                 wide(&self.identity).as_ptr(),
+                i32::from(admin),
             ) == 1
         }
     }

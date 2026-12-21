@@ -21,6 +21,7 @@ pub enum Event {
 #[derive(Clone)]
 pub enum Target {
     App(Entry),
+    AdminApp(Entry),
     Reveal(Entry),
     System(SystemAction),
     Companion(std::sync::Weak<phone_card::PhoneCard>, phone_card::Link),
@@ -164,6 +165,7 @@ pub fn start(s: &mut State, wake: rune::Waker) {
                 }
                 Target::Reveal(a) => (None, a.reveal()),
                 Target::App(a) => (Some(a.key()), a.launch()),
+                Target::AdminApp(a) => (Some(a.key()), a.launch_with_admin(true)),
                 Target::File(f, location) => (None, f.open(location)),
                 Target::Setting(action) => (
                     None,

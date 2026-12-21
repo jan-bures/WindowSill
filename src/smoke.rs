@@ -923,6 +923,53 @@ pub(super) fn tall_folder(out: &Path) {
     assert!(rt.state.editor.open.is_none());
 }
 
+#[test]
+fn administrator_shortcuts_on_start_and_search() {
+    let mods = rune::Mods {
+        ctrl: true,
+        cmd: true,
+        shift: true,
+        ..Default::default()
+    };
+    for search in [false, true] {
+        for keyboard in [false, true] {
+            let path = std::env::temp_dir().join(adapters::store::new_id().unwrap());
+            let mut rt = synthetic(path, (812., 720.), 1.);
+            let (button, hit) = if search {
+                key(&mut rt, Key::Text("camera".into()));
+                ("app-1".to_owned(), Hit::App(1))
+            } else {
+                let button = format!("tile-a-{}", rt.state.apps[0].key);
+                let focus = button.clone();
+                rt.update(move |_, tx| tx.focus(focus, true));
+                (button, Hit::App(0))
+            };
+            settle(&mut rt);
+            if keyboard {
+                assert_eq!(focus(&rt), if search { "search" } else { &button });
+                rt.key(KeyEvent {
+                    key: Key::Enter,
+                    mods,
+                });
+                rt.frame(1. / 60.);
+            } else {
+                rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+                click(&mut rt, &button);
+            }
+            assert_eq!(
+                rt.state.test_actions,
+                [(hit, false)],
+                "{button} keyboard={keyboard}"
+            );
+            assert_eq!(
+                rt.state.last_launch_mode,
+                Some(2),
+                "{button} keyboard={keyboard}"
+            );
+        }
+    }
+}
+
 fn search_regression(out: &Path) {
     let path = out.join("isolated-settings.json");
     let mut rt = synthetic(path.clone(), (812., 720.), 1.);

@@ -496,7 +496,8 @@ extern "C" int fm_icon(int kind,const wchar_t* path,BYTE* rgba,int capacity,int*
     return chosen;
 }catch(...){return 0;}
 
-static bool execute(int kind,const wstring& path,bool probe=false){
+static bool interactive=false;
+static bool execute(int kind,const wstring& path,bool probe=false,bool admin=false){
     ComPtr<IShellItem> item;
     if(!shell_item(kind,path,&item))return false;
     PIDLIST_ABSOLUTE pidl=nullptr;
@@ -504,7 +505,7 @@ static bool execute(int kind,const wstring& path,bool probe=false){
     SHELLEXECUTEINFOW se{sizeof(se)};
     se.fMask=SEE_MASK_IDLIST|SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;
     if(probe)se.fMask|=SEE_MASK_NOCLOSEPROCESS;
-    se.lpVerb=L"open";
+    se.lpVerb=admin?L"runas":L"open";
     se.lpIDList=pidl;
     se.nShow=probe?SW_HIDE:SW_SHOWNORMAL;
     bool ok=ShellExecuteExW(&se)!=FALSE;
@@ -518,12 +519,14 @@ static bool execute(int kind,const wstring& path,bool probe=false){
     return ok;
 }
 static bool open_literal(PCWSTR value);
-extern "C" int fm_launch(int kind,const wchar_t* value,const wchar_t* expected) noexcept try{
+extern "C" int fm_launch(int kind,const wchar_t* value,const wchar_t* expected,int admin) noexcept try{
+    if(admin && !interactive)return 0;
     Apartment com;
     if(FAILED(com.hr))return 0;
     wstring path=value;
     if(kind==2){
         if(path!=expected)return 0;
+        if(admin)return package(path) && execute(kind,path,false,true);
         if(shell_app(path))return open_literal((known(FOLDERID_Windows)+L"\\explorer.exe").c_str());
         if(!package(path))return 0;
         ComPtr<IApplicationActivationManager> manager;
@@ -534,7 +537,8 @@ extern "C" int fm_launch(int kind,const wchar_t* value,const wchar_t* expected) 
     InternetLink link;
     wstring current;
     if(!start_path(kind,path)||!shortcut_info(path,current,link)||current!=expected)return 0;
-    return execute(kind,path);
+    if(admin && _wcsicmp(PathFindExtensionW(path.c_str()),L".lnk"))return 0;
+    return execute(kind,path,false,admin!=0);
 }catch(...){return 0;}
 
 extern "C" int fm_launch_aumid(const wchar_t* value) noexcept try{
@@ -726,7 +730,7 @@ extern "C" int fm_phone_action(int action) noexcept {
     }
     if(!ok && action!=3)ok=phone_uri(L"ms-phone:",L"Microsoft.YourPhone_8wekyb3d8bbwe");
     RoUninitialize();
-    return ok || (action!=3 && fm_launch(2,app,app));
+    return ok || (action!=3 && fm_launch(2,app,app,0));
 }
 extern "C" int fm_open_settings(int uri) noexcept{
     Apartment com;
@@ -755,7 +759,6 @@ extern "C" int fm_open_known_folder(int id) noexcept try{
 
 // Only the no-argument desktop entry point opts in. No test or verification
 // runtime enables this second guard, even if an event is delivered by mistake.
-static bool interactive=false;
 extern "C" void fm_desktop_session() noexcept {interactive=true;}
 extern "C" int fm_open_companion_uri(PCWSTR uri) noexcept {
     if(!interactive || !uri || wcsnlen_s(uri,2049)>2048 ||

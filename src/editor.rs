@@ -828,6 +828,9 @@ impl State {
         }
     }
     pub fn activate_tile(&mut self, id: &str, tx: &mut Tx) {
+        self.activate_tile_mode(id, crate::launch_mode(tx.mods()), tx);
+    }
+    fn activate_tile_mode(&mut self, id: &str, mode: u8, tx: &mut Tx) {
         if self.editor.moving.is_some() {
             return;
         }
@@ -887,7 +890,7 @@ impl State {
             } else {
                 i
             };
-            self.activate(Hit::App(i), false, tx);
+            self.activate_mode(Hit::App(i), mode, tx);
         }
     }
     pub fn can_import(&self) -> bool {
@@ -2786,6 +2789,10 @@ impl State {
             {
                 self.editor.suppress_click = false;
                 self.toggle_tile(&id);
+                return Some(true);
+            }
+            if e.key == Key::Enter && crate::launch_mode(e.mods) == 2 {
+                self.activate_tile_mode(&id, 2, tx);
                 return Some(true);
             }
             if context {

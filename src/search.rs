@@ -26,6 +26,7 @@ pub struct SettingHit {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CommandEntry {
+    pub app_id: Option<String>,
     pub name: String,
     pub stem: String,
     pub folded_name: String,
@@ -997,7 +998,12 @@ pub const SETTINGS: &[SettingEntry] = &[
         '\u{e83f}',
         "powercfg.cpl",
         "",
-        &["power options", "power plan", "powercfg", "high performance"],
+        &[
+            "power options",
+            "power plan",
+            "powercfg",
+            "high performance",
+        ],
     ),
     tool(
         "Windows Defender Firewall",
@@ -1223,6 +1229,7 @@ pub fn scan_commands() -> Vec<CommandEntry> {
             }
             let stem_low = stem.to_ascii_lowercase();
             let candidate = CommandEntry {
+                app_id: None,
                 name: name.to_owned(),
                 stem: stem_low.clone(),
                 folded_name: name.to_ascii_lowercase(),
@@ -1271,6 +1278,7 @@ pub fn scan_commands() -> Vec<CommandEntry> {
         by_stem.insert(
             stem.clone(),
             CommandEntry {
+                app_id: None,
                 folded_name: name.to_ascii_lowercase(),
                 name,
                 stem,
@@ -1282,6 +1290,15 @@ pub fn scan_commands() -> Vec<CommandEntry> {
     }
 
     let mut list: Vec<_> = by_stem.into_values().collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let aliases = Path::new(&local).join(r"Microsoft\WindowsApps");
+        for entry in &mut list {
+            let path = Path::new(&entry.path);
+            if path.starts_with(&aliases) {
+                entry.app_id = crate::windows::execution_alias_id(path);
+            }
+        }
+    }
     list.sort_by(|a, b| a.stem.cmp(&b.stem).then(a.priority.cmp(&b.priority)));
     list
 }
@@ -1342,7 +1359,13 @@ pub fn rank_commands(
     let explicit_ext = needle.contains('.');
     let mut scored = Vec::new();
     for entry in index {
-        if !explicit_ext && matched_app_paths.contains(&entry.path.to_ascii_lowercase()) {
+        if !explicit_ext
+            && (matched_app_paths.contains(&entry.path.to_ascii_lowercase())
+                || entry
+                    .app_id
+                    .as_ref()
+                    .is_some_and(|id| matched_app_paths.contains(&id.to_ascii_lowercase())))
+        {
             continue;
         }
         let s = if entry.stem == needle || entry.folded_name == needle {
@@ -1733,13 +1756,25 @@ pub fn eval_calc(q: &str) -> Option<QuickHit> {
         return None;
     }
     // Avoid treating a bare negative number like "-5" or single constant "e" as a calculation.
-    if toks.len() == 1 && matches!(toks[0], Tok::Num(_)) && !trimmed.starts_with("0x") && !trimmed.starts_with("0X") && !trimmed.starts_with("0b") && !trimmed.starts_with("0B") {
+    if toks.len() == 1
+        && matches!(toks[0], Tok::Num(_))
+        && !trimmed.starts_with("0x")
+        && !trimmed.starts_with("0X")
+        && !trimmed.starts_with("0b")
+        && !trimmed.starts_with("0B")
+    {
         return None;
     }
-    if toks.len() == 2 && matches!(toks[0], Tok::Minus | Tok::Plus) && matches!(toks[1], Tok::Num(_)) {
+    if toks.len() == 2
+        && matches!(toks[0], Tok::Minus | Tok::Plus)
+        && matches!(toks[1], Tok::Num(_))
+    {
         return None;
     }
-    let mut parser = CalcParser { toks: &toks, pos: 0 };
+    let mut parser = CalcParser {
+        toks: &toks,
+        pos: 0,
+    };
     let val = parser.expr()?;
     if parser.pos != toks.len() || !val.is_finite() {
         return None;
@@ -1771,8 +1806,8 @@ pub fn evaluate(
     }
 
     let app_scored = crate::catalog::ranked_scored(apps, trimmed);
-    let matches: Vec<usize> = app_scored.iter().take(6).map(|(id, _)| *id).collect();
-    let best_app = app_scored.first().map(|(_, s)| *s);
+    let mut matches: Vec<usize> = app_scored.iter().take(6).map(|(id, _)| *id).collect();
+    let mut best_app = app_scored.first().map(|(_, s)| *s);
 
     if !extras {
         return SearchOutcome {
@@ -1803,21 +1838,40 @@ pub fn evaluate(
         });
     }
 
-    let matched_app_paths: HashSet<String> = matches
+    // A bare command can be the best app match even if its display name
+    // doesn't match the query (pwsh -> PowerShell). Never drop arguments.
+    let equivalent = commands_index
+        .iter()
+        .find(|c| c.stem.eq_ignore_ascii_case(trimmed))
+        .and_then(|cmd| {
+            apps.iter()
+                .position(|app| {
+                    let identity = app.source.identity.trim_end_matches('\n');
+                    identity.eq_ignore_ascii_case(&cmd.path)
+                        || cmd
+                            .app_id
+                            .as_deref()
+                            .is_some_and(|id| identity.eq_ignore_ascii_case(id))
+                })
+                .map(|id| (id, cmd))
+        });
+    if let Some((id, _)) = equivalent {
+        matches.retain(|&other| other != id);
+        matches.insert(0, id);
+        matches.truncate(6);
+        best_app = Some((0, 0));
+    }
+    let mut matched_app_paths: HashSet<String> = matches
         .iter()
         .filter_map(|&id| {
-            let target = apps[id]
-                .source
-                .identity
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"');
+            let target = apps[id].source.identity.trim().trim_matches('"');
             (!target.is_empty()).then(|| target.to_ascii_lowercase())
         })
         .collect();
 
+    if let Some((_, cmd)) = equivalent {
+        matched_app_paths.insert(cmd.path.to_ascii_lowercase());
+    }
     let settings = rank_settings(trimmed);
     let (commands, promoted_cmd_run) = rank_commands(commands_index, trimmed, &matched_app_paths);
     if let Some(run_hit) = promoted_cmd_run {
@@ -1829,14 +1883,15 @@ pub fn evaluate(
     // Always allow acting as a Run dialog unless we already promoted an explicit Run/Path/Calc
     // or there is already an exact no-arg Command match for the query.
     let needle_low = trimmed.to_ascii_lowercase();
-    let exact_command = commands.first().is_some_and(|c| {
-        c.args.is_none()
-            && (c.name.eq_ignore_ascii_case(trimmed)
-                || Path::new(&c.name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&needle_low)))
-    });
+    let exact_command = equivalent.is_some()
+        || commands.first().is_some_and(|c| {
+            c.args.is_none()
+                && (c.name.eq_ignore_ascii_case(trimmed)
+                    || Path::new(&c.name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&needle_low)))
+        });
     let has_promoted_run_or_path = quick
         .iter()
         .any(|h| matches!(h, QuickHit::Run { .. } | QuickHit::Path { .. }));
@@ -1913,6 +1968,7 @@ mod tests {
             .unwrap()
             .to_ascii_lowercase();
         CommandEntry {
+            app_id: None,
             name: name.into(),
             stem,
             folded_name: name.to_ascii_lowercase(),
@@ -1936,6 +1992,43 @@ mod tests {
 
         let upd = rank_settings("windows update");
         assert_eq!(SETTINGS[upd[0].index].title, "Windows Update");
+    }
+
+    #[test]
+    fn packaged_alias_prefers_the_exact_app_and_keeps_arguments() {
+        let id = "Microsoft.PowerShell_8wekyb3d8bbwe!App";
+        let apps = [
+            sample_app("Other", "Microsoft.PowerShell_8wekyb3d8bbwe!Other"),
+            sample_app("PowerShell", id),
+        ];
+        let mut cmd = sample_cmd("pwsh.exe", r"C:\WindowsApps");
+        cmd.app_id = Some(id.into());
+        let cmds = [cmd];
+        let result = evaluate(&apps, &cmds, "PWSH", true);
+        assert_eq!(result.matches.first(), Some(&1));
+        assert_eq!(result.sections.first(), Some(&SearchSection::Apps));
+        assert!(result.commands.is_empty() && result.quick.is_empty());
+        let args = evaluate(&apps, &cmds, "pwsh -NoProfile", true);
+        assert!(
+            matches!(&args.quick[0], QuickHit::Run { resolved_args: Some(a), .. } if a == "-NoProfile")
+        );
+        let missing = evaluate(&apps[..1], &cmds, "pwsh", true);
+        assert_eq!(missing.commands[0].name, "pwsh.exe");
+    }
+
+    #[test]
+    fn installed_powershell_alias() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let alias = Path::new(&local)
+            .join(r"Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe");
+        if alias.symlink_metadata().is_ok() {
+            assert_eq!(
+                crate::windows::execution_alias_id(&alias).as_deref(),
+                Some("Microsoft.PowerShell_8wekyb3d8bbwe!App")
+            );
+        }
     }
 
     #[test]

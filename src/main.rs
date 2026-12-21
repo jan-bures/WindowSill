@@ -125,6 +125,8 @@ struct State {
     private_test: bool,
     // Only the isolated input harness records an action instead of dispatching it.
     test_actions: Vec<(Hit, bool)>,
+    #[cfg(test)]
+    last_launch_mode: Option<u8>,
 }
 fn migrate_legacy_dir(old: &std::path::Path, new: &std::path::Path) {
     if new.join("state.json").exists() || !old.join("state.json").exists() {
@@ -293,6 +295,8 @@ impl State {
             grain: ui::grain(),
             private_test,
             test_actions: vec![],
+            #[cfg(test)]
+            last_launch_mode: None,
         }
     }
     fn load_cache(&mut self) {
@@ -579,7 +583,8 @@ impl State {
         true
     }
     fn activate(&mut self, hit: Hit, location: bool, tx: &mut Tx) {
-        self.activate_mode(hit, u8::from(location), tx);
+        let mode = if location { 1 } else { launch_mode(tx.mods()) };
+        self.activate_mode(hit, mode, tx);
     }
     fn activate_mode(&mut self, hit: Hit, mode: u8, tx: &mut Tx) {
         if self.launching {
@@ -593,9 +598,22 @@ impl State {
         let mut copied_notice: Option<String> = None;
         let target = match hit {
             Hit::App(i) if location => Target::Reveal(self.apps[i].source.clone()),
+            Hit::App(i) if mode == 2 => Target::AdminApp(self.apps[i].source.clone()),
             Hit::App(i) => Target::App(self.apps[i].source.clone()),
+            Hit::File(i) if mode == 2 && runnable_path(&self.files[i].path) => Target::Command {
+                path: self.files[i].path.clone(),
+                args: None,
+                mode,
+            },
             Hit::File(i) => Target::File(self.files[i].clone(), location),
-            Hit::Setting(i) => Target::Setting(search::SETTINGS[self.settings_hits[i].index].action),
+            Hit::Setting(i) => match search::SETTINGS[self.settings_hits[i].index].action {
+                search::SettingAction::SystemTool(exe, args) if mode == 2 => Target::Command {
+                    path: exe.into(),
+                    args: Some(args.into()),
+                    mode,
+                },
+                action => Target::Setting(action),
+            },
             Hit::Command(i) => {
                 let c = &self.command_hits[i];
                 Target::Command {
@@ -610,6 +628,15 @@ impl State {
                     copied_notice = Some(format!("Copied {value}"));
                     Target::Copy(value.clone())
                 }
+                search::QuickHit::Path {
+                    path,
+                    folder: false,
+                    ..
+                } if mode == 2 && runnable_path(path) => Target::Command {
+                    path: path.clone(),
+                    args: None,
+                    mode,
+                },
                 search::QuickHit::Path { path, .. } => Target::LocalPath(path.clone(), location),
                 search::QuickHit::Run {
                     command,
@@ -634,6 +661,14 @@ impl State {
         };
         if self.private_test || !self.interactive || cfg!(test) {
             self.test_actions.push((hit, location));
+            #[cfg(test)]
+            {
+                self.last_launch_mode = Some(match target {
+                    Target::AdminApp(_) => 2,
+                    Target::Command { mode, .. } | Target::Run { mode, .. } => mode,
+                    _ => 0,
+                });
+            }
             let key = if let Hit::App(i) = hit
                 && !location
             {
@@ -732,6 +767,26 @@ impl State {
         tx.scroll_into_view(key);
     }
 }
+fn launch_mode(mods: rune::Mods) -> u8 {
+    if mods.ctrl && mods.shift && !mods.alt && !mods.logo {
+        2
+    } else {
+        0
+    }
+}
+
+fn runnable_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "exe" | "cmd" | "bat" | "com" | "msc" | "lnk"
+            )
+        })
+}
+
 fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     if e.key == Key::Escape && s.shell.edit_mode {
         s.shell.editing(false);
@@ -749,6 +804,16 @@ fn keys(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(handled) = s.edit_key(e, tx) {
         return handled;
+    }
+    if e.key == Key::Enter && launch_mode(e.mods) == 2 && s.panel.is_none() {
+        let hit = match tx.focused() {
+            None | Some("search") => s.selected,
+            Some(key) => Hit::from_focus(key),
+        };
+        if let Some(hit) = hit {
+            s.activate_mode(hit, 2, tx);
+            return true;
+        }
     }
     if e.is_command('k') || e.key == Key::ContextMenu || e.key == Key::Function(10) && e.mods.shift
     {
