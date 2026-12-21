@@ -14,6 +14,8 @@ pub enum Command {
     GroupSelection,
     UnpinSelection,
     Launch(Hit, bool),
+    RunAdmin(Hit),
+    RunTerminal(Hit),
     Front,
     Groups,
     ToGroup(String),
@@ -1337,6 +1339,37 @@ impl State {
                 choices.push(("Open file location".into(), Launch(hit, true)));
                 self.files[i].name().to_owned()
             }
+            Hit::Setting(i) => search::SETTINGS[self.settings_hits[i].index].title.to_owned(),
+            Hit::Command(i) => {
+                choices[0].0 = "Run".into();
+                choices.push(("Run as administrator".into(), RunAdmin(hit)));
+                choices.push(("Run in terminal".into(), RunTerminal(hit)));
+                choices.push(("Open file location".into(), Launch(hit, true)));
+                self.command_hits[i].name.clone()
+            }
+            Hit::Quick(i) => match &self.quick_hits[i] {
+                search::QuickHit::Calc { formatted, .. } => {
+                    choices[0].0 = "Copy result".into();
+                    format!("= {formatted}")
+                }
+                search::QuickHit::Path { display, .. } => {
+                    choices.push(("Open file location".into(), Launch(hit, true)));
+                    display.clone()
+                }
+                search::QuickHit::Run {
+                    display,
+                    resolved_path,
+                    ..
+                } => {
+                    choices[0].0 = "Run".into();
+                    choices.push(("Run as administrator".into(), RunAdmin(hit)));
+                    choices.push(("Run in terminal".into(), RunTerminal(hit)));
+                    if resolved_path.is_some() {
+                        choices.push(("Open file location".into(), Launch(hit, true)));
+                    }
+                    display.clone()
+                }
+            },
         };
         (title, choices)
     }
@@ -1849,6 +1882,8 @@ impl State {
                 self.configure(id, cmd, tx)
             }
             Launch(hit, location) => self.activate(hit, location, tx),
+            RunAdmin(hit) => self.activate_mode(hit, 2, tx),
+            RunTerminal(hit) => self.activate_mode(hit, 3, tx),
             Pin(i) => self.pin(i, tx),
             Locate(id) => {
                 self.editor.category = None;

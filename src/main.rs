@@ -11,6 +11,7 @@ use editor::{Command, Editor, Panel};
 mod cache;
 mod fold;
 mod phone_card;
+mod search;
 mod smoke;
 mod taskbar;
 mod ui;
@@ -29,12 +30,18 @@ use workers::{Event, Target, Workers};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     App(usize),
+    Setting(usize),
+    Command(usize),
+    Quick(usize),
     File(usize),
 }
 impl Hit {
     fn key(self) -> String {
         match self {
             Self::App(i) => format!("app-{i}"),
+            Self::Setting(i) => format!("setting-{i}"),
+            Self::Command(i) => format!("cmd-{i}"),
+            Self::Quick(i) => format!("quick-{i}"),
             Self::File(i) => format!("file-{i}"),
         }
     }
@@ -42,6 +49,9 @@ impl Hit {
         let (prefix, n) = key.split_once('-')?;
         match prefix {
             "app" | "detail" | "recent" | "pin" => Some(Self::App(n.parse().ok()?)),
+            "setting" => Some(Self::Setting(n.parse().ok()?)),
+            "cmd" => Some(Self::Command(n.parse().ok()?)),
+            "quick" => Some(Self::Quick(n.parse().ok()?)),
             "file" => Some(Self::File(n.parse().ok()?)),
             _ => None,
         }
@@ -77,7 +87,14 @@ struct State {
     art_revision: u64,
     prefs: Prefs,
     field: TextEdit,
+    search_extras: bool,
+    commands_index: Vec<search::CommandEntry>,
     matches: Vec<usize>,
+    settings_hits: Vec<search::SettingHit>,
+    command_hits: Vec<search::CommandHit>,
+    quick_hits: Vec<search::QuickHit>,
+    quick_promoted: usize,
+    search_sections: Vec<search::SearchSection>,
     files: Vec<FileHit>,
     status: Status,
     generation: u64,
@@ -240,7 +257,14 @@ impl State {
             },
             prefs,
             field: TextEdit::new(""),
+            search_extras: !private_test,
+            commands_index: vec![],
             matches: vec![],
+            settings_hits: vec![],
+            command_hits: vec![],
+            quick_hits: vec![],
+            quick_promoted: 0,
+            search_sections: vec![],
             files: vec![],
             status: Status::Idle,
             generation: 0,
@@ -336,13 +360,28 @@ impl State {
     }
     fn order(&self) -> Vec<Hit> {
         if self.searching() {
-            return self
-                .matches
-                .iter()
-                .copied()
-                .map(Hit::App)
-                .chain((0..self.files.len()).map(Hit::File))
-                .collect();
+            let mut hits = Vec::new();
+            for &sec in &self.search_sections {
+                match sec {
+                    search::SearchSection::Promoted => {
+                        hits.extend((0..self.quick_promoted).map(Hit::Quick));
+                    }
+                    search::SearchSection::Apps => {
+                        hits.extend(self.matches.iter().copied().map(Hit::App));
+                    }
+                    search::SearchSection::Settings => {
+                        hits.extend((0..self.settings_hits.len()).map(Hit::Setting));
+                    }
+                    search::SearchSection::Commands => {
+                        hits.extend((0..self.command_hits.len()).map(Hit::Command));
+                    }
+                    search::SearchSection::FallbackRun => {
+                        hits.extend((self.quick_promoted..self.quick_hits.len()).map(Hit::Quick));
+                    }
+                }
+            }
+            hits.extend((0..self.files.len()).map(Hit::File));
+            return hits;
         }
         if self.prefs.app_view == board::AppView::Category {
             return catalog::category_groups(&self.apps)
@@ -379,14 +418,18 @@ impl State {
         hit.key()
     }
     fn rank(&mut self) {
-        self.matches = if self.searching() {
-            catalog::ranked(&self.apps, self.query())
-                .into_iter()
-                .take(6)
-                .collect()
-        } else {
-            vec![]
-        };
+        let outcome = search::evaluate(
+            &self.apps,
+            &self.commands_index,
+            self.query(),
+            self.search_extras,
+        );
+        self.matches = outcome.matches;
+        self.settings_hits = outcome.settings;
+        self.command_hits = outcome.commands;
+        self.quick_hits = outcome.quick;
+        self.quick_promoted = outcome.promoted_len;
+        self.search_sections = outcome.sections;
     }
     fn refresh(&mut self, tx: &mut Tx) {
         if !self.home() {
@@ -404,7 +447,7 @@ impl State {
         self.panel = None;
 
         self.rank();
-        self.selected = self.matches.first().copied().map(Hit::App);
+        self.selected = self.order().first().copied();
         let q = self.query().to_owned();
         self.status = if q.is_empty() {
             Status::Idle
@@ -472,6 +515,15 @@ impl State {
                     self.save()
                 }
             }
+            Event::Commands(cmds) => {
+                self.commands_index = cmds;
+                if self.searching() {
+                    self.rank();
+                    if self.panel.is_none() {
+                        self.selected = self.order().first().copied();
+                    }
+                }
+            }
             Event::Icons(icons) => {
                 self.art_revision += 1;
                 for (id, icon, color) in icons {
@@ -511,7 +563,13 @@ impl State {
                         self.prefs.opened(&k);
                         self.save();
                     }
-                    self.notice = Some("Opened".into());
+                    if !self
+                        .notice
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("Copied "))
+                    {
+                        self.notice = Some("Opened".into());
+                    }
                 } else {
                     self.notice =
                         Some("Couldn’t open this item. It may have moved or been removed.".into());
@@ -521,16 +579,58 @@ impl State {
         true
     }
     fn activate(&mut self, hit: Hit, location: bool, tx: &mut Tx) {
+        self.activate_mode(hit, u8::from(location), tx);
+    }
+    fn activate_mode(&mut self, hit: Hit, mode: u8, tx: &mut Tx) {
         if self.launching {
             return;
         }
         self.editor.category = None;
         self.dismiss(tx);
         self.notice = None;
+        let location = mode == 1;
+        let mut hide_after = true;
+        let mut copied_notice: Option<String> = None;
         let target = match hit {
             Hit::App(i) if location => Target::Reveal(self.apps[i].source.clone()),
             Hit::App(i) => Target::App(self.apps[i].source.clone()),
             Hit::File(i) => Target::File(self.files[i].clone(), location),
+            Hit::Setting(i) => Target::Setting(search::SETTINGS[self.settings_hits[i].index].action),
+            Hit::Command(i) => {
+                let c = &self.command_hits[i];
+                Target::Command {
+                    path: c.path.clone(),
+                    args: c.args.clone(),
+                    mode,
+                }
+            }
+            Hit::Quick(i) => match &self.quick_hits[i] {
+                search::QuickHit::Calc { value, .. } => {
+                    hide_after = false;
+                    copied_notice = Some(format!("Copied {value}"));
+                    Target::Copy(value.clone())
+                }
+                search::QuickHit::Path { path, .. } => Target::LocalPath(path.clone(), location),
+                search::QuickHit::Run {
+                    command,
+                    resolved_path,
+                    resolved_args,
+                    ..
+                } => {
+                    if let Some(path) = resolved_path {
+                        Target::Command {
+                            path: path.clone(),
+                            args: resolved_args.clone(),
+                            mode,
+                        }
+                    } else {
+                        Target::Run {
+                            command: command.clone(),
+                            mode,
+                        }
+                    }
+                }
+            },
         };
         if self.private_test || !self.interactive || cfg!(test) {
             self.test_actions.push((hit, location));
@@ -542,17 +642,25 @@ impl State {
                 None
             };
             self.receive(Event::Activated(key, true));
+            if let Some(msg) = copied_notice {
+                self.notice = Some(msg);
+            }
         } else if self
             .workers
             .as_ref()
             .is_some_and(|w| w.launch.send(target).is_ok())
         {
             self.launching = true;
+            if let Some(msg) = copied_notice {
+                self.notice = Some(msg);
+            }
         } else {
             self.notice = Some("Couldn’t start the selected item.".into());
             return;
         }
-        self.hide_after_launch();
+        if hide_after {
+            self.hide_after_launch();
+        }
     }
     fn selected_action(&self, tx: &Tx) -> Option<Hit> {
         tx.focused().and_then(Hit::from_focus).or(self.selected)

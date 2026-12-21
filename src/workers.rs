@@ -14,6 +14,7 @@ pub enum Event {
     Refreshed(Vec<App>, [usize; 3], i32),
     Profile(String, Option<Pixels>),
     BoardReady,
+    Commands(Vec<search::CommandEntry>),
     Files(u64, Result<Vec<FileHit>, i32>),
     Activated(Option<String>, bool),
 }
@@ -24,6 +25,18 @@ pub enum Target {
     System(SystemAction),
     Companion(std::sync::Weak<phone_card::PhoneCard>, phone_card::Link),
     File(FileHit, bool),
+    Setting(search::SettingAction),
+    Command {
+        path: String,
+        args: Option<String>,
+        mode: u8,
+    },
+    Run {
+        command: String,
+        mode: u8,
+    },
+    LocalPath(String, bool),
+    Copy(String),
 }
 pub struct Workers {
     pub events: Receiver<Event>,
@@ -117,6 +130,13 @@ pub fn start(s: &mut State, wake: rune::Waker) {
             let (name, picture) = windows::user_info();
             send(&tx, &w, Event::Profile(name, picture));
         });
+        let (tx, w) = (events.clone(), wake.clone());
+        std::thread::spawn(move || {
+            windows::background();
+            search::load_settings_language();
+            let cmds = search::scan_commands();
+            send(&tx, &w, Event::Commands(cmds));
+        });
     }
     let (launch, activations) = mpsc::channel();
     s.workers = Some(Workers {
@@ -145,6 +165,22 @@ pub fn start(s: &mut State, wake: rune::Waker) {
                 Target::Reveal(a) => (None, a.reveal()),
                 Target::App(a) => (Some(a.key()), a.launch()),
                 Target::File(f, location) => (None, f.open(location)),
+                Target::Setting(action) => (
+                    None,
+                    match action {
+                        search::SettingAction::Uri(uri) => windows::open_settings_uri(uri),
+                        search::SettingAction::SystemTool(exe, args) => {
+                            windows::run_command(exe, args, 0)
+                        }
+                    },
+                ),
+                Target::Command { path, args, mode } => (
+                    None,
+                    windows::run_command(&path, args.as_deref().unwrap_or(""), mode),
+                ),
+                Target::Run { command, mode } => (None, windows::run_raw(&command, mode)),
+                Target::LocalPath(path, reveal) => (None, windows::open_local_path(&path, reveal)),
+                Target::Copy(text) => (None, windows::copy_text(&text)),
             };
             if !send(&tx, &w, Event::Activated(key, success)) {
                 return;

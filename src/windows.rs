@@ -35,6 +35,17 @@ unsafe extern "C" {
     ) -> i32;
     fn fm_search(terms: *const u16, emit: Emit, ctx: *mut c_void) -> i32;
     fn fm_open(path: *const u16, mode: i32) -> i32;
+    fn fm_app_paths(emit: Emit, ctx: *mut c_void);
+    #[cfg(not(test))]
+    fn fm_open_settings_uri(uri: *const u16) -> i32;
+    #[cfg(not(test))]
+    fn fm_run_command(file: *const u16, args: *const u16, mode: i32) -> i32;
+    #[cfg(not(test))]
+    fn fm_run_raw(raw: *const u16, mode: i32) -> i32;
+    #[cfg(not(test))]
+    fn fm_open_local_path(path: *const u16, mode: i32) -> i32;
+    #[cfg(not(test))]
+    fn fm_copy_text(text: *const u16) -> i32;
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -69,6 +80,81 @@ pub fn open_companion(uri: &str) -> bool {
     }
     #[cfg(test)]
     false
+}
+pub fn app_paths() -> Vec<(String, String)> {
+    if cfg!(test) {
+        return vec![];
+    }
+    let mut rows = Vec::new();
+    unsafe { fm_app_paths(collect, context(&mut rows)) };
+    rows.into_iter().map(|r| (r.name, r.path)).collect()
+}
+pub fn open_settings_uri(uri: &str) -> bool {
+    if uri.contains('\0') {
+        return false;
+    }
+    #[cfg(not(test))]
+    unsafe {
+        fm_open_settings_uri(wide(uri).as_ptr()) == 1
+    }
+    #[cfg(test)]
+    false
+}
+pub fn run_command(file: &str, args: &str, mode: u8) -> bool {
+    if file.is_empty() || file.contains('\0') || args.contains('\0') {
+        return false;
+    }
+    #[cfg(not(test))]
+    unsafe {
+        fm_run_command(wide(file).as_ptr(), wide(args).as_ptr(), i32::from(mode)) == 1
+    }
+    #[cfg(test)]
+    {
+        let _ = (file, args, mode);
+        false
+    }
+}
+pub fn run_raw(command: &str, mode: u8) -> bool {
+    if command.trim().is_empty() || command.contains('\0') {
+        return false;
+    }
+    #[cfg(not(test))]
+    unsafe {
+        fm_run_raw(wide(command).as_ptr(), i32::from(mode)) == 1
+    }
+    #[cfg(test)]
+    {
+        let _ = (command, mode);
+        false
+    }
+}
+pub fn open_local_path(path: &str, reveal: bool) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    #[cfg(not(test))]
+    unsafe {
+        fm_open_local_path(wide(path).as_ptr(), i32::from(reveal)) == 1
+    }
+    #[cfg(test)]
+    {
+        let _ = (path, reveal);
+        false
+    }
+}
+pub fn copy_text(text: &str) -> bool {
+    if text.contains('\0') {
+        return false;
+    }
+    #[cfg(not(test))]
+    unsafe {
+        fm_copy_text(wide(text).as_ptr()) == 1
+    }
+    #[cfg(test)]
+    {
+        let _ = text;
+        false
+    }
 }
 pub(crate) unsafe fn string(p: *const u16) -> String {
     // SAFETY: the C++ adapter provides non-null, NUL-terminated UTF-16 for this callback.

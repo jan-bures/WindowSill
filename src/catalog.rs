@@ -441,6 +441,19 @@ fn score(name: &str, needle: &str) -> Option<(u8, usize)> {
             at,
         ));
     }
+    let tokens: Vec<&str> = needle.split_whitespace().collect();
+    if tokens.len() > 1 {
+        let words: Vec<&str> = name
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if tokens
+            .iter()
+            .all(|tok| words.iter().any(|w| w.starts_with(tok)))
+        {
+            return Some((2, 40 + name.len()));
+        }
+    }
     let initials: String = name
         .split(|c: char| !c.is_alphanumeric())
         .filter_map(|s| s.chars().next())
@@ -459,15 +472,48 @@ fn score(name: &str, needle: &str) -> Option<(u8, usize)> {
     }
     Some((5, cost))
 }
-pub fn ranked(apps: &[App], q: &str) -> Vec<usize> {
+fn exe_stem_score(identity: &str, needle: &str) -> Option<(u8, usize)> {
+    if needle.contains(char::is_whitespace) {
+        return None;
+    }
+    let target = identity.lines().next()?.trim().trim_matches('"');
+    let leaf = target.rsplit(['\\', '/']).next()?;
+    if leaf.is_empty() || leaf.contains('!') {
+        return None;
+    }
+    let low = leaf.to_ascii_lowercase();
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    if stem == needle || low == needle {
+        return Some((0, 1));
+    }
+    if needle.len() >= 2 && (stem.starts_with(needle) || low.starts_with(needle)) {
+        return Some((1, 50 + stem.len()));
+    }
+    None
+}
+pub fn ranked_scored(apps: &[App], q: &str) -> Vec<(usize, (u8, usize))> {
     let needle = q.trim().to_lowercase();
+    if needle.is_empty() {
+        return vec![];
+    }
     let mut scored: Vec<_> = apps
         .iter()
         .enumerate()
-        .filter_map(|(id, a)| Some((score(&a.folded, &needle)?, id)))
+        .filter_map(|(id, a)| {
+            let name_s = score(&a.folded, &needle);
+            let exe_s = exe_stem_score(&a.source.identity, &needle);
+            let best = match (name_s, exe_s) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            }?;
+            Some((best, id))
+        })
         .collect();
     scored.sort_unstable();
-    scored.into_iter().map(|(_, i)| i).collect()
+    scored.into_iter().map(|(s, i)| (i, s)).collect()
+}
+pub fn ranked(apps: &[App], q: &str) -> Vec<usize> {
+    ranked_scored(apps, q).into_iter().map(|(i, _)| i).collect()
 }
 
 pub fn is_teams(identity: &str) -> bool {

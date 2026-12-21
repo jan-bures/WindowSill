@@ -152,11 +152,11 @@ fn heading(t: Theme, w: f32, title: &str) -> El {
 fn search(s: &State, t: Theme, w: f32) -> El {
     let mut field = text_input(&s.field, style(13.5, 400.))
         .key("search")
-        .label("Search apps and files")
+        .label("Search apps, settings, files, or run a command")
         .autofocus()
         .single_line()
         .color(t.fg)
-        .placeholder("Search apps and files", t.muted)
+        .placeholder("Search apps, settings, files, or run a command", t.muted)
         .grow(1.)
         .min_w(0.)
         .on_edit(|s: &mut State| &mut s.field)
@@ -457,6 +457,75 @@ fn result_row(s: &State, t: Theme, w: f32, hit: Hit) -> El {
                 .child(glyph(shape, 24., t.accent));
             return line(s, t, w, hit, f.name(), sub, icon);
         }
+        Hit::Setting(i) => {
+            let entry = &search::SETTINGS[s.settings_hits[i].index];
+            let icon = el()
+                .size(32., 32.)
+                .radius(7.)
+                .fill(t.accent.alpha(0.14))
+                .center()
+                .child(glyph(entry.glyph, 17., t.accent));
+            return line(s, t, w, hit, entry.title, entry.category.to_owned(), icon);
+        }
+        Hit::Command(i) => {
+            let c = &s.command_hits[i];
+            let icon = el()
+                .size(32., 32.)
+                .radius(7.)
+                .fill(t.fg.alpha(0.08))
+                .center()
+                .child(glyph('\u{e756}', 17., t.fg));
+            return line(s, t, w, hit, &c.name, c.dir.clone(), icon);
+        }
+        Hit::Quick(i) => match &s.quick_hits[i] {
+            search::QuickHit::Calc {
+                expr, formatted, ..
+            } => {
+                let icon = el()
+                    .size(32., 32.)
+                    .radius(7.)
+                    .fill(t.accent.alpha(0.16))
+                    .center()
+                    .child(glyph('\u{e8ef}', 17., t.accent));
+                let title = format!("= {formatted}");
+                let sub = format!("{expr} · Press Enter to copy");
+                return line(s, t, w, hit, &title, sub, icon);
+            }
+            search::QuickHit::Path {
+                display,
+                path,
+                folder,
+            } => {
+                let shape = if *folder { '\u{e8b7}' } else { '\u{e8a5}' };
+                let icon = el()
+                    .size(32., 32.)
+                    .radius(7.)
+                    .fill(t.accent.alpha(0.14))
+                    .center()
+                    .child(glyph(shape, 18., t.accent));
+                let sub = if path.eq_ignore_ascii_case(display) {
+                    if *folder {
+                        "Open folder".to_owned()
+                    } else {
+                        "Open file".to_owned()
+                    }
+                } else {
+                    path.clone()
+                };
+                return line(s, t, w, hit, display, sub, icon);
+            }
+            search::QuickHit::Run {
+                display, subtitle, ..
+            } => {
+                let icon = el()
+                    .size(32., 32.)
+                    .radius(7.)
+                    .fill(t.accent.alpha(0.14))
+                    .center()
+                    .child(glyph('\u{e756}', 17., t.accent));
+                return line(s, t, w, hit, display, subtitle.clone(), icon);
+            }
+        },
     };
     line(s, t, w, hit, name, subtitle, icon)
 }
@@ -507,6 +576,39 @@ fn line(s: &State, t: Theme, w: f32, hit: Hit, name: &str, subtitle: String, ico
                 .on_press(move |s: &mut State, tx: &mut Tx| s.activate(hit, true, tx)),
             "Open file location",
         ),
+        Hit::Setting(_) => {
+            return row().size(w, 55.).min_h(55.).child(b);
+        }
+        Hit::Command(i) => tip(
+            s,
+            btn(format!("cmd-loc-{i}"), "Open file location", t)
+                .child(glyph('\u{e8a7}', 16., t.muted))
+                .on_press(move |s: &mut State, tx: &mut Tx| s.activate(hit, true, tx)),
+            "Open file location",
+        ),
+        Hit::Quick(i) => match &s.quick_hits[i] {
+            search::QuickHit::Calc { .. } => tip(
+                s,
+                btn(format!("quick-copy-{i}"), "Copy result", t)
+                    .child(glyph('\u{e8c8}', 16., t.muted))
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.activate(hit, false, tx)),
+                "Copy result",
+            ),
+            search::QuickHit::Path { .. } => tip(
+                s,
+                btn(format!("quick-loc-{i}"), "Open file location", t)
+                    .child(glyph('\u{e8a7}', 16., t.muted))
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.activate(hit, true, tx)),
+                "Open file location",
+            ),
+            search::QuickHit::Run { .. } => tip(
+                s,
+                btn(format!("quick-admin-{i}"), "Run as administrator", t)
+                    .child(glyph('\u{ea18}', 16., t.muted))
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.activate_mode(hit, 2, tx)),
+                "Run as administrator",
+            ),
+        },
     };
     row()
         .size(w, 55.)
@@ -527,26 +629,73 @@ fn line(s: &State, t: Theme, w: f32, hit: Hit, name: &str, subtitle: String, ico
 fn results(s: &State, t: Theme, w: f32) -> El {
     let mut out = col().w(w).gap(3.);
     if s.searching() {
-        out = out.child(heading(t, w, "Apps"));
-        if s.matches.is_empty() {
-            out = out.child(
-                label(
-                    if s.loading {
-                        "Loading apps…"
-                    } else {
-                        "No matching apps"
-                    },
-                    14.,
-                    400.,
-                    t.muted,
-                )
-                .h(35.),
-            );
+        let mut rendered_section = false;
+        for &sec in &s.search_sections {
+            if rendered_section {
+                out = out.child(el().min_h(7.));
+            }
+            match sec {
+                search::SearchSection::Promoted => {
+                    let title = match s.quick_hits.first() {
+                        Some(search::QuickHit::Calc { .. }) => "Calculator",
+                        Some(search::QuickHit::Path { .. }) => "Path",
+                        _ => "Run",
+                    };
+                    out = out.child(heading(t, w, title));
+                    for i in 0..s.quick_promoted {
+                        out = out.child(result_row(s, t, w, Hit::Quick(i)));
+                    }
+                    rendered_section = true;
+                }
+                search::SearchSection::Apps => {
+                    out = out.child(heading(t, w, "Apps"));
+                    if s.matches.is_empty() {
+                        out = out.child(
+                            label(
+                                if s.loading {
+                                    "Loading apps…"
+                                } else {
+                                    "No matching apps"
+                                },
+                                14.,
+                                400.,
+                                t.muted,
+                            )
+                            .h(35.),
+                        );
+                    }
+                    for &i in &s.matches {
+                        out = out.child(result_row(s, t, w, Hit::App(i)));
+                    }
+                    rendered_section = true;
+                }
+                search::SearchSection::Settings => {
+                    out = out.child(heading(t, w, "Settings"));
+                    for i in 0..s.settings_hits.len() {
+                        out = out.child(result_row(s, t, w, Hit::Setting(i)));
+                    }
+                    rendered_section = true;
+                }
+                search::SearchSection::Commands => {
+                    out = out.child(heading(t, w, "Commands"));
+                    for i in 0..s.command_hits.len() {
+                        out = out.child(result_row(s, t, w, Hit::Command(i)));
+                    }
+                    rendered_section = true;
+                }
+                search::SearchSection::FallbackRun => {
+                    out = out.child(heading(t, w, "Run"));
+                    for i in s.quick_promoted..s.quick_hits.len() {
+                        out = out.child(result_row(s, t, w, Hit::Quick(i)));
+                    }
+                    rendered_section = true;
+                }
+            }
         }
-        for &i in &s.matches {
-            out = out.child(result_row(s, t, w, Hit::App(i)));
+        if rendered_section {
+            out = out.child(el().min_h(7.));
         }
-        out = out.child(el().min_h(7.)).child(heading(t, w, "Files"));
+        out = out.child(heading(t, w, "Files"));
         let hint = match s.status {
             Status::Pending => "Searching the Windows index…",
             Status::Slow => "Windows Search is taking longer than usual.",

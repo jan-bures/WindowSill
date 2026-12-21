@@ -771,6 +771,178 @@ extern "C" int fm_open_companion_uri(PCWSTR uri) noexcept {
     return SUCCEEDED(com.hr) &&
         INT_PTR(ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL))>32;
 }
+
+static bool safe_uri_chars(PCWSTR uri) {
+    if (!uri || !*uri || wcsnlen_s(uri, 2049) > 2048) return false;
+    for (auto p = uri; *p; ++p) {
+        WORD kind = 0;
+        if (!GetStringTypeW(CT_CTYPE1, p, 1, &kind) || (kind & (C1_SPACE | C1_CNTRL)) ||
+            (*p >= 0x7f && *p <= 0x9f) || *p == 0xa0 || *p == 0x1680 ||
+            (*p >= 0x2000 && *p <= 0x200a) || *p == 0x2028 || *p == 0x2029 ||
+            *p == 0x202f || *p == 0x205f || *p == 0x3000) return false;
+    }
+    return true;
+}
+
+static wstring expand_env_str(PCWSTR text) {
+    if (!text || !*text) return {};
+    DWORD needed = ExpandEnvironmentStringsW(text, nullptr, 0);
+    if (!needed || needed > 32768) return text;
+    wstring out(needed, L'\0');
+    DWORD written = ExpandEnvironmentStringsW(text, out.data(), needed);
+    if (!written || written > needed) return text;
+    out.resize(written - 1);
+    return out;
+}
+
+static void enum_app_paths_root(HKEY root, Row emit, void *ctx) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths",
+                      0, KEY_READ, &key) != ERROR_SUCCESS)
+        return;
+    for (DWORD i = 0; i < 4096; ++i) {
+        wchar_t sub[260]{};
+        DWORD sub_len = ARRAYSIZE(sub);
+        if (RegEnumKeyExW(key, i, sub, &sub_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+            break;
+        wchar_t val[4096]{};
+        DWORD bytes = sizeof(val);
+        if (RegGetValueW(key, sub, nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                         nullptr, val, &bytes) == ERROR_SUCCESS && val[0]) {
+            emit(ctx, 0, sub, val, L"");
+        }
+    }
+    RegCloseKey(key);
+}
+
+extern "C" void fm_app_paths(Row emit, void *ctx) noexcept try {
+    if (!emit) return;
+    enum_app_paths_root(HKEY_CURRENT_USER, emit, ctx);
+    enum_app_paths_root(HKEY_LOCAL_MACHINE, emit, ctx);
+} catch (...) {}
+
+extern "C" int fm_open_settings_uri(PCWSTR uri) noexcept try {
+    if (!interactive || !safe_uri_chars(uri) ||
+        (_wcsnicmp(uri, L"ms-settings:", 12) && _wcsnicmp(uri, L"ms-screenclip:", 14)))
+        return 0;
+    Apartment com;
+    return SUCCEEDED(com.hr) && open_literal(uri);
+} catch (...) { return 0; }
+
+static bool shell_exec_with_dir(PCWSTR verb, PCWSTR file, PCWSTR args, const wstring &dir) {
+    SHELLEXECUTEINFOW info{sizeof(info)};
+    info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    info.lpVerb = verb;
+    info.lpFile = file;
+    info.lpParameters = (args && *args) ? args : nullptr;
+    info.lpDirectory = dir.empty() ? nullptr : dir.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&info) != FALSE;
+}
+
+static bool launch_in_terminal(const wstring &cmdline, const wstring &dir) {
+    wstring params = L"/k ";
+    params += cmdline;
+    return shell_exec_with_dir(L"open", L"cmd.exe", params.c_str(), dir);
+}
+
+extern "C" int fm_run_command(PCWSTR file, PCWSTR args, int mode) noexcept try {
+    if (!interactive || !file || !*file || wcsnlen_s(file, 4097) > 4096) return 0;
+    if (file[0] == L'\\' && file[1] == L'\\') return 0;
+    Apartment com;
+    if (FAILED(com.hr)) return 0;
+    wstring path = file;
+    if (mode == 1) {
+        return local(path) != INVALID_FILE_ATTRIBUTES && reveal(path);
+    }
+    wstring dir = known(FOLDERID_Profile);
+    if (mode == 3) {
+        wstring full = L"\"" + path + L"\"";
+        if (args && *args) {
+            full += L" ";
+            full += args;
+        }
+        return launch_in_terminal(full, dir);
+    }
+    PCWSTR verb = (mode == 2) ? L"runas" : L"open";
+    return shell_exec_with_dir(verb, path.c_str(), args, dir);
+} catch (...) { return 0; }
+
+extern "C" int fm_run_raw(PCWSTR raw, int mode) noexcept try {
+    if (!interactive || !raw || !*raw || wcsnlen_s(raw, 4097) > 4096) return 0;
+    Apartment com;
+    if (FAILED(com.hr)) return 0;
+    wstring expanded = expand_env_str(raw);
+    while (!expanded.empty() && iswspace(expanded.front())) expanded.erase(expanded.begin());
+    while (!expanded.empty() && iswspace(expanded.back())) expanded.pop_back();
+    if (expanded.empty()) return 0;
+    wstring dir = known(FOLDERID_Profile);
+    if (mode == 3) {
+        return launch_in_terminal(expanded, dir);
+    }
+    PCWSTR verb = (mode == 2) ? L"runas" : L"open";
+    // First try direct execution as a single path/URI if it exists as a local file/dir or starts with a scheme.
+    if (expanded.find(L"://") != wstring::npos ||
+        !_wcsnicmp(expanded.c_str(), L"ms-settings:", 12) ||
+        !_wcsnicmp(expanded.c_str(), L"shell:", 6)) {
+        return shell_exec_with_dir(verb, expanded.c_str(), nullptr, dir);
+    }
+    wstring target, args;
+    if (expanded.front() == L'"') {
+        auto end = expanded.find(L'"', 1);
+        if (end != wstring::npos) {
+            target = expanded.substr(1, end - 1);
+            args = expanded.substr(end + 1);
+        } else {
+            target = expanded.substr(1);
+        }
+    } else if (GetFileAttributesW(expanded.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        target = expanded;
+    } else {
+        auto sp = expanded.find_first_of(L" \t");
+        if (sp != wstring::npos) {
+            target = expanded.substr(0, sp);
+            args = expanded.substr(sp + 1);
+        } else {
+            target = expanded;
+        }
+    }
+    while (!args.empty() && iswspace(args.front())) args.erase(args.begin());
+    if (target.empty()) return 0;
+    return shell_exec_with_dir(verb, target.c_str(), args.c_str(), dir);
+} catch (...) { return 0; }
+
+extern "C" int fm_open_local_path(PCWSTR path, int mode) noexcept try {
+    if (!interactive || !path || !*path || wcsnlen_s(path, 4097) > 4096) return 0;
+    if (path[0] == L'\\' && path[1] == L'\\') return 0;
+    Apartment com;
+    if (FAILED(com.hr)) return 0;
+    wstring p = path;
+    if (local(p) == INVALID_FILE_ATTRIBUTES) return 0;
+    if (mode == 1) return reveal(p);
+    return shell_exec_with_dir(L"open", p.c_str(), nullptr, L"");
+} catch (...) { return 0; }
+
+extern "C" int fm_copy_text(PCWSTR text) noexcept {
+    if (!interactive || !text) return 0;
+    size_t len = wcsnlen_s(text, 65536);
+    if (!OpenClipboard(nullptr)) return 0;
+    bool ok = false;
+    if (EmptyClipboard()) {
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (len + 1) * sizeof(wchar_t));
+        if (mem) {
+            if (auto *dst = static_cast<wchar_t *>(GlobalLock(mem))) {
+                memcpy(dst, text, len * sizeof(wchar_t));
+                dst[len] = L'\0';
+                GlobalUnlock(mem);
+                ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+            }
+            if (!ok) GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+    return ok ? 1 : 0;
+}
 extern "C" int fm_power_action(int kind) noexcept{
     if(!interactive||kind<0||kind>3)return 0;
     if(kind==0)return LockWorkStation()!=FALSE;
