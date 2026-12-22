@@ -212,6 +212,9 @@ pub struct Shell {
     hotkeys: Option<std::sync::mpsc::Receiver<hotkeys::ShellHotkey>>,
     #[cfg(test)]
     pub(crate) last_window_action: Option<(u64, i32)>,
+    /// Draws the acrylic that Windows adds to real windows, for the README images.
+    #[cfg(test)]
+    pub(crate) showcase_acrylic: bool,
     native_fallback: Option<(Surface, u64, f32, u64)>,
     pub edit_mode: bool,
     pub drop_target: Option<ModuleDrag>,

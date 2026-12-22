@@ -256,11 +256,11 @@ When the **AI Usage** taskbar module is enabled, WindowSill includes a built-in 
 - **Claude** (`claude -p --no-session-persistence /usage`)
 - **Codex** (`codex app-server --stdio` → `account/rateLimits/read`)
 - **Antigravity** (`agy -p /usage --output-format json`)
-- **OpenCode Go** (`opencode api --standalone GET /api/experimental/usage/limits`)
+- **OpenCode Go** (HTTPS GET to `https://opencode.ai/zen/go/v1/usage`, or the server saved with your OpenCode login, using OpenCode's local credentials, redirects disabled)
 - **Devin** (pinned HTTPS POST to `https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus` using Devin's local `credentials.toml`, redirects disabled)
 - **Grok Build** (`grok usage --json`)
 
-Sanitized percentage/reset observations are cached locally in `%LOCALAPPDATA%\WindowSill\usage_observations.json` to compute pacing (`On pace` / `Fast pace` / `Exhausted`). If you also want a standalone terminal CLI & agent skill, see [agent-usage](https://github.com/jan-bures/agent-usage).
+Sanitized percentage/reset observations are cached locally in `%LOCALAPPDATA%\WindowSill\usage_observations.json` to compute pacing (the flyout flags `Fast pace` and `Exhausted`). If you also want a standalone terminal CLI & agent skill, see [agent-usage](https://github.com/jan-bures/agent-usage).
 
 ---
 

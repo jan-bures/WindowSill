@@ -6581,7 +6581,10 @@ fn generate_readme_showcase() {
     s.shell.enabled = true;
     s.system_accent = 0x0078d4;
     s.phone.card = Some(phone_card::synthetic().into());
-    s.shell.clock = [14, 38, 16, 12, 2026];
+    s.shell.showcase_acrylic = true;
+    // The live tiles show the real date, so the clock above them has to match.
+    let [year, month, _, day, hour, minute, ..] = adapters::http::time(catalog::now(), true);
+    s.shell.clock = [hour, minute, day, month, year];
     s.shell.right = taskbar::right::Right::fixture();
     s.live.http = Arc::new(FixtureHttp {
         showcase: true,
@@ -7045,6 +7048,11 @@ fn generate_readme_showcase() {
             s.live
                 .view(s.prefs.app(id).unwrap())
                 .is_some_and(|v| v.status == LiveStatus::Active)
+        }) && live_ids.iter().any(|id| {
+            matches!(
+                s.live.view(s.prefs.app(id).unwrap()).map(|v| &v.payload),
+                Some(adapters::LivePayload::Spotify { saved: Some(_), .. })
+            )
         })
     });
     rt.pointer_move(20., 20.);
@@ -7057,6 +7065,7 @@ fn generate_readme_showcase() {
     rt.update(|s, _| {
         s.prefs.dark = true;
         s.shell.open = None;
+        s.shell.clock = [1, 5, 16, 12, 2026];
     });
     settle(&mut rt);
     click(&mut rt, "widget-AiUsage");
@@ -7072,6 +7081,7 @@ fn generate_readme_showcase() {
     rt.update(|s, _| {
         s.prefs.dark = true;
         s.shell.dismiss();
+        s.shell.clock = [14, 38, 16, 12, 2026];
     });
     settle(&mut rt);
     click(&mut rt, "calendar");

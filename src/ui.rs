@@ -210,6 +210,12 @@ fn rounded_material(menu: El, s: &State, t: Theme, _: f32, _: f32, radius: f32) 
             Color::BLACK.alpha(0.09)
         },
     );
+    #[cfg(test)]
+    if s.shell.showcase_acrylic {
+        // The tints of tb_apply_acrylic.
+        let tint = rgb(if s.prefs.dark { 0x2c2c2c } else { 0xfcfcfc });
+        return menu.fill(tint.alpha(217. / 255.)).backdrop_blur(30.);
+    }
     if s.acrylic() {
         menu
     } else {
