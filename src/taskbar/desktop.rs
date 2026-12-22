@@ -47,6 +47,7 @@ unsafe extern "C" {
         acrylic: bool,
         click_through: bool,
     );
+    pub fn tb_set_active_monitors(monitors: *const u64, count: usize);
 
     pub fn tb_start_window(bounds: *const Rect) -> u64;
     pub fn tb_animate() -> bool;

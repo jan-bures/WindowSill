@@ -23,6 +23,14 @@ pub(super) enum StartAnim {
     },
 }
 impl StartAnim {
+    pub fn monitor(self) -> Option<u64> {
+        match self {
+            Self::Closed => None,
+            Self::Opening { monitor, .. }
+            | Self::Open { monitor }
+            | Self::Closing { monitor, .. } => Some(monitor),
+        }
+    }
     pub fn moving(self) -> bool {
         matches!(self, Self::Opening { .. } | Self::Closing { .. })
     }

@@ -47,6 +47,12 @@ A fast, native Windows 11 desktop shell replacement written in Rust and [Rune](h
 
 ---
 
+## Start search
+
+Press `Win+S` to search apps, files, Windows Settings, and commands. Settings search accepts English and terms from the Windows display language. For example, on a Czech desktop, `nastaveni zvuku` and `sound` both find Sound settings.
+
+Type `pwsh` to find the PowerShell app when its Windows execution alias is registered. Add arguments such as `pwsh -NoProfile` to run the command directly. You can also enter a local path or a calculation.
+
 ## Building from Source
 
 ### Prerequisites
@@ -92,6 +98,7 @@ The built executable is at `target\release\window-sill.exe` (packaged for distri
 - `Win+N` — Open Notifications flyout
 - `Win+1` .. `Win+9` — Switch to or launch pinned/running taskbar apps in order
 - `Ctrl+E` (in Start) — Toggle tile Edit Mode (`Ctrl+Z` to undo)
+- `Ctrl+Shift+Enter` or `Ctrl+Shift+click` — Request administrator privileges for a supported app or command in Start or search.
 
 ---
 

@@ -656,6 +656,7 @@ fn centered_above_negotiated_bar_and_clamped() {
 fn fullscreen_drop_and_restore_is_monitor_local() {
     unsafe extern "C" {
         fn tb_covered(r: Rect, bounds: Rect, visible: bool) -> bool;
+        fn tb_bar_lowered(covered: bool, shell_active: bool) -> bool;
     }
     let m = monitor(96);
     let other = Rect {
@@ -668,7 +669,46 @@ fn fullscreen_drop_and_restore_is_monitor_local() {
         assert!(!tb_covered(m.bounds, other, true));
         assert!(!tb_covered(m.work, m.bounds, true));
         assert!(!tb_covered(m.bounds, m.bounds, false));
+        // A fullscreen window lowers the bar unless a shell surface is active on that monitor.
+        assert!(tb_bar_lowered(true, false));
+        assert!(!tb_bar_lowered(true, true));
+        assert!(!tb_bar_lowered(false, false));
+        assert!(!tb_bar_lowered(false, true));
     }
+}
+#[test]
+fn shell_surfaces_keep_only_their_monitor_bar_raised_over_fullscreen() {
+    let mut shell = Shell::default();
+    let now = Instant::now();
+    assert!(shell.active_bar_monitors().is_empty());
+
+    // Pressing Win opens Start on monitor 7, raising monitor 7's taskbar.
+    shell.position_start(7, (1044., 760.), false);
+    assert_eq!(shell.active_bar_monitors(), vec![7]);
+
+    // While Start's closing animation is still running, keep monitor 7's bar visible.
+    shell.open = None;
+    shell.start_anim.open(now, 7, shell.dock, false);
+    shell.start_anim.close(now, 7, shell.dock, true);
+    assert_eq!(shell.active_bar_monitors(), vec![7]);
+
+    // Once Start finishes hiding, monitor 7 is released back to fullscreen detection.
+    shell.start_anim = StartAnim::Closed;
+    shell.finish_hide();
+    assert!(shell.active_bar_monitors().is_empty());
+
+    // Flyouts and pending native tray launches keep only their monitor raised.
+    shell.popup = Some(Popup::new(Surface::Notifications, 9, String::new()));
+    assert_eq!(shell.active_bar_monitors(), vec![9]);
+    shell.dismiss();
+    assert!(shell.active_bar_monitors().is_empty());
+
+    shell.serial = 4;
+    shell.native_pending = Some((4, 11));
+    assert_eq!(shell.active_bar_monitors(), vec![11]);
+    // A newer serial automatically invalidates a stale pending native launch.
+    shell.serial = 5;
+    assert!(shell.active_bar_monitors().is_empty());
 }
 #[test]
 fn invalid_activation_targets_are_not_pins() {

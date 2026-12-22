@@ -213,7 +213,10 @@ pub struct Shell {
     pub usage: ai_usage::Usage,
     pub seek: Option<(Instant, f32)>,
     native_watch: Option<native_flyout::Watch>,
+    native_pending: Option<(u64, u64)>,
     native_blur: Option<(Surface, u64, Instant)>,
+    active_bars: Vec<u64>,
+    defer_bar_sync: bool,
     dismiss_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     blurred: Option<(Surface, u64, Instant)>,
     launcher: Option<rune::AppHandle<State>>,
@@ -259,9 +262,64 @@ impl Shell {
         monitors.sort_by_key(|m| (m.primary == 0, m.bounds.x, m.bounds.y, m.id));
         monitors
     }
+    pub(super) fn active_bar_monitors(&self) -> Vec<u64> {
+        let mut monitors = Vec::new();
+        let mut add = |id: u64| {
+            if !monitors.contains(&id) {
+                monitors.push(id);
+            }
+        };
+        if self.edit_mode {
+            for &id in self.bars.keys() {
+                add(id);
+            }
+        }
+        if let Some(id) = self.open {
+            add(id);
+        }
+        if let Some(id) = self.start_anim.monitor() {
+            add(id);
+        }
+        if let Some(p) = &self.popup {
+            add(p.monitor);
+        }
+        if let Some(p) = &self.overflow_preview {
+            add(p.monitor);
+        }
+        if let Some(w) = &self.native_watch {
+            add(w.monitor);
+        }
+        if let Some((serial, id)) = self.native_pending
+            && (serial == 0 || serial == self.serial)
+        {
+            add(id);
+        }
+        monitors.sort_unstable();
+        monitors
+    }
+    pub(super) fn sync_active_monitors(&mut self) {
+        if self.defer_bar_sync {
+            return;
+        }
+        let monitors = self.active_bar_monitors();
+        if monitors == self.active_bars {
+            return;
+        }
+        self.active_bars = monitors;
+        if !cfg!(test) && self.enabled {
+            unsafe {
+                desktop::tb_set_active_monitors(
+                    self.active_bars.as_ptr(),
+                    self.active_bars.len(),
+                );
+            }
+        }
+    }
     pub fn editing(&mut self, active: bool) {
         let monitor = self.popup.as_ref().map(|p| p.monitor);
+        self.defer_bar_sync = true;
         self.edit_mode = active;
+        self.native_pending = None;
         self.drop_target = None;
         self.drag = None;
         self.hide_start();
@@ -273,6 +331,8 @@ impl Shell {
             unsafe { desktop::tb_focus_bar(id) }
         }
         self.dismiss();
+        self.defer_bar_sync = false;
+        self.sync_active_monitors();
     }
     pub fn start(&mut self, wake: rune::Waker, pins: Vec<String>) {
         if self.enabled && !cfg!(test) {
@@ -321,6 +381,7 @@ impl Shell {
                 }
             }
         }
+        self.sync_active_monitors();
     }
     fn prepare_native_tray(&mut self) {
         // A blur may already have started the closing animation. Finish it
@@ -384,6 +445,7 @@ impl Shell {
             }
             h.close();
         }
+        self.sync_active_monitors();
     }
     pub fn dismiss(&mut self) {
         self.dismiss_overflow_preview();
@@ -414,14 +476,18 @@ impl Shell {
         {
             self.media_marquee = None;
         }
+        self.sync_active_monitors();
     }
     pub fn toggle_start(&mut self, id: u64, size: (f32, f32), phone: bool) {
+        self.defer_bar_sync = true;
         self.dismiss();
         if self.open == Some(id) {
             self.hide_start();
-            return;
+        } else {
+            self.position_start(id, size, phone);
         }
-        self.position_start(id, size, phone);
+        self.defer_bar_sync = false;
+        self.sync_active_monitors();
     }
 
     pub fn phone_open(&self) -> bool {
@@ -537,7 +603,7 @@ impl Shell {
         self.move_cards();
     }
     pub fn position_start(&mut self, id: u64, size: (f32, f32), phone: bool) {
-        if let Some(h) = &self.launcher {
+        if let Some(h) = self.launcher.clone() {
             let Some((m, bar)) = desktop::placement(id) else {
                 return;
             };
@@ -601,6 +667,9 @@ impl Shell {
                 tx.focus("search", false);
                 tx.instant();
             });
+            self.open = Some(id);
+            self.native_pending = None;
+            self.sync_active_monitors();
             h.open();
             // The first open creates the window asynchronously. Reapply the physical
             // bounds once Rune has processed the logical resize and monitor change.
@@ -610,8 +679,11 @@ impl Shell {
                     s.shell.anchor_start()
                 }
             });
+        } else {
+            self.open = Some(id);
+            self.native_pending = None;
+            self.sync_active_monitors();
         }
-        self.open = Some(id);
     }
 }
 
@@ -988,11 +1060,14 @@ impl State {
         self.native_tray(id, x, 0., Surface::Overflow, tx)
     }
     fn native_tray(&mut self, id: u64, x: f32, width: f32, kind: Surface, tx: &mut Tx) {
+        self.shell.native_pending = Some((0, id));
         self.shell.prepare_native_tray();
         if self.interactive_bar()
             && let Some(handle) = self.shell.launcher.clone()
         {
             if self.shell.toggle_native(id, kind) {
+                self.shell.native_pending = None;
+                self.shell.sync_active_monitors();
                 tx.instant();
                 return;
             }
@@ -1000,6 +1075,8 @@ impl State {
             // if another surface has already replaced this request.
             self.shell.serial += 1;
             let serial = self.shell.serial;
+            self.shell.native_pending = Some((serial, id));
+            self.shell.sync_active_monitors();
             let current = move |s: &State| {
                 s.interactive_bar()
                     && s.shell.serial == serial
@@ -1010,6 +1087,10 @@ impl State {
             // Queue behind the hide/close requests on Rune's UI thread.
             handle.clone().update(move |s, _| {
                 if !current(s) {
+                    if s.shell.native_pending == Some((serial, id)) {
+                        s.shell.native_pending = None;
+                        s.shell.sync_active_monitors();
+                    }
                     return;
                 }
                 std::thread::spawn(move || {
@@ -1025,17 +1106,23 @@ impl State {
                         _ => desktop::open_native_systray_overflow(),
                     });
                     handle.update(move |s, tx| {
+                        if s.shell.native_pending == Some((serial, id)) {
+                            s.shell.native_pending = None;
+                        }
                         if current(s) {
                             if lease.0 == 0 {
                                 s.show_surface(id, String::new(), x, kind, tx)
                             } else {
                                 s.shell.watch_native(kind, id, x, width, lease, before, tx);
                             }
+                        } else {
+                            s.shell.sync_active_monitors();
                         }
                     });
                 });
             });
         } else {
+            self.shell.native_pending = None;
             self.show_surface(id, String::new(), x, kind, tx);
         }
     }
@@ -1334,6 +1421,13 @@ impl State {
         self.shell.tooltip = Some(Tooltip { kind, handle });
     }
     pub fn show_surface(&mut self, id: u64, key: String, x: f32, kind: Surface, tx: &mut Tx) {
+        let prev = self.shell.defer_bar_sync;
+        self.shell.defer_bar_sync = true;
+        self.show_surface_inner(id, key, x, kind, tx);
+        self.shell.defer_bar_sync = prev;
+        self.shell.sync_active_monitors();
+    }
+    fn show_surface_inner(&mut self, id: u64, key: String, x: f32, kind: Surface, tx: &mut Tx) {
         if self.shell.drag.is_some() || self.live.locked {
             return;
         }
@@ -1623,6 +1717,7 @@ impl State {
             }
         }
         self.shell.overflow_preview = Some(popup);
+        self.shell.sync_active_monitors();
         tx.instant();
         tx.wake_after(Duration::from_millis(32));
     }
@@ -2200,7 +2295,9 @@ impl State {
         let mut dirty = shell.animate_start(tx) || changed;
         if self.live.locked {
             shell.native_watch = None;
+            shell.native_pending = None;
             shell.native_blur = None;
+            shell.sync_active_monitors();
         } else {
             dirty |= shell.poll_native(tx);
             if let Some((kind, id, x, serial)) = shell.native_fallback.take()

@@ -71,7 +71,7 @@ pub(super) struct Watch {
     lease: Lease,
     before: u64,
     kind: Surface,
-    monitor: u64,
+    pub(super) monitor: u64,
     button: Rect,
     hwnd: u64,
     since: Instant,
@@ -152,6 +152,7 @@ impl Shell {
                 return true;
             }
             self.close_native(w.kind, w.hwnd);
+            self.sync_active_monitors();
             if w.kind == kind {
                 return true;
             }
@@ -212,6 +213,7 @@ impl Shell {
             x,
             serial: self.serial,
         });
+        self.sync_active_monitors();
         self.poll_native(tx);
         tx.instant();
     }
@@ -262,6 +264,7 @@ impl Shell {
                 if !keyboard && fallback_due(opening, w.cancel_on_visible, now - w.since) {
                     self.native_fallback = Some((w.kind, w.monitor, w.x, w.serial));
                 }
+                self.sync_active_monitors();
                 return !opening;
             }
         } else {
@@ -284,10 +287,12 @@ impl Shell {
             }
             if w.lease.0 > 1 && !unsafe { tb_tray_lease(w.lease.0, true) } {
                 self.native_highlight(w.kind, false);
+                self.sync_active_monitors();
                 return true;
             }
             if w.cancel_on_visible {
                 self.close_native(w.kind, hwnd);
+                self.sync_active_monitors();
                 return true;
             }
             let buttons = unsafe { tb_flyout_buttons() };
@@ -301,6 +306,7 @@ impl Shell {
                 })
             {
                 self.close_native(w.kind, hwnd);
+                self.sync_active_monitors();
                 return true;
             }
             w.buttons = buttons;

@@ -801,7 +801,7 @@ fn codex_usage(now: i64) -> RawProvider {
     let init = json!({
         "id": 1,
         "method": "initialize",
-        "params": { "clientInfo": { "name": "WindowSill", "version": "0.25" } }
+        "params": { "clientInfo": { "name": "WindowSill", "version": env!("CARGO_PKG_VERSION") } }
     });
     let mut result_val = None;
     let mut auth_error = false;

@@ -115,6 +115,7 @@ void maintain(bool restart);
 std::atomic<bool> enabled{}, dirty{}, display{};
 std::mutex guard;
 std::unordered_set<HWND> bars, registered;
+std::unordered_set<HMONITOR> activeMonitors;
 constexpr UINT callback = WM_APP + 0x511;
 struct Monitor {
   HMONITOR id;
@@ -149,7 +150,7 @@ void remove(HWND h) {
 }
 struct Dock {
   HMONITOR monitor;
-  bool busy = false, lowered = false;
+  bool busy = false, lowered = false, shellActive = false;
   bool positionPending = false;
   ULONGLONG lastPosChanged = 0;
   int workRepairAttempts = 0;
@@ -275,6 +276,9 @@ extern "C" bool tb_covered(RECT r, RECT bounds, bool visible) noexcept {
   return visible && r.left <= bounds.left && r.top <= bounds.top &&
          r.right >= bounds.right && r.bottom >= bounds.bottom;
 }
+extern "C" bool tb_bar_lowered(bool covered, bool shell_active) noexcept {
+  return covered && !shell_active;
+}
 static bool isShellOrDesktop(HWND w) {
   if (w == GetShellWindow() || w == GetDesktopWindow())
     return true;
@@ -286,45 +290,48 @@ static bool isShellOrDesktop(HWND w) {
          !wcscmp(cls, L"Shell_SecondaryTrayWnd");
 }
 void fullscreen(HWND h, Dock &dock) {
-  Monitor m{};
   bool covered = false;
-  if (info(dock.monitor, m)) {
-    const DWORD self = GetCurrentProcessId();
-    for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
-      if (!IsWindowVisible(w) || IsIconic(w) || isShellOrDesktop(w))
-        continue;
-      DWORD pid = 0;
-      if (!GetWindowThreadProcessId(w, &pid) || pid == self)
-        continue;
-      auto ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
-      if ((ex & WS_EX_TOOLWINDOW) ||
-          ((ex & WS_EX_NOACTIVATE) && !(ex & WS_EX_APPWINDOW)))
-        continue;
-      DWORD cloaked = 0;
-      if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked,
-                                          sizeof(cloaked))) &&
-          cloaked)
-        continue;
-      RECT r{}, inter{};
-      if (!GetWindowRect(w, &r) || !IntersectRect(&inter, &r, &m.bounds) ||
-          MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) != dock.monitor)
-        continue;
-      if (tb_covered(r, m.bounds, true)) {
-        covered = true;
+  if (!dock.shellActive) {
+    Monitor m{};
+    if (info(dock.monitor, m)) {
+      const DWORD self = GetCurrentProcessId();
+      for (HWND w = GetTopWindow(nullptr); w; w = GetWindow(w, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(w) || IsIconic(w) || isShellOrDesktop(w))
+          continue;
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(w, &pid) || pid == self)
+          continue;
+        auto ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if ((ex & WS_EX_TOOLWINDOW) ||
+            ((ex & WS_EX_NOACTIVATE) && !(ex & WS_EX_APPWINDOW)))
+          continue;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked,
+                                            sizeof(cloaked))) &&
+            cloaked)
+          continue;
+        RECT r{}, inter{};
+        if (!GetWindowRect(w, &r) || !IntersectRect(&inter, &r, &m.bounds) ||
+            MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) != dock.monitor)
+          continue;
+        if (tb_covered(r, m.bounds, true)) {
+          covered = true;
+          break;
+        }
+        // Small always-on-top overlays (e.g. PiP) should not raise the bar over
+        // a fullscreen window behind them on this monitor.
+        if (ex & WS_EX_TOPMOST)
+          continue;
         break;
       }
-      // Small always-on-top overlays (e.g. PiP) should not raise the bar over
-      // a fullscreen window behind them on this monitor.
-      if (ex & WS_EX_TOPMOST)
-        continue;
-      break;
     }
   }
-  if (dock.lowered != covered) {
-    dock.lowered = covered;
-    SetWindowPos(h, covered ? HWND_BOTTOM : HWND_TOPMOST, 0, 0, 0, 0,
+  const bool lowered = tb_bar_lowered(covered, dock.shellActive);
+  if (dock.lowered != lowered) {
+    dock.lowered = lowered;
+    SetWindowPos(h, lowered ? HWND_BOTTOM : HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    dock.sync(h,true);
+    dock.sync(h, true);
   }
 }
 LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id,
@@ -462,6 +469,38 @@ void maintain(bool restart) {
     OutputDebugStringW(L"WindowSill: retrying bar placement on next check.\n");
 }
 } // namespace
+extern "C" void tb_set_active_monitors(const HMONITOR *monitors,
+                                       size_t count) noexcept {
+  if (!tb_interactive())
+    return;
+  std::unordered_set<HMONITOR> next;
+  if (monitors) {
+    for (size_t i = 0; i < count; ++i)
+      next.insert(monitors[i]);
+  }
+  {
+    std::lock_guard lock(guard);
+    activeMonitors = next;
+  }
+  for (auto h : allBars()) {
+    DWORD_PTR ptr = 0;
+    if (!GetWindowSubclass(h, procedure, callback, &ptr))
+      continue;
+    auto &d = *reinterpret_cast<Dock *>(ptr);
+    const bool active = next.count(d.monitor) != 0;
+    if (d.shellActive == active)
+      continue;
+    d.shellActive = active;
+    if (active) {
+      d.lowered = false;
+      SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      d.sync(h, true);
+    } else {
+      fullscreen(h, d);
+    }
+  }
+}
 extern "C" void tb_sync_pills(HMONITOR monitor, const RECT *rects, size_t count, bool dark, bool acrylic, bool click_through) noexcept {
   if (!tb_interactive() || count > 12) return;
   for (auto h : allBars()) {
@@ -517,6 +556,10 @@ extern "C" void tb_cleanup() noexcept {
   tb_dwm_preview_clear();
   tb_restore_native_notifications();
   enabled = false;
+  {
+    std::lock_guard barLock(guard);
+    activeMonitors.clear();
+  }
   for (auto h : allBars()) {
     DWORD_PTR ptr = 0;
     if (GetWindowSubclass(h,procedure,callback,&ptr))
@@ -573,6 +616,7 @@ extern "C" void tb_dock(HWND h, HMONITOR monitor) noexcept {
     std::lock_guard barLock(guard);
     if (!enabled)
       return;
+    d->shellActive = activeMonitors.count(monitor) != 0;
     bars.insert(h);
   }
   if (replacing && !shell_hide(false))
