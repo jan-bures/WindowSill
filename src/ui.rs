@@ -28,44 +28,97 @@ pub(crate) fn tip(s: &State, el: El, text: impl Into<String>) -> El {
 fn rgb(n: u32) -> Color {
     Color::srgb(n)
 }
+// WinUI 2.8 theme resources, so app-drawn surfaces sit next to Explorer's own.
 #[derive(Clone, Copy)]
 struct Theme {
+    dark: bool,
     scale: f32,
+    /// SubtleFillColorSecondary
     hover: Color,
     fg: Color,
     muted: Color,
     bg: Color,
+    /// Opaque fill for surfaces that cover other content, such as open lists.
     field: Color,
     accent: Color,
+    /// TextOnAccentFillColorPrimary
+    on_accent: Color,
     hot: Color,
+    /// CardBackgroundFillColorDefault and its stroke
+    card: Color,
+    card_line: Color,
+    /// ControlFillColorDefault, Secondary and the elevation border
+    control: Color,
+    control_hot: Color,
+    control_line: Color,
+    control_base: Color,
+    divider: Color,
+    /// ControlStrongStrokeColorDefault
+    strong: Color,
+    caution: Color,
+    critical: Color,
 }
 impl Theme {
+    fn of(s: &State, scale: f32) -> Self {
+        let accent = rgb(s.accents[usize::from(s.prefs.dark)]);
+        Self {
+            accent,
+            ..Self::new(s.prefs.dark, scale)
+        }
+    }
     fn new(dark: bool, scale: f32) -> Self {
+        let accent = rgb(ACCENTS[usize::from(dark)]);
         if dark {
             Self {
+                dark,
                 scale,
                 hover: WHITE.alpha(0.06),
                 fg: rgb(0xffffff),
                 muted: rgb(0xc5c5c5),
                 bg: rgb(0x202020),
                 field: rgb(0x2c2c2c),
-                accent: rgb(0x60cdff),
+                accent,
+                on_accent: Color::BLACK,
                 hot: rgb(0x383838),
+                card: WHITE.alpha(0.05),
+                card_line: Color::BLACK.alpha(0.10),
+                control: WHITE.alpha(0.06),
+                control_hot: WHITE.alpha(0.084),
+                control_line: WHITE.alpha(0.07),
+                control_base: WHITE.alpha(0.09),
+                divider: WHITE.alpha(0.084),
+                strong: WHITE.alpha(0.545),
+                caution: rgb(0xfce100),
+                critical: rgb(0xff99a4),
             }
         } else {
             Self {
+                dark,
                 scale,
                 hover: Color::BLACK.alpha(0.037),
                 fg: rgb(0x1a1a1a),
                 muted: rgb(0x5d5d5d),
                 bg: rgb(0xf3f3f3),
-                field: WHITE,
-                accent: rgb(0x005fb8),
+                field: rgb(0xf9f9f9),
+                accent,
+                on_accent: WHITE,
                 hot: rgb(0xe8e8e8),
+                card: WHITE.alpha(0.70),
+                card_line: Color::BLACK.alpha(0.058),
+                control: WHITE.alpha(0.70),
+                control_hot: rgb(0xf9f9f9).alpha(0.50),
+                control_line: Color::BLACK.alpha(0.058),
+                control_base: Color::BLACK.alpha(0.16),
+                divider: Color::BLACK.alpha(0.08),
+                strong: Color::BLACK.alpha(0.446),
+                caution: rgb(0x9d5d00),
+                critical: rgb(0xc42b1c),
             }
         }
     }
 }
+/// AccentDark1 and AccentLight2 of the default Windows accent.
+pub(crate) const ACCENTS: [u32; 2] = [0x005fb8, 0x60cdff];
 fn style(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
         .family(Family::Named("Segoe UI Variable Text, Segoe UI"))
@@ -73,6 +126,28 @@ fn style(size: f32, weight: f32) -> TextStyle {
 }
 fn label(t: impl Into<String>, size: f32, weight: f32, c: Color) -> El {
     text(t.into()).font(style(size, weight)).color(c)
+}
+// The Windows 11 type ramp: Caption, Body, Body Strong and Subtitle.
+fn ramp(t: impl Into<String>, face: &'static str, size: f32, weight: f32, lh: f32, c: Color) -> El {
+    text(t.into())
+        .font(
+            TextStyle::new(size, weight)
+                .family(Family::Named(face))
+                .lh(lh),
+        )
+        .color(c)
+}
+fn caption(t: impl Into<String>, c: Color) -> El {
+    ramp(t, "Segoe UI Variable Small, Segoe UI", 12., 400., 16., c)
+}
+fn body(t: impl Into<String>, c: Color) -> El {
+    ramp(t, "Segoe UI Variable Text, Segoe UI", 14., 400., 20., c)
+}
+fn strong(t: impl Into<String>, c: Color) -> El {
+    ramp(t, "Segoe UI Variable Text, Segoe UI", 14., 600., 20., c)
+}
+fn subtitle(t: impl Into<String>, c: Color) -> El {
+    ramp(t, "Segoe UI Variable Display, Segoe UI", 20., 600., 28., c).role("heading")
 }
 fn glyph(ch: char, size: f32, c: Color) -> El {
     text(ch.to_string())
@@ -93,52 +168,53 @@ fn btn(key: impl Into<String>, name: impl Into<String>, t: Theme) -> El {
         .center()
         .hover_fill(t.hover)
         .border(1., Color::BLACK.alpha(0.))
-        .hover_border(Color::BLACK.alpha(0.06))
         .press_brightness(0.90)
         .focus_ring(2., -2., t.accent)
+}
+/// A standard button of a known size, with WinUI's one-pixel elevation edge.
+fn control(t: Theme, key: impl Into<String>, name: impl Into<String>, w: f32, h: f32) -> El {
+    let line = 1. / t.scale;
+    btn(key, name, t)
+        .size(w, h)
+        .radius(4.)
+        .fill(t.control)
+        .hover_fill(t.control_hot)
+        .border(line, t.control_line)
+        .press_brightness(0.96)
+        .child(
+            el().absolute(3., if t.dark { 0. } else { h - line })
+                .size((w - 6.).max(0.), line)
+                .fill(t.control_base)
+                .inert(),
+        )
+}
+/// The command strip that closes Explorer's flyouts, with its divider.
+fn footer_band(t: Theme, w: f32, h: f32, band: f32) -> El {
+    el().absolute(0., h - band)
+        .size(w, band)
+        .fill(t.fg.alpha(if t.dark { 0.02 } else { 0.03 }))
+        .child(el().size(w, 1. / t.scale).fill(t.divider))
+        .inert()
 }
 fn material(menu: El, s: &State, t: Theme, w: f32, h: f32) -> El {
     rounded_material(menu, s, t, w, h, 8.)
 }
-fn rounded_material(menu: El, s: &State, t: Theme, w: f32, h: f32, radius: f32) -> El {
-    let tint = match (s.acrylic(), s.prefs.dark) {
-        (true, false) => 0.66,
-        (true, true) => 0.62,
-        (false, false) => 0.96,
-        (false, true) => 0.92,
-    };
-    menu.radius(radius)
-        .clip_rounded(radius)
-        .fill(t.bg.alpha(tint))
-        .border(
-            1. / t.scale,
-            if s.prefs.dark {
-                WHITE.alpha(0.09)
-            } else {
-                Color::BLACK.alpha(0.08)
-            },
-        )
-        .child(
-            el().absolute(1., 1.)
-                .size(w - 2., h - 2.)
-                .clip_rounded(radius - 1.)
-                .pixels(&s.grain)
-                .inert(),
-        )
-}
-
-// A single deterministic, low-opacity texture avoids frame-to-frame shimmer.
-pub(crate) fn grain() -> Pixels {
-    let mut seed = 0x94d0_a3c7u32;
-    let mut rgba = Vec::with_capacity(800 * 600 * 4);
-    for _ in 0..800 * 600 {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let v = (seed >> 24) as u8;
-        rgba.extend_from_slice(&[v, v, v, 6]);
+/// The window's own acrylic is the background. Only the hairline that Explorer
+/// draws around its flyouts, or the solid fallback, is painted here.
+fn rounded_material(menu: El, s: &State, t: Theme, _: f32, _: f32, radius: f32) -> El {
+    let menu = menu.radius(radius).clip_rounded(radius).border(
+        1. / t.scale,
+        if s.prefs.dark {
+            rgb(0x757575).alpha(0.40)
+        } else {
+            Color::BLACK.alpha(0.09)
+        },
+    );
+    if s.acrylic() {
+        menu
+    } else {
+        menu.fill(t.field)
     }
-    Pixels::from_rgba(800, 600, rgba)
 }
 
 fn heading(t: Theme, w: f32, title: &str) -> El {
@@ -265,7 +341,7 @@ fn home(s: &State, t: Theme, w: f32, height: f32, reduced: bool) -> El {
                 .radius(5.)
                 .fill(t.accent)
                 .hover_fill(t.accent.alpha(0.88))
-                .child(label("Done", 14., 600., t.field))
+                .child(label("Done", 14., 400., t.on_accent))
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.set_editing(false);
                     s.restore(tx);
@@ -938,7 +1014,7 @@ fn add_resize_handles(mut root: El, w: f32, h: f32, include_left: bool, tag: &'s
 
 pub(crate) fn phone_window(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
-    let t = Theme::new(s.prefs.dark, cx.env().scale);
+    let t = Theme::of(s, cx.env().scale);
     if s.live.locked {
         return el();
     }
@@ -964,7 +1040,7 @@ pub(crate) fn phone_window(s: &State, cx: &mut Cx<State>) -> El {
 }
 pub(crate) fn tooltip_window(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
-    let t = Theme::new(s.prefs.dark, cx.env().scale);
+    let t = Theme::of(s, cx.env().scale);
     if s.live.locked {
         return el();
     }
@@ -973,61 +1049,27 @@ pub(crate) fn tooltip_window(s: &State, cx: &mut Cx<State>) -> El {
     };
     match &tip.kind {
         crate::taskbar::TooltipKind::AiUsage(lines) => {
-            let mut box_el = col()
-                .size(w, h)
-                .pl(12.)
-                .pr(12.)
-                .pt(9.)
-                .pb(9.)
-                .gap(2.)
-                .radius(8.)
-                .clip_rounded(8.)
-                .fill(t.field.alpha(if s.acrylic() { 0.86 } else { 0.96 }))
-                .border(1. / t.scale, t.fg.alpha(0.14));
+            let mut box_el = col().size(w, h).pl(12.).pr(12.).pt(8.).pb(10.).gap(2.);
             for (i, line) in lines.iter().enumerate() {
                 box_el = box_el.child(
-                    label(
-                        line,
-                        if i == 0 { 12. } else { 11.5 },
-                        if i == 0 { 600. } else { 400. },
-                        if i == 0 { t.fg } else { t.muted },
-                    )
-                    .w((w - 24.).max(0.))
-                    .truncate(),
+                    caption(line, if i == 0 { t.fg } else { t.muted })
+                        .w((w - 24.).max(0.))
+                        .truncate(),
                 );
             }
-            box_el
+            rounded_material(box_el, s, t, w, h, 4.)
         }
         crate::taskbar::TooltipKind::Text(lines) => {
-            let mut box_el = col()
-                .size(w, h)
-                .pl(10.)
-                .pr(10.)
-                .pt(7.)
-                .pb(7.)
-                .gap(2.)
-                .radius(6.)
-                .clip_rounded(6.)
-                .fill(t.field.alpha(if s.acrylic() { 0.88 } else { 0.97 }))
-                .border(1. / t.scale, t.fg.alpha(0.14));
+            let mut box_el = col().size(w, h).pl(10.).pr(10.).pt(6.).pb(8.).gap(1.);
             for (i, line) in lines.iter().enumerate() {
                 box_el = box_el.child(
-                    label(
-                        line,
-                        if i == 0 { 12. } else { 11.5 },
-                        if i == 0 && lines.len() > 1 {
-                            600.
-                        } else {
-                            400.
-                        },
-                        if i == 0 { t.fg } else { t.muted },
-                    )
-                    .w((w - 20.).max(0.))
-                    .wrap_anywhere()
-                    .max_lines(4),
+                    caption(line, if i == 0 { t.fg } else { t.muted })
+                        .w((w - 20.).max(0.))
+                        .wrap_anywhere()
+                        .max_lines(4),
                 );
             }
-            box_el
+            rounded_material(box_el, s, t, w, h, 4.)
         }
         crate::taskbar::TooltipKind::PhonePreview(i) => companion::preview_card(s, t, *i)
             .map(|c| c.size(w, h))
@@ -1061,7 +1103,7 @@ pub(crate) fn workspace(s: &State, cx: &mut Cx<State>, size: (f32, f32)) -> El {
     } else {
         window
     };
-    let t = Theme::new(s.prefs.dark, cx.env().scale);
+    let t = Theme::of(s, cx.env().scale);
     cx.help_look(tooltip(t, s.prefs.dark));
     let pad = board::LAUNCHER_PAD / 2.;
     let usable = w - board::LAUNCHER_PAD - board::FRAME_MARGIN;

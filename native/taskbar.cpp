@@ -48,6 +48,33 @@ extern "C" bool tb_transparency() noexcept {
       L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
       L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &value, &bytes) != ERROR_SUCCESS || value != 0;
 }
+namespace {
+struct AccentPolicy {
+  int state, flags;
+  DWORD tint; // AABBGGRR
+  int animation;
+};
+struct CompositionAttribute {
+  int id;
+  void *data;
+  SIZE_T size;
+};
+// DWM's documented transient backdrop only blurs behind an active window that
+// keeps its caption or sizing frame. Flyout cards, previews and taskbar pills
+// have neither, so DWM paints them a flat grey instead. The accent policy has
+// no such condition, and this tint reproduces WinUI's AcrylicBackgroundFill.
+bool blurBehind(HWND h, bool on, bool dark) noexcept {
+  using Set = BOOL(WINAPI *)(HWND, CompositionAttribute *);
+  static const auto set = reinterpret_cast<Set>(GetProcAddress(
+      GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
+  if (!set) return false;
+  constexpr int disabled = 0, acrylic = 4, accentPolicy = 19;
+  AccentPolicy policy{on ? acrylic : disabled, on ? 2 : 0,
+                      on ? (dark ? 0xd92c2c2cu : 0xd9fcfcfcu) : 0u, 0};
+  CompositionAttribute data{accentPolicy, &policy, sizeof(policy)};
+  return set(h, &data) != FALSE;
+}
+} // namespace
 extern "C" bool tb_apply_acrylic(HWND h, bool dark, int corner_pref, bool enabled) noexcept {
   if (!tb_interactive() || !localWindow(h)) return false;
   // Winit borderless windows keep WS_CAPTION / WS_BORDER / WS_SYSMENU and
@@ -73,8 +100,8 @@ extern "C" bool tb_apply_acrylic(HWND h, bool dark, int corner_pref, bool enable
       !(GetWindowTextW(h, title, ARRAYSIZE(title)) && wcscmp(title, L"WindowSill") == 0);
   const DWORD none = 0xfffffffe;
   const bool active = enabled && tb_transparency();
-  const int type = active ? 3 : 1;
-  const MARGINS margins = active ? MARGINS{-1,-1,-1,-1} : MARGINS{};
+  const int no_backdrop = 1;
+  const MARGINS margins{};
   const auto policy = DWMNCRP_USEWINDOWSTYLE;
   DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
   DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &exclude_peek, sizeof(exclude_peek));
@@ -82,7 +109,8 @@ extern "C" bool tb_apply_acrylic(HWND h, bool dark, int corner_pref, bool enable
   DwmSetWindowAttribute(h, 33, &corner_pref, sizeof(corner_pref));
   DwmSetWindowAttribute(h, 34, &none, sizeof(none));
   DwmExtendFrameIntoClientArea(h, &margins);
-  return SUCCEEDED(DwmSetWindowAttribute(h, 38, &type, sizeof(type))) && active;
+  DwmSetWindowAttribute(h, 38, &no_backdrop, sizeof(no_backdrop));
+  return blurBehind(h, active, dark) && active;
 }
 namespace {
 LRESULT CALLBACK pillProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
@@ -783,6 +811,14 @@ struct Canvas {
   }
 };
 } // namespace
+// The frontmost window that Windows itself would activate next.
+HWND top_task_window() noexcept {
+  DWORD pid = 0;
+  for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT))
+    if (eligible(h, pid) && !IsIconic(h))
+      return h;
+  return nullptr;
+}
 extern "C" void tb_hooks(bool start) noexcept {
   if (start && enabled) {
     for (DWORD e :

@@ -10,6 +10,20 @@ extern "C" DWORD fm_accent() noexcept {
     BOOL opaque;
     return SUCCEEDED(DwmGetColorizationColor(&color, &opaque)) ? color & 0xffffff : 0x0067c0;
 }
+// Explorer stores eight RGBA shades, lightest first. WinUI fills with Dark1 in
+// light mode and Light2 in dark mode. The caller's defaults stay when absent.
+extern "C" void fm_accents(DWORD *shades) noexcept {
+    BYTE p[32];
+    DWORD bytes = sizeof(p);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                     L"AccentPalette", RRF_RT_REG_BINARY, nullptr, p, &bytes) != ERROR_SUCCESS ||
+        bytes != sizeof(p))
+        return;
+    auto shade = [&](int i) { return RGB(p[i * 4 + 2], p[i * 4 + 1], p[i * 4]); };
+    shades[0] = shade(4);
+    shades[1] = shade(1);
+}
 #include <commctrl.h>
 #include <cmath>
 #include <cstdint>

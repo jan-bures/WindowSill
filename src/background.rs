@@ -4,11 +4,18 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 unsafe extern "C" {
     fn fm_accent() -> u32;
+    fn fm_accents(shades: *mut u32);
     fn fm_pick_background(path: *mut u16) -> i32;
     fn fm_decode_background(path: *const u16, dest: *mut u8, capacity: u32) -> i32;
 }
 pub fn accent() -> u32 {
     unsafe { fm_accent() }
+}
+/// The shades Windows uses for accent fills in light and dark mode.
+pub fn accents() -> [u32; 2] {
+    let mut shades = crate::ui::ACCENTS;
+    unsafe { fm_accents(shades.as_mut_ptr()) };
+    shades
 }
 type ResultImage = Result<Option<(String, Pixels)>, ()>;
 fn read(path: Option<String>) -> ResultImage {

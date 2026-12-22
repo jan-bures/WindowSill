@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <atomic>
+#include <mutex>
 #include <ole2.h>
 #include <shlobj.h>
 #include <string>
@@ -324,6 +326,259 @@ extern "C" ULONGLONG tb_native_input(HasExe has_exe, void *ctx) noexcept {
 extern "C" ULONGLONG tb_native_overflow() noexcept {
   return invoke_chrome(1, nullptr, nullptr);
 }
+
+// Explorer's own context menus. Its taskbar stays hidden while WindowSill
+// replaces it, but the XAML island still answers UI Automation and places the
+// menu relative to the button. Moving the island first therefore puts the real
+// menu, submenus included, above WindowSill's button.
+extern "C" bool tb_replacing() noexcept;
+void shell_home_islands(HWND bar) noexcept;
+HWND top_task_window() noexcept;
+namespace {
+enum NativeMenu { StartMenu = 1, NetworkMenu, SoundMenu, ClockMenu };
+struct MenuTarget {
+  ComPtr<IUIAutomationElement> element;
+  HWND island{};
+  RECT rect{};
+};
+MenuTarget find_menu_target(IUIAutomation *u, HWND bar, int kind) {
+  std::vector<HWND> islands;
+  EnumChildWindows(
+      bar,
+      [](HWND child, LPARAM lp) -> BOOL {
+        wchar_t cls[96]{};
+        if (GetClassNameW(child, cls, ARRAYSIZE(cls)) &&
+            !wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge"))
+          reinterpret_cast<std::vector<HWND> *>(lp)->push_back(child);
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&islands));
+  ComPtr<IUIAutomationCondition> buttons;
+  VARIANT v{};
+  v.vt = VT_I4;
+  v.lVal = UIA_ButtonControlTypeId;
+  if (FAILED(u->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &buttons)))
+    return {};
+  for (HWND island : islands) {
+    ComPtr<IUIAutomationElement> root;
+    ComPtr<IUIAutomationElementArray> items;
+    if (FAILED(u->ElementFromHandle(island, &root)) || !root ||
+        FAILED(root->FindAll(TreeScope_Descendants, buttons.Get(), &items)) ||
+        !items)
+      continue;
+    int n = 0;
+    items->get_Length(&n);
+    MenuTarget best;
+    for (int i = 0; i < n && i < 256; ++i) {
+      ComPtr<IUIAutomationElement> item;
+      RECT r{};
+      if (FAILED(items->GetElement(i, &item)) || !item)
+        continue;
+      auto cls = property(item.Get(), UIA_ClassNamePropertyId);
+      bool match =
+          kind == StartMenu
+              ? property(item.Get(), UIA_AutomationIdPropertyId) == L"StartButton"
+          : kind == NetworkMenu ? cls == L"SystemTray.AccentButton"
+          : kind == SoundMenu   ? cls == L"SystemTray.OmniButtonRight"
+                                : cls == L"SystemTray.OmniButton";
+      if (!match || FAILED(item->get_CurrentBoundingRectangle(&r)) ||
+          r.right <= r.left)
+        continue;
+      // The network button is the accent button closest to the volume button.
+      if (!best.element || r.right > best.rect.right)
+        best = {item, island, r};
+    }
+    if (best.element)
+      return best;
+  }
+  return {};
+}
+struct Popup {
+  HWND window;
+  RECT rect;
+};
+std::vector<Popup> popups(DWORD explorer) {
+  std::vector<Popup> found;
+  for (HWND h = nullptr;
+       (h = FindWindowExW(nullptr, h, L"Xaml_WindowedPopupClass", nullptr));) {
+    DWORD pid = 0;
+    RECT r{};
+    if (!IsWindowVisible(h) || !GetWindowThreadProcessId(h, &pid) ||
+        pid != explorer || !GetWindowRect(h, &r))
+      continue;
+    found.push_back({h, r});
+  }
+  return found;
+}
+// Tooltips use the same window class, so skip what was already on screen.
+HWND find_menu(DWORD explorer, const std::vector<Popup> &before) {
+  for (auto &popup : popups(explorer)) {
+    bool old = false;
+    for (auto &b : before)
+      old |= b.window == popup.window && EqualRect(&b.rect, &popup.rect);
+    if (!old)
+      return popup.window;
+  }
+  return nullptr;
+}
+bool over_popup(DWORD explorer) {
+  POINT cursor{};
+  GetCursorPos(&cursor);
+  for (auto &popup : popups(explorer))
+    if (PtInRect(&popup.rect, cursor))
+      return true;
+  return false;
+}
+bool pressed(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+int pressed_buttons() {
+  return (pressed(VK_LBUTTON) ? 1 : 0) | (pressed(VK_RBUTTON) ? 2 : 0) |
+         (pressed(VK_MBUTTON) ? 4 : 0);
+}
+// Windows only honours the process behind the latest input, and Explorer took
+// the last key or click. An empty mouse event moves that right here.
+void take_foreground(HWND window) {
+  INPUT nothing{};
+  nothing.type = INPUT_MOUSE;
+  SendInput(1, &nothing, sizeof(INPUT));
+  SetForegroundWindow(window);
+}
+std::mutex menu_lock;
+std::atomic<unsigned> menu_request{};
+} // namespace
+
+// Blocks until the menu closes, so it needs a worker thread. False means that
+// Explorer showed nothing and the caller should open its own menu.
+extern "C" bool tb_native_menu(int kind, int center, int bottom) noexcept {
+  try {
+    const unsigned request = ++menu_request;
+    std::lock_guard lock(menu_lock);
+    if (request != menu_request)
+      return true; // A newer right-click owns the menu.
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    DWORD pid = 0, shell = 0;
+    // An Explorer taskbar that is still on screen must not be rearranged.
+    if (!tb_interactive() || !tb_replacing() || !bar ||
+        !GetWindowThreadProcessId(bar, &pid) ||
+        !GetWindowThreadProcessId(GetShellWindow(), &shell) || pid != shell)
+      return false;
+    Apartment com;
+    ComPtr<IUIAutomation> u;
+    if (FAILED(com.hr) ||
+        FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&u))))
+      return false;
+    struct Home {
+      HWND bar;
+      ~Home() { shell_home_islands(bar); }
+    } home{bar};
+    shell_home_islands(bar);
+    static HWND last{};
+    if (HWND now = GetForegroundWindow(); now != bar)
+      last = now;
+    const HWND previous = last;
+    AllowSetForegroundWindow(ASFW_ANY);
+    // Opening the menu activates the hidden taskbar, which then slides between
+    // its autohide positions. Let that finish before measuring anything.
+    take_foreground(bar);
+    RECT rest{};
+    for (int i = 0, still = 0; i < 20 && still < 3; ++i) {
+      Sleep(15);
+      RECT r{};
+      GetWindowRect(bar, &r);
+      still = GetForegroundWindow() == bar && EqualRect(&r, &rest) ? still + 1 : 0;
+      rest = r;
+    }
+    // WindowSill's bar never activates, so a press on it would leave the menu
+    // open. Close it by handing focus back, unless Windows already moved it.
+    // Explorer's hidden button would otherwise keep it and show its tooltip.
+    auto refocus = [&] {
+      if (GetForegroundWindow() != bar)
+        return;
+      // A WindowSill flyout that had focus is gone by now.
+      const bool back = IsWindow(previous) && IsWindowVisible(previous);
+      const HWND next = back ? previous : top_task_window();
+      take_foreground(next ? next : GetShellWindow());
+    };
+    auto target = find_menu_target(u.Get(), bar, kind);
+    ComPtr<IUIAutomationElement3> element;
+    if (!target.element || FAILED(target.element.As(&element))) {
+      refocus();
+      return false;
+    }
+    // Explorer leaves this much space between a menu and its button.
+    const int gap = MulDiv(14, GetDpiForWindow(bar), 96);
+    const RECT &r = target.rect;
+    if (!SetWindowPos(target.island, nullptr, center - (r.left + r.right) / 2,
+                      bottom + gap - r.top, 0, 0,
+                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                          SWP_NOSENDCHANGING)) {
+      refocus();
+      return false;
+    }
+    Sleep(30);
+    const auto before = popups(pid);
+    if (FAILED(element->ShowContextMenu())) {
+      refocus();
+      return false;
+    }
+    const auto limit = GetTickCount64() + 1500;
+    HWND menu = nullptr;
+    while (!(menu = find_menu(pid, before))) {
+      if (GetTickCount64() > limit || request != menu_request) {
+        refocus();
+        return request != menu_request;
+      }
+      Sleep(10);
+    }
+    auto dismiss = [&] {
+      for (int i = 0; i < 8 && IsWindowVisible(menu); ++i)
+        Sleep(15);
+      refocus();
+      for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 10 && IsWindowVisible(menu); ++j)
+          Sleep(15);
+        if (!IsWindowVisible(menu) || GetForegroundWindow() != bar)
+          return;
+        INPUT keys[2]{};
+        keys[0].type = keys[1].type = INPUT_KEYBOARD;
+        keys[0].ki.wVk = keys[1].ki.wVk = VK_ESCAPE;
+        keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, keys, sizeof(INPUT));
+      }
+    };
+    int buttons = pressed_buttons();
+    bool dismissed = false;
+    ULONGLONG escaped = 0;
+    GetAsyncKeyState(VK_ESCAPE); // Forget presses from before the menu.
+    while (IsWindowVisible(menu)) {
+      Sleep(15);
+      const bool open = IsWindowVisible(menu);
+      const int now = pressed_buttons();
+      // The low bit also reports a tap that fell between two polls.
+      if (GetAsyncKeyState(VK_ESCAPE) & 0x8001)
+        escaped = GetTickCount64();
+      if (request != menu_request || !tb_interactive() ||
+          ((now & ~buttons) && open && !over_popup(pid))) {
+        dismiss();
+        dismissed = true;
+        break;
+      }
+      buttons = now;
+    }
+    // A chosen command may still be bringing its own window forward.
+    if (!dismissed && GetTickCount64() - escaped > 1000)
+      for (int i = 0; i < 100 && request == menu_request &&
+                      GetForegroundWindow() == bar;
+           ++i)
+        Sleep(15);
+    refocus();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 extern "C" void tb_tray(Emit emit, void *ctx, const wchar_t *requested,
                         const wchar_t *expected, HasExe has_exe) noexcept {
   visit(emit, ctx, requested, expected, 0, has_exe);

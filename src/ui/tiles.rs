@@ -544,7 +544,7 @@ pub(super) fn canvas(s: &State, t: Theme, width: f32, reduced: bool) -> El {
                     .radius(4.)
                     .center()
                     .fill(t.accent)
-                    .child(label("Drop to create new group", 13., 600., t.field)),
+                    .child(label("Drop to create new group", 13., 600., t.on_accent)),
             );
         }
         surface = surface.child(bar);
@@ -808,7 +808,7 @@ fn tiles(
                     .center()
                     .inert();
                 if selected {
-                    check = check.child(glyph('\u{e73e}', 12., t.field));
+                    check = check.child(glyph('\u{e73e}', 12., t.on_accent));
                 }
                 frame = frame.child(check);
             }
@@ -926,7 +926,7 @@ fn tiles(
                             .center()
                             .fill(t.accent)
                             .border(1., t.field)
-                            .child(label(text, 12., 600., t.field).w(pill - 16.).truncate())
+                            .child(label(text, 12., 600., t.on_accent).w(pill - 16.).truncate())
                             .inert(),
                     );
                 }

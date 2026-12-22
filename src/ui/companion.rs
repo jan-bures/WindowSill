@@ -216,36 +216,27 @@ pub(super) fn preview_card(s: &State, t: Theme, i: usize) -> Option<El> {
         .w(316.)
         .padding(16.)
         .gap(8.)
-        .radius(8.)
-        .clip_rounded(8.)
-        .fill(t.field.alpha(if s.acrylic() { 0.86 } else { 0.96 }))
-        .border(1. / t.scale, t.fg.alpha(0.14))
         .child(
-            label(&p.heading, 15., 600., t.fg)
+            strong(&p.heading, t.fg)
                 .w(282.)
                 .wrap_anywhere()
                 .max_lines(2),
         )
-        .child(
-            label(&p.body, 14., 400., t.fg)
-                .w(282.)
-                .wrap_anywhere()
-                .max_lines(12),
-        );
+        .child(body(&p.body, t.fg).w(282.).wrap_anywhere().max_lines(12));
     if !p.time.is_empty() || !p.counter.is_empty() {
         card = card
-            .child(el().size(282., 1.).fill(t.fg.alpha(0.12)))
+            .child(el().size(282., 1. / t.scale).fill(t.divider))
             .child(
                 row()
                     .w(282.)
                     .center_y()
                     .gap(8.)
-                    .child(label(&p.time, 12., 400., t.muted).min_w(0.).truncate())
+                    .child(caption(&p.time, t.muted).min_w(0.).truncate())
                     .child(el().grow(1.))
-                    .child(label(&p.counter, 12., 400., t.muted).min_w(0.).truncate()),
+                    .child(caption(&p.counter, t.muted).min_w(0.).truncate()),
             );
     }
-    Some(card)
+    Some(rounded_material(card, s, t, 316., 0., 8.))
 }
 pub(super) fn preview(s: &State, t: Theme) -> Option<El> {
     let i = s.phone.hover.or(s.phone.focus)?;

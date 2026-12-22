@@ -1094,10 +1094,10 @@ impl Monitor {
         }
     }
     pub fn above(self, bar: Rect, center: i32, size: (f32, f32)) -> Rect {
-        self.above_with_gap(bar, center, size, 4.)
+        self.above_with_gap(bar, center, size, 4., 12.)
     }
     pub fn start_bounds(self, bar: Rect, size: (f32, f32)) -> Rect {
-        self.above_with_gap(bar, bar.x + bar.width() / 2, size, 8.)
+        self.above_with_gap(bar, bar.x + bar.width() / 2, size, 8., 0.)
     }
     pub fn start_cards(self, bar: Rect, size: (f32, f32), phone: bool) -> (Rect, Option<Rect>) {
         let mut r = self.start_bounds(
@@ -1121,11 +1121,20 @@ impl Monitor {
 
         (r, companion)
     }
-    fn above_with_gap(self, bar: Rect, center: i32, size: (f32, f32), gap: f32) -> Rect {
+    fn above_with_gap(
+        self,
+        bar: Rect,
+        center: i32,
+        size: (f32, f32),
+        gap: f32,
+        margin: f32,
+    ) -> Rect {
         let bottom = bar.y - self.px(gap);
-        let width = self.px(size.0).min(self.work.width()).max(1);
+        let left = self.work.x + self.px(margin);
+        let right = self.work.right - self.px(margin);
+        let width = self.px(size.0).min(right - left).max(1);
         let height = self.px(size.1).min(bottom - self.work.y).max(1);
-        let x = (center - width / 2).clamp(self.work.x, (self.work.right - width).max(self.work.x));
+        let x = (center - width / 2).clamp(left, (right - width).max(left));
         Rect {
             x,
             y: bottom - height,

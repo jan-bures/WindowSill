@@ -255,10 +255,10 @@ extern "C" void tb_controls(Reading *out, Emit emit, void *ctx, int volume,
     static const wchar_t *pages[] = {
         L"ms-settings:", L"ms-settings:network-wifi", L"ms-settings:bluetooth",
         L"ms-settings:powersleep", L"ms-settings:sound", L"ms-settings:typing",
-        L"ms-penworkspace:"};
+        L"ms-penworkspace:", nullptr, L"ms-settings:regionlanguage"};
     if (settings == 7) toggleTouch();
     accessories(*out);
-    if (settings >= 0 && settings < 7)
+    if (settings >= 0 && settings < int(ARRAYSIZE(pages)) && pages[settings])
       ShellExecuteW(nullptr, L"open", pages[settings], nullptr, nullptr,
                     SW_SHOWNORMAL);
     keyboard(emit, ctx, layout);

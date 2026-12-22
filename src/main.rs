@@ -120,8 +120,9 @@ struct State {
     workers: Option<Workers>,
     background: background::Background,
     system_accent: u32,
+    /// Accent fills for light and dark mode.
+    accents: [u32; 2],
     silk: Pixels,
-    grain: Pixels,
     private_test: bool,
     // Only the isolated input harness records an action instead of dispatching it.
     test_actions: Vec<(Hit, bool)>,
@@ -202,6 +203,7 @@ fn initial() -> State {
     state.interactive = true;
     state.shell.no_replace = mode != Some(DesktopMode::ReplaceAllowed);
     state.system_accent = background::accent();
+    state.accents = background::accents();
     state.load_cache();
     state.load_background(false);
     state
@@ -291,8 +293,8 @@ impl State {
             workers: None,
             background: Default::default(),
             system_accent: 0x0078d4,
+            accents: ui::ACCENTS,
             silk,
-            grain: ui::grain(),
             private_test,
             test_actions: vec![],
             #[cfg(test)]

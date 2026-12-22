@@ -72,7 +72,7 @@ pub(super) fn handle(
 ) -> El {
     let metrics = s.prefs.taskbar.size.metrics();
     let zones = zones.clone();
-    let accent = rgb(s.system_accent);
+    let accent = t.accent;
     let mut grip = btn(format!("drag-{m:?}"), format!("Drag {}", name(m)), t)
         .size(n, metrics.slot)
         .absolute(0., 2.)
@@ -142,7 +142,7 @@ pub(super) fn handle(
     el().size(n, metrics.pill_h).child(face.inert()).child(grip)
 }
 pub(super) fn outline(s: &State, t: Theme, id: u64, z: &Zone, mut pill: El) -> El {
-    let accent = rgb(s.system_accent);
+    let accent = t.accent;
     let h = s.prefs.taskbar.size.metrics().pill_h;
     let target = s
         .shell
@@ -229,34 +229,15 @@ fn option(clock: &mut ClockPrefs, i: usize) -> &mut bool {
         _ => &mut clock.use_24h,
     }
 }
-fn check(t: Theme, key: String, text: &str, on: bool, w: f32) -> El {
-    let mut box_mark = el()
-        .absolute(8., 8.)
-        .size(16., 16.)
-        .radius(4.)
-        .border(1., t.muted.alpha(0.65));
-    if on {
-        box_mark = box_mark
-            .fill(t.accent)
-            .child(glyph('\u{e73e}', 10., WHITE).absolute(3., 2.))
-    }
-    btn(key, text, t)
-        .role("checkbox")
-        .checked(on)
-        .size(w, 32.)
-        .min_h(32.)
-        .radius(6.)
-        .child(box_mark)
-        .child(label(text, 13., 480., t.fg).absolute(32., 7.))
-}
-pub(super) fn clock_item(s: &State, t: Theme, i: usize, w: f32) -> El {
+pub(super) fn clock_item(s: &State, t: Theme, i: usize, w: f32, y: f32) -> El {
     let mut clock = s.prefs.taskbar.clock;
-    check(
+    menu_toggle(
         t,
         format!("clock-{i}"),
         OPTIONS[i],
         *option(&mut clock, i),
         w,
+        y,
     )
     .on_press(move |s: &mut State| {
         let flag = option(&mut s.prefs.taskbar.clock, i);
@@ -274,22 +255,28 @@ fn reset(s: &mut State) {
     s.prefs.taskbar.reset_layout();
     s.save()
 }
+const LIST_ROWS: usize = 5;
+fn monitor_rows(s: &State) -> usize {
+    (2 + s.shell.monitors().len()).min(LIST_ROWS)
+}
 fn monitor_list(s: &State, t: Theme, m: Widget, w: f32) -> El {
     let p = &s.prefs.taskbar;
     let mode = p.module_visibility.get(&m).cloned().unwrap_or_default();
-    let mut list = col().size(w, 166.).scroll(ScrollSpec::default());
+    let mut list = col()
+        .size(w, MENU_ITEM * monitor_rows(s) as f32)
+        .scroll(ScrollSpec::default());
+    let line = |key: String, title: &str, on: bool| menu_toggle(t, key, title, on, w, 0.);
+    let slot = |item: El| el().size(w, MENU_ITEM).min_h(MENU_ITEM).child(item);
     for (title, v) in [
         ("All monitors", Visibility::AllMonitors),
         ("Primary monitor only", Visibility::PrimaryOnly),
     ] {
-        list = list.child(
-            check(t, format!("show-{title}"), title, v == mode, w).on_press(
-                move |s: &mut State| {
-                    s.prefs.taskbar.module_visibility.insert(m, v.clone());
-                    s.save()
-                },
-            ),
-        );
+        list = list.child(slot(
+            line(format!("show-{title}"), title, v == mode).on_press(move |s: &mut State| {
+                s.prefs.taskbar.module_visibility.insert(m, v.clone());
+                s.save()
+            }),
+        ));
     }
     for (i, monitor) in s.shell.monitors().into_iter().enumerate() {
         let title = format!(
@@ -301,35 +288,30 @@ fn monitor_list(s: &State, t: Theme, m: Widget, w: f32) -> El {
                 ""
             }
         );
-        list = list.child(
-            check(
-                t,
-                format!("monitor-{i}"),
-                &title,
-                p.is_visible_on(m, &monitor),
-                w,
-            )
-            .on_press(move |s: &mut State| {
-                let p = &mut s.prefs.taskbar;
-                let mut ids = match p.module_visibility.get(&m) {
-                    Some(Visibility::Monitors(ids)) => ids.clone(),
-                    _ => s
-                        .shell
-                        .monitors()
-                        .into_iter()
-                        .filter(|x| p.is_visible_on(m, x))
-                        .map(|x| x.id)
-                        .collect(),
-                };
-                if ids.contains(&monitor.id) {
-                    ids.retain(|&id| id != monitor.id)
-                } else {
-                    ids.push(monitor.id)
-                }
-                p.module_visibility.insert(m, Visibility::Monitors(ids));
-                s.save()
-            }),
-        );
+        list = list.child(slot(
+            line(format!("monitor-{i}"), &title, p.is_visible_on(m, &monitor)).on_press(
+                move |s: &mut State| {
+                    let p = &mut s.prefs.taskbar;
+                    let mut ids = match p.module_visibility.get(&m) {
+                        Some(Visibility::Monitors(ids)) => ids.clone(),
+                        _ => s
+                            .shell
+                            .monitors()
+                            .into_iter()
+                            .filter(|x| p.is_visible_on(m, x))
+                            .map(|x| x.id)
+                            .collect(),
+                    };
+                    if ids.contains(&monitor.id) {
+                        ids.retain(|&id| id != monitor.id)
+                    } else {
+                        ids.push(monitor.id)
+                    }
+                    p.module_visibility.insert(m, Visibility::Monitors(ids));
+                    s.save()
+                },
+            ),
+        ));
     }
     list
 }
@@ -356,27 +338,36 @@ fn actions(
     a
 }
 pub(super) fn menu_height(s: &State, key: &str) -> f32 {
-    250. + 34.
-        * key
-            .strip_prefix("module-")
-            .and_then(Widget::parse)
-            .map_or(0, |m| actions(s, m).len()) as f32
+    if key.starts_with("move-") {
+        return menu_size(3, 0);
+    }
+    if key.starts_with("show-") {
+        return menu_size(monitor_rows(s) + 1, 1);
+    }
+    let extra = key
+        .strip_prefix("module-")
+        .and_then(Widget::parse)
+        .map_or(0, |m| actions(s, m).len());
+    menu_size(7 + extra, 2)
 }
 pub(super) fn menu(s: &State, t: Theme, p: &Popup, width: f32) -> Option<El> {
     let (id, x) = (p.monitor, p.center);
-    let w = width - 12.;
-    let mut panel = glass(s, t, width, 216.).key("task-flyout");
-    let line = |title: &str, i: usize| {
-        btn(format!("menu-{title}"), title, t)
-            .size(w, 32.)
-            .radius(6.)
-            .absolute(6., 6. + i as f32 * 34.)
-            .child(label(title, 13., 500., t.fg).absolute(15., 7.))
+    let mut panel = glass(s, t, width, menu_height(s, &p.key)).key("task-flyout");
+    // `rules` counts the separators above the item.
+    let line = |title: &str, i: usize, rules: usize| {
+        let y = MENU_EDGE + MENU_ITEM * i as f32 + MENU_RULE * rules as f32;
+        menu_item(t, format!("menu-{title}"), title, None, width, y)
+    };
+    let rule = |i: usize, rules: usize| {
+        menu_rule(
+            t,
+            width,
+            MENU_EDGE + MENU_ITEM * i as f32 + MENU_RULE * rules as f32,
+        )
     };
     if let Some(m) = p.key.strip_prefix("move-").and_then(Widget::parse) {
-        panel = glass(s, t, width, 114.).key("task-flyout");
         for (i, z) in Section::ALL.into_iter().enumerate() {
-            panel = panel.child(line(&format!("Move to {z:?}"), i).on_press(
+            panel = panel.child(line(&format!("Move to {z:?}"), i, 0).on_press(
                 move |s: &mut State, tx: &mut Tx| {
                     placement(s, m, z);
                     s.show_surface(id, String::new(), x, Surface::Settings, tx)
@@ -384,20 +375,23 @@ pub(super) fn menu(s: &State, t: Theme, p: &Popup, width: f32) -> Option<El> {
             ))
         }
     } else if let Some(m) = p.key.strip_prefix("show-").and_then(Widget::parse) {
+        let rows = monitor_rows(s);
         panel = panel
-            .child(monitor_list(s, t, m, w).absolute(6., 5.))
-            .child(line("Back", 5).on_press(move |s: &mut State, tx: &mut Tx| {
-                if s.shell.edit_mode {
-                    s.show_surface(id, format!("module-{m:?}"), x, Surface::Menu, tx)
-                } else {
-                    s.show_surface(id, String::new(), x, Surface::Settings, tx)
-                }
-            }));
+            .child(monitor_list(s, t, m, width).absolute(0., MENU_EDGE))
+            .child(rule(rows, 0))
+            .child(
+                line("Back", rows, 1).on_press(move |s: &mut State, tx: &mut Tx| {
+                    if s.shell.edit_mode {
+                        s.show_surface(id, format!("module-{m:?}"), x, Surface::Menu, tx)
+                    } else {
+                        s.show_surface(id, String::new(), x, Surface::Settings, tx)
+                    }
+                }),
+            );
     } else {
         let m = Widget::parse(p.key.strip_prefix("module-")?)?;
-        panel = glass(s, t, width, menu_height(s, &p.key)).key("task-flyout");
         for (i, z) in Section::ALL.into_iter().enumerate() {
-            panel = panel.child(line(&format!("Move to {z:?}"), i).on_press(
+            panel = panel.child(line(&format!("Move to {z:?}"), i, 0).on_press(
                 move |s: &mut State| {
                     placement(s, m, z);
                     s.shell.editing(true)
@@ -407,32 +401,36 @@ pub(super) fn menu(s: &State, t: Theme, p: &Popup, width: f32) -> Option<El> {
         let extra = actions(s, m);
         let n = extra.len();
         for (i, (title, action)) in extra.into_iter().enumerate() {
-            panel = panel.child(line(title, 3 + i).on_press(move |s: &mut State| {
+            panel = panel.child(line(title, 3 + i, 1).on_press(move |s: &mut State| {
                 action(&mut s.prefs.taskbar.layout, m);
                 s.save();
                 s.shell.editing(true)
             }))
         }
         panel = panel
+            .child(rule(3, 0))
+            .child(rule(6 + n, 1))
             .child(
-                line("Show on", 3 + n)
-                    .child(glyph('\u{e76c}', 12., t.muted).absolute(w - 26., 9.))
+                line("Show on", 3 + n, 1)
+                    .child(glyph('\u{e76c}', 12., t.muted).absolute(width - 34., 7.))
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         s.show_surface(id, format!("show-{m:?}"), x, Surface::Menu, tx)
                     }),
             )
-            .child(line("Hide module", 4 + n).on_press(move |s: &mut State| {
-                s.prefs.taskbar.layout.hide(m);
-                s.save();
-                s.shell.editing(true)
-            }))
             .child(
-                line("Reset default layout", 5 + n).on_press(|s: &mut State| {
+                line("Hide module", 4 + n, 1).on_press(move |s: &mut State| {
+                    s.prefs.taskbar.layout.hide(m);
+                    s.save();
+                    s.shell.editing(true)
+                }),
+            )
+            .child(
+                line("Reset default layout", 5 + n, 1).on_press(|s: &mut State| {
                     reset(s);
                     s.shell.editing(true)
                 }),
             )
-            .child(line("Done editing", 6 + n).on_press(|s: &mut State| s.shell.editing(false)));
+            .child(line("Done editing", 6 + n, 2).on_press(|s: &mut State| s.shell.editing(false)));
     }
     Some(panel)
 }
@@ -441,70 +439,63 @@ fn chip(
     key: String,
     title: &str,
     text: &str,
-    x: f32,
-    y: f32,
-    w: f32,
-    active: bool,
+    icon: Option<char>,
+    [x, y, w, h]: [f32; 4],
 ) -> El {
-    btn(key, title, t)
+    let mut face = control(t, key, title, w, h)
         .absolute(x, y)
-        .size(w, 25.)
-        .radius(6.)
-        .fill(if active {
-            t.accent.alpha(0.14)
-        } else {
-            t.fg.alpha(0.045)
-        })
-        .child(label(
-            text,
-            12.,
-            if active { 630. } else { 500. },
-            if active { t.accent } else { t.fg },
-        ))
+        .gap(6.)
+        .child(body(text, t.fg));
+    if let Some(icon) = icon {
+        face = face.child(glyph(icon, 10., t.muted))
+    }
+    face
 }
 
 const CARD: f32 = 428.;
+const MODULE: f32 = 40.;
+const LIST_TOP: f32 = 52.;
 fn card(t: Theme, h: f32) -> El {
     el().size(CARD, h)
         .min_h(h)
-        .radius(6.)
-        .fill(t.field)
-        .border(1. / t.scale, t.fg.alpha(0.09))
+        .radius(4.)
+        .fill(t.card)
+        .border(1. / t.scale, t.card_line)
 }
+const SETTING: f32 = 64.;
 fn setting(t: Theme, icon: char, title: &str, hint: &str) -> El {
-    card(t, 56.)
-        .child(glyph(icon, 16., t.fg).absolute(14., 18.))
-        .child(label(title, 13., 550., t.fg).absolute(42., 9.))
-        .child(label(hint, 11.5, 400., t.muted).absolute(42., 29.))
+    card(t, SETTING)
+        .child(glyph(icon, 20., t.fg).absolute(16., 20.))
+        .child(body(title, t.fg).absolute(52., 13.))
+        .child(caption(hint, t.muted).absolute(52., 33.))
 }
 fn switch(t: Theme, key: &str, title: &str, on: bool) -> El {
     btn(key, title, t)
         .role("switch")
         .checked(on)
-        .absolute(CARD - 96., 12.)
-        .size(84., 32.)
-        .radius(6.)
-        .child(label(if on { "On" } else { "Off" }, 12., 450., t.fg).absolute(8., 8.))
+        .absolute(CARD - 98., (SETTING - 32.) / 2.)
+        .size(90., 32.)
+        .radius(4.)
+        .hover_fill(Color::BLACK.alpha(0.))
+        .child(body(if on { "On" } else { "Off" }, t.fg).absolute(8., 6.))
         .child(
-            el().absolute(40., 6.)
+            el().absolute(42., 6.)
                 .size(40., 20.)
                 .radius(10.)
-                .border(1., if on { t.accent } else { t.muted })
-                .fill(if on { t.accent } else { t.fg.alpha(0.04) })
+                .border(1., if on { t.accent } else { t.strong })
+                .fill(if on { t.accent } else { t.fg.alpha(0.024) })
                 .child(
-                    el().absolute(if on { 24. } else { 4. }, 4.)
+                    el().absolute(if on { 23. } else { 3. }, 3.)
                         .size(12., 12.)
                         .radius(6.)
-                        .fill(if on { t.field } else { t.muted }),
+                        .fill(if on { t.on_accent } else { t.muted }),
                 ),
         )
 }
 fn group_title(t: Theme, title: &str) -> El {
-    el().size(CARD, 30.).min_h(30.).child(
-        label(title, 14., 600., t.fg)
-            .role("heading")
-            .absolute(0., 6.),
-    )
+    el().size(CARD, 40.)
+        .min_h(40.)
+        .child(strong(title, t.fg).role("heading").absolute(0., 14.))
 }
 
 struct SettingsControls {
@@ -527,18 +518,14 @@ fn dropdown(
     let trigger = id.clone();
     let first = keys[selected].clone();
     let w = 166.;
-    let face = btn(id.clone(), format!("{title}, {}", names[selected]), t)
+    let name = format!("{title}, {}", names[selected]);
+    let face = control(t, id.clone(), name, w, 32.)
         .role("combobox")
         .expanded(open)
         .has_popup(rune::HasPopup::Listbox)
-        .absolute(CARD - w - 14., 12.)
-        .size(w, 32.)
-        .radius(4.)
-        .fill(t.field)
-        .border(1. / t.scale, t.fg.alpha(0.14))
-        .shadow(1., 1., Color::BLACK.alpha(0.09))
-        .child(label(names[selected], 13., 400., t.fg).absolute(11., 7.))
-        .child(glyph('\u{e70d}', 11., t.fg).absolute(w - 24., 10.))
+        .absolute(CARD - w - 16., (SETTING - 32.) / 2.)
+        .child(body(names[selected], t.fg).absolute(11., 6.))
+        .child(glyph('\u{e70d}', 12., t.muted).absolute(w - 24., 9.))
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.shell.settings_choice = Some(trigger.clone());
             tx.focus(first.clone(), false);
@@ -546,22 +533,9 @@ fn dropdown(
         });
     if open {
         let back = id.clone();
-        let mut list = el()
-            .key("settings-options")
+        let mut list = drop_menu(t, back, w, 8. + 32. * names.len() as f32)
             .role("listbox")
-            .label(title)
-            .anchored(id.clone(), rune::Side::Bottom, rune::Align::End, 3.)
-            .anchored_round()
-            .size(w, 8. + 32. * names.len() as f32)
-            .radius(8.)
-            .fill(t.field)
-            .border(1. / t.scale, t.fg.alpha(0.12))
-            .shadow(3., 9., Color::BLACK.alpha(0.18))
-            .modal_tx(true, move |s: &mut State, tx| {
-                s.shell.settings_choice = None;
-                tx.focus(back.clone(), false);
-                tx.instant()
-            });
+            .label(title);
         for (i, text) in names.iter().enumerate() {
             let active = i == selected;
             let back = id.clone();
@@ -570,10 +544,10 @@ fn dropdown(
             let mut option = btn(keys[i].clone(), *text, t)
                 .role("option")
                 .focus_selected(active)
-                .absolute(4., 4. + 32. * i as f32)
-                .size(w - 8., 32.)
+                .absolute(5., 6. + 32. * i as f32)
+                .size(w - 10., 28.)
                 .radius(4.)
-                .child(label(*text, 13., 400., t.fg).absolute(10., 7.))
+                .child(body(*text, t.fg).absolute(11., 4.))
                 .on_key_preview(move |_: &mut State, e, tx| {
                     match e.key {
                         Key::Up => tx.focus(up.clone(), true),
@@ -589,10 +563,10 @@ fn dropdown(
                     tx.instant()
                 });
             if active {
-                option = option.fill(t.hot).child(
+                option = option.fill(t.hover).child(
                     el().size(3., 16.)
                         .radius(1.5)
-                        .absolute(0., 8.)
+                        .absolute(0., 6.)
                         .fill(t.accent),
                 )
             }
@@ -616,10 +590,10 @@ fn module_row(s: &State, t: Theme, popup: &Popup, m: Widget, controls: &Settings
         t,
     )
     .cursor(rune::Cursor::Grab)
-    .absolute(5., 2.)
-    .size(130., 30.)
+    .absolute(4., 4.)
+    .size(130., 32.)
     .radius(4.)
-    .child(label(name(m), 12., 500., t.fg).absolute(26., 7.))
+    .child(body(name(m), t.fg).absolute(28., 6.))
     .on_key_preview(move |s: &mut State, e, tx| {
         if !e.mods.alt {
             return false;
@@ -673,28 +647,30 @@ fn module_row(s: &State, t: Theme, popup: &Popup, m: Widget, controls: &Settings
     });
     for i in 0..6 {
         grip = grip.child(
-            el().absolute(7. + (i % 2) as f32 * 4., 10. + (i / 2) as f32 * 4.)
+            el().absolute(11. + (i % 2) as f32 * 4., 11. + (i / 2) as f32 * 4.)
                 .size(2., 2.)
                 .radius(1.)
                 .fill(t.muted),
         )
     }
     let mut line = el()
-        .size(CARD, 34.)
+        .size(CARD, MODULE)
         .drawn_rect_into(&bounds)
         .child(grip)
         .child(
             btn(format!("enable-{m:?}"), format!("Hide {}", name(m)), t)
                 .role("checkbox")
                 .checked(true)
-                .absolute(137., 4.)
-                .size(25., 26.)
+                .absolute(136., 6.)
+                .size(28., 28.)
                 .radius(4.)
                 .child(
-                    el().size(16., 16.)
+                    row()
+                        .size(20., 20.)
+                        .center()
                         .radius(4.)
                         .fill(t.accent)
-                        .child(glyph('\u{e73e}', 11., t.field).absolute(2.5, 2.)),
+                        .child(glyph('\u{e73e}', 12., t.on_accent)),
                 )
                 .on_press(move |s: &mut State| {
                     s.prefs.taskbar.toggle_widget(m);
@@ -706,7 +682,7 @@ fn module_row(s: &State, t: Theme, popup: &Popup, m: Widget, controls: &Settings
             line = line.opacity(0.4)
         } else if m == target {
             line = line.child(
-                el().absolute(8., if after { 33. } else { 0. })
+                el().absolute(8., if after { MODULE - 1. } else { 0. })
                     .size(CARD - 16., 2.)
                     .radius(1.)
                     .fill(t.accent)
@@ -715,28 +691,27 @@ fn module_row(s: &State, t: Theme, popup: &Popup, m: Widget, controls: &Settings
         }
     }
     line = line.child(
-        btn(
+        control(
+            t,
             format!("move-{m:?}"),
             format!("Move {} to another section", name(m)),
-            t,
+            86.,
+            28.,
         )
-        .absolute(168., 4.)
-        .size(88., 26.)
-        .radius(4.)
-        .border(1. / t.scale, t.fg.alpha(0.13))
-        .child(label(format!("{z:?}"), 12., 400., t.fg).absolute(9., 5.))
-        .child(glyph('\u{e70d}', 10., t.fg).absolute(66., 8.))
+        .absolute(168., 6.)
+        .child(body(format!("{z:?}"), t.fg).absolute(10., 4.))
+        .child(glyph('\u{e70d}', 10., t.muted).absolute(66., 8.))
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.show_surface(id, format!("move-{m:?}"), x, Surface::Menu, tx)
         }),
     );
     if let Some((title, action)) = actions(s, m).first().copied() {
-        let text = if title.starts_with("Split") {
-            "Split"
+        let (text, icon) = if title.starts_with("Split") {
+            ("Split", None)
         } else if q > 0 {
-            "Merge ‹"
+            ("Merge", Some('\u{e76b}'))
         } else {
-            "Merge ›"
+            ("Merge", Some('\u{e76c}'))
         };
         line = line.child(
             chip(
@@ -744,10 +719,8 @@ fn module_row(s: &State, t: Theme, popup: &Popup, m: Widget, controls: &Settings
                 format!("pill-{m:?}"),
                 &format!("{title}, {}", name(m)),
                 text,
-                265.,
-                4.,
-                60.,
-                false,
+                icon,
+                [258., 6., 74., 28.],
             )
             .on_press(move |s: &mut State| {
                 action(&mut s.prefs.taskbar.layout, m);
@@ -765,11 +738,9 @@ fn module_row(s: &State, t: Theme, popup: &Popup, m: Widget, controls: &Settings
             t,
             format!("visibility-{m:?}"),
             &format!("Show {} on", name(m)),
-            &format!("{badge}  ›"),
-            331.,
-            4.,
-            84.,
-            false,
+            badge,
+            Some('\u{e76c}'),
+            [336., 6., 84., 28.],
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.show_surface(id, format!("show-{m:?}"), x, Surface::Menu, tx)
@@ -780,21 +751,15 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
     use crate::taskbar::{InputAccessoryMode as Accessory, PillGrouping};
     let p = &s.prefs.taskbar;
     let mut panel = panel
-        .child(
-            label("Taskbar settings", 18., 600., t.fg)
-                .role("heading")
-                .absolute(16., 14.),
-        )
+        .child(subtitle("Taskbar settings", t.fg).absolute(16., 14.))
         .child(
             chip(
                 t,
                 "edit-layout".into(),
                 "Edit taskbar layout",
                 "Edit on taskbar",
-                254.,
-                14.,
-                118.,
-                false,
+                None,
+                [244., 12., 126., 32.],
             )
             .on_press(|s: &mut State| s.shell.editing(true)),
         )
@@ -804,17 +769,15 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
                 "reset-layout".into(),
                 "Reset layout, size and provider defaults",
                 "Reset",
-                378.,
-                14.,
-                66.,
-                false,
+                None,
+                [378., 12., 66., 32.],
             )
             .on_press(|s: &mut State, tx: &mut Tx| {
                 s.prefs.taskbar.reset_defaults();
                 s.apply_taskbar_size(s.prefs.taskbar.size, tx)
             }),
         );
-    let vh = (h - 62.).max(1.);
+    let vh = (h - LIST_TOP - 1.).max(1.);
     let mut controls = SettingsControls {
         menu: None,
         viewport: rune::Live::new([0.; 4]),
@@ -834,15 +797,16 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
         "Use WindowSill on this desktop"
     };
     let title = "Replace Windows taskbar & Start";
-    let mut body = col()
+    let mut list = col()
         .key("settings-list")
         .drawn_rect_into(&controls.viewport)
         .scroll_drag_auto_scroll(rune::DragAutoScroll::new(32., 420.).on_pointer_drag(true))
         .size(460., vh)
-        .absolute(0., 50.)
+        .absolute(0., LIST_TOP)
         .scroll(ScrollSpec::default())
         .px(16.)
-        .gap(5.)
+        .pb(16.)
+        .gap(4.)
         .child(group_title(t, "General"))
         .child(
             setting(t, '\u{e7f4}', title, hint).child(
@@ -902,7 +866,7 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
             )
             .child(
                 row()
-                    .absolute(224., 20.)
+                    .absolute(220., 24.)
                     .size(16., 16.)
                     .center()
                     .radius(8.)
@@ -958,32 +922,36 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
         );
     for z in Section::ALL {
         let pills = p.layout.zone(z);
-        body = body.child(
+        list = list.child(
             el().key(format!("section-{z:?}"))
-                .size(CARD, 24.)
-                .min_h(24.)
-                .child(label(format!("{z:?}"), 13., 600., t.fg).absolute(2., 3.))
+                .size(CARD, 28.)
+                .min_h(28.)
+                .child(body(format!("{z:?}"), t.fg).absolute(0., 6.))
                 .child(
-                    label(
-                        if pills.is_empty() { "Empty" } else { "Show on" },
-                        11.5,
-                        450.,
-                        t.muted,
-                    )
-                    .absolute(351., 4.),
+                    caption(if pills.is_empty() { "Empty" } else { "Show on" }, t.muted)
+                        .absolute(346., 9.),
                 ),
         );
         for (q, pill) in pills.iter().enumerate() {
-            let mut group = card(t, 8. + 34. * pill.len() as f32);
+            let mut group = card(t, MODULE * pill.len() as f32);
             for (i, &m) in pill.iter().enumerate() {
                 group = group
-                    .child(module_row(s, t, popup, m, &controls).absolute(0., 4. + 34. * i as f32))
+                    .child(module_row(s, t, popup, m, &controls).absolute(0., MODULE * i as f32));
+                if i > 0 {
+                    group = group.child(
+                        el().absolute(0., MODULE * i as f32)
+                            .size(CARD, 1. / t.scale)
+                            .fill(t.card_line)
+                            .inert(),
+                    )
+                }
             }
             if pill.len() > 1 && pills.len() > 1 {
                 let m = pill[0];
                 let title = if q > 0 { "Merge left" } else { "Merge right" };
-                body = body.child(el().size(CARD, 25.).min_h(25.).child(
-                    chip(t, format!("merge-{m:?}"), title, title, 0., 0., 100., false).on_press(
+                let area = [0., 0., 112., 28.];
+                list = list.child(el().size(CARD, 28.).min_h(28.).child(
+                    chip(t, format!("merge-{m:?}"), title, title, None, area).on_press(
                         move |s: &mut State| {
                             let a = &mut s.prefs.taskbar.layout;
                             if q > 0 {
@@ -996,7 +964,7 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
                     ),
                 ));
             }
-            body = body.child(group)
+            list = list.child(group)
         }
     }
     let hidden: Vec<_> = Widget::ALL
@@ -1004,20 +972,18 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
         .filter(|&m| !p.layout.contains(m))
         .collect();
     if !hidden.is_empty() {
-        body = body.child(group_title(t, "Hidden modules"));
+        list = list.child(group_title(t, "Hidden modules"));
         for chunk in hidden.chunks(3) {
-            let mut row = card(t, 36.);
+            let mut row = card(t, 44.);
             for (i, &m) in chunk.iter().enumerate() {
                 row = row.child(
                     chip(
                         t,
                         format!("enable-{m:?}"),
                         &format!("Show {}", name(m)),
-                        &format!("+  {}", name(m)),
-                        6. + 139. * i as f32,
-                        5.,
-                        135.,
-                        false,
+                        name(m),
+                        Some('\u{e710}'),
+                        [8. + 139. * i as f32, 8., 134., 28.],
                     )
                     .on_press(move |s: &mut State| {
                         s.prefs.taskbar.toggle_widget(m);
@@ -1025,10 +991,10 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
                     }),
                 )
             }
-            body = body.child(row)
+            list = list.child(row)
         }
     }
-    body = body.child(group_title(t, "System Integrations"));
+    list = list.child(group_title(t, "System Integrations"));
     for (i, (icon, title, hint, native)) in [
         (
             '\u{e713}',
@@ -1058,7 +1024,7 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
     .into_iter()
     .enumerate()
     {
-        body = body.child(setting(t, icon, title, hint).child(dropdown(
+        list = list.child(setting(t, icon, title, hint).child(dropdown(
             s,
             &mut controls,
             t,
@@ -1086,7 +1052,7 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
     .enumerate()
     {
         let modes = [Accessory::Auto, Accessory::Always, Accessory::Never];
-        body = body.child(setting(t, icon, title, "Taskbar shortcut").child(dropdown(
+        list = list.child(setting(t, icon, title, "Taskbar shortcut").child(dropdown(
             s,
             &mut controls,
             t,
@@ -1105,10 +1071,10 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
             },
         )))
     }
-    body = body.child(group_title(t, "Clock & Date"));
+    list = list.child(group_title(t, "Clock & Date"));
     for i in [0, 2, 1, 3] {
         let mut c = p.clock;
-        body = body.child(
+        list = list.child(
             setting(
                 t,
                 if i == 0 || i == 3 {
@@ -1136,17 +1102,21 @@ pub(super) fn settings(s: &State, t: Theme, popup: &Popup, panel: El, h: f32) ->
         )
     }
     let overlay = &s.shell.right.scrollbar;
-    panel = panel.child(overlay.watch(body));
-    panel = panel.child(overlay.view(t, "settings-list", vh).absolute(445., 50.));
+    panel = panel.child(overlay.watch(list));
+    panel = panel.child(
+        overlay
+            .view(t, "settings-list", vh)
+            .absolute(445., LIST_TOP),
+    );
     if let Some((m, _, _, y)) = s.shell.settings_drag {
         panel = panel.child(
-            el().size(146., 30.)
-                .radius(5.)
-                .absolute(22., 50. + (y - 15.).clamp(0., (vh - 30.).max(0.)))
+            el().size(146., 32.)
+                .radius(4.)
+                .absolute(22., LIST_TOP + (y - 16.).clamp(0., (vh - 32.).max(0.)))
                 .fill(t.field)
                 .border(1., t.accent)
                 .shadow(3., 8., Color::BLACK.alpha(0.22))
-                .child(label(name(m), 13., 550., t.fg).absolute(12., 6.))
+                .child(body(name(m), t.fg).absolute(12., 6.))
                 .inert(),
         )
     }

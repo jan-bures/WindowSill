@@ -36,6 +36,15 @@ pub enum Surface {
     Calendar,
     Notifications,
 }
+/// Buttons whose right-click menu belongs to Explorer. The input indicator has
+/// none on Windows 11.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeMenu {
+    Start = 1,
+    Network,
+    Sound,
+    Clock,
+}
 pub struct Popup {
     pub kind: Surface,
     pub monitor: u64,
@@ -575,7 +584,6 @@ impl Shell {
                     ui::phone_window,
                 )
                 .options(card_options(self.shifted(card)))
-                .window_backdrop(backdrop(on))
                 .open_inactive()
                 .on_created(move |h| style_card(&h, dark, on, true))
                 .on_focus(|s, on, _| {
@@ -638,7 +646,6 @@ impl Shell {
                     ui::phone_window,
                 )
                 .options(card_options(self.shifted(card)))
-                .window_backdrop(backdrop(on))
                 .open_inactive()
                 .on_created(move |h| style_card(&h, dark, on, true))
                 .on_focus(|s, on, _| {
@@ -658,7 +665,6 @@ impl Shell {
             }
 
             h.update(move |_, tx| {
-                tx.set_window_backdrop(backdrop(on));
                 tx.set_color_scheme(scheme(dark));
                 if animate {
                     tx.wake_after(Duration::from_millis(8));
@@ -694,27 +700,24 @@ fn scheme(dark: bool) -> rune::ColorScheme {
         rune::ColorScheme::Light
     }
 }
-fn backdrop(on: bool) -> rune::WindowBackdrop {
-    if on {
-        rune::WindowBackdrop::Acrylic
-    } else {
-        rune::WindowBackdrop::None
-    }
-}
 fn card_options(r: Rect) -> WindowOptions {
     options(r).windows(|w| w.tool_window(true))
 }
 fn style_card(handle: &WindowHandle, dark: bool, on: bool, no_activate: bool) {
+    style_window(handle, dark, on, no_activate, ROUND)
+}
+/// DWM_WINDOW_CORNER_PREFERENCE: 8 px for flyouts, 4 px for tooltips.
+const ROUND: i32 = 2;
+const ROUND_SMALL: i32 = 3;
+fn style_window(handle: &WindowHandle, dark: bool, on: bool, no_activate: bool, corner: i32) {
     if cfg!(test) {
         return;
     }
     handle.set_color_scheme(scheme(dark));
-    handle.set_window_backdrop(backdrop(on));
-
     let _ = handle.with_raw_handle(|raw| {
         if let rune::raw_window_handle::RawWindowHandle::Win32(win) = raw.as_raw() {
             unsafe {
-                desktop::tb_apply_acrylic(win.hwnd.get() as u64, dark, 2, on);
+                desktop::tb_apply_acrylic(win.hwnd.get() as u64, dark, corner, on);
                 if no_activate {
                     desktop::tb_no_activate(win.hwnd.get() as u64);
                 }
@@ -776,7 +779,6 @@ pub fn run(app: rune::App<State>, strip_h: f32) {
         // Rune still runs setup and polls the windowless host on worker wakes.
         // Defer creating the topmost Start HWND until its first positioned open.
         .windowless()
-        .window_backdrop(backdrop(unsafe { desktop::tb_transparency() }))
         .window_options(
             WindowOptions::default()
                 .transparent(true)
@@ -1126,6 +1128,47 @@ impl State {
             self.show_surface(id, String::new(), x, kind, tx);
         }
     }
+    /// Right-click on a button that Windows has its own menu for. `fallback` is
+    /// the WindowSill menu shown when Explorer does not answer.
+    pub fn native_menu(
+        &mut self,
+        id: u64,
+        menu: NativeMenu,
+        x: f32,
+        fallback: &'static str,
+        tx: &mut Tx,
+    ) {
+        let place = self
+            .interactive_bar()
+            .then(|| desktop::placement(id).zip(self.shell.launcher.clone()))
+            .flatten();
+        let Some(((m, bar), handle)) = place.filter(|_| !self.shell.edit_mode) else {
+            self.show_surface(id, fallback.into(), x, Surface::Menu, tx);
+            return;
+        };
+        let (center, bottom) = (bar.x + m.px(x), bar.y - m.px(4.));
+        self.shell.hide_tooltip();
+        self.shell.hide_start();
+        self.shell.dismiss();
+        self.shell.serial += 1;
+        let serial = self.shell.serial;
+        // Keeps this bar in front until the menu closes.
+        self.shell.native_pending = Some((serial, id));
+        self.shell.sync_active_monitors();
+        std::thread::spawn(move || {
+            let shown = desktop::native_menu(menu, center, bottom);
+            handle.update(move |s, tx| {
+                if s.shell.native_pending == Some((serial, id)) {
+                    s.shell.native_pending = None;
+                    s.shell.sync_active_monitors();
+                }
+                if !shown && s.interactive_bar() && s.shell.serial == serial {
+                    s.show_surface(id, fallback.into(), x, Surface::Menu, tx)
+                }
+            });
+        });
+        tx.instant();
+    }
     fn tooltip_delay(&self) -> Duration {
         if self.shell.tooltip.is_some() {
             Duration::from_millis(60)
@@ -1399,6 +1442,10 @@ impl State {
         self.shell.hide_tooltip();
         let dark = self.prefs.dark;
         let on = self.acrylic();
+        let corner = match kind {
+            TooltipKind::PhonePreview(_) => ROUND,
+            _ => ROUND_SMALL,
+        };
         self.shell.serial += 1;
         let spec = SharedWindowSpec::new(
             format!("tooltip-{}", self.shell.serial),
@@ -1407,10 +1454,9 @@ impl State {
             ui::tooltip_window,
         )
         .options(card_options(rect))
-        .window_backdrop(backdrop(on))
         .open_inactive()
         .on_created(move |h| {
-            style_card(&h, dark, on, true);
+            style_window(&h, dark, on, true, corner);
             let _ = h.with_raw_handle(|raw| {
                 if let rune::raw_window_handle::RawWindowHandle::Win32(win) = raw.as_raw() {
                     unsafe { desktop::tb_click_through(win.hwnd.get() as u64) };
@@ -1518,7 +1564,6 @@ impl State {
             let mut spec =
                 SharedWindowSpec::new(name, "WindowSill Flyout", size, ui::taskbar::flyout)
                     .options(card_options(r))
-                    .window_backdrop(backdrop(on))
                     .on_created(move |h| {
                         style_card(&h, dark, on, kind == Surface::Preview);
                         if kind == Surface::Preview
@@ -1673,7 +1718,6 @@ impl State {
                 ui::taskbar::overflow_preview_flyout,
             )
             .options(card_options(r))
-            .window_backdrop(backdrop(on))
             .open_inactive()
             .poll(|s, _, tx| s.poll_shell(tx) | s.poll_motion(tx))
             .on_created(move |h| {
@@ -2267,12 +2311,13 @@ impl State {
             self.prefs.dark,
             !self.live.locked && unsafe { desktop::tb_transparency() },
         );
-        let changed = shell.appearance != Some((dark, on));
+        let accents = background::accents();
+        let changed = shell.appearance != Some((dark, on)) || self.accents != accents;
+        self.accents = accents;
         if changed {
             shell.appearance = Some((dark, on));
             if let Some(h) = &shell.launcher {
                 h.set_color_scheme(scheme(dark));
-                h.update(move |_, tx| tx.set_window_backdrop(backdrop(on)));
             }
             if shell.open.is_some() {
                 shell.anchor_start()

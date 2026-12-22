@@ -34,7 +34,8 @@ A fast, native Windows 11 desktop shell replacement written in Rust and [Rune](h
 ## Features
 
 ### Floating Neutral Acrylic Taskbar
-- **True Windows 11 Neutral Acrylic** (`DWMWA_SYSTEMBACKDROP_TYPE = 3`) with native rounded corners and Light/Dark theme sync.
+- **True Windows 11 Neutral Acrylic**: DWM blurs whatever is behind every pill and flyout, tinted like WinUI's own flyouts, with native rounded corners, your accent color and Light/Dark theme sync.
+- **Explorer's own right-click menus** on Start, network, sound and the clock, including the full **Win+X** menu.
 - **Composable multi-pill layout**: drag modules in **Edit taskbar** mode or rearrange & group/split pills in **Taskbar settings** across Left, Center, and Right zones, with per-monitor visibility filters.
 - **Normal (54 DIP) & Compact (44 DIP) modes** across multi-monitor setups, with automatic AppBar work-area self-healing when displays are connected, disconnected, or re-enabled.
 - **Canonical Windows taskbar grouping & live badges**: groups windows by `PKEY_AppUserModel_ID` (keeping separate browser profiles and PWAs separate, matching Windows 11), mirrors `ITaskbarList3::SetOverlayIcon` and WinRT notification counts, and displays live GPU-composited **DWM hover thumbnails** (including minimized windows) with media controls and Jump Lists.

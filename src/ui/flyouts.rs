@@ -57,11 +57,7 @@ fn divider(p: &Panel, i: usize) -> bool {
         && match &p.choices[i].1 {
             PhoneAction(_, _, true) => matches!(p.choices[i - 1].1, PhoneAction(_, _, false)),
             RefreshPhone => matches!(p.choices[i - 1].1, PhoneAction(..)),
-            Accents
-            | DoneEditing
-            | NewBelow
-            | Organize
-            | System(SystemAction::Power(0)) => true,
+            Accents | DoneEditing | NewBelow | Organize | System(SystemAction::Power(0)) => true,
             Resize => !matches!(p.choices[i - 1].1, Resize),
             Style(_) => matches!(p.choices[i - 1].1, Paint(_)),
             ToGroup(_) => matches!(p.choices[i - 1].1, Move | Front),
@@ -95,7 +91,12 @@ fn surface(t: Theme, w: f32, h: f32) -> El {
         .radius(8.)
         .clip_rounded(8.)
         .fill(t.field)
-        .border(1., t.fg.alpha(0.14))
+        .border(1., t.fg.alpha(if t.dark { 0.14 } else { 0.09 }))
+        .shadow(
+            8.,
+            16.,
+            Color::BLACK.alpha(if t.dark { 0.26 } else { 0.14 }),
+        )
 }
 fn rows(s: &State, t: Theme, p: &Panel, sub: bool, w: f32, h: f32) -> El {
     let palette = matches!(p.choices.first(), Some((_, AccentColor(_))));

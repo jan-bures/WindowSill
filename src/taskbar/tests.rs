@@ -650,7 +650,7 @@ fn centered_above_negotiated_bar_and_clamped() {
     assert_eq!(r.x + r.width() / 2, -960);
     assert_eq!(r.bottom, 714);
     let big = m.above(bar, -50, (1600., 1000.));
-    assert_eq!((big.x, big.y, big.right), (-1880, -200, 0));
+    assert_eq!((big.x, big.y, big.right), (-1862, -200, -18));
 }
 #[test]
 fn fullscreen_drop_and_restore_is_monitor_local() {
@@ -1546,8 +1546,8 @@ fn non_pinnable_jumplist_height_matches_rendered_chrome_without_bottom_gap() {
 
     let (w, h) = crate::ui::taskbar::popup_size(&s, &p, Some(&g), 1080.);
     assert_eq!(w, 248.);
-    // Clamped jump list (312) + divider (9) + 3 running rows & padding (114) + no Pin row (0).
-    assert_eq!(h, 435.);
+    // Clamped jump list (312) + divider (3) + 3 running rows & edges (102) + no Pin row (0).
+    assert_eq!(h, 417.);
 
     s.shell.popup = Some(p);
     let mut rt = rune::AppSpec::new(
@@ -1560,18 +1560,18 @@ fn non_pinnable_jumplist_height_matches_rendered_chrome_without_bottom_gap() {
     .headless_runtime((w, h), rune::Env::new(false, 1.));
     rt.frame(0.);
 
-    // Bottom button ("Close window", height 33) must sit near the bottom edge (center y = h - 7 - 16.5 = 411.5),
+    // Bottom button ("Close window", row height 32) must sit near the bottom edge (center y = h - 3 - 16 = 398),
     // not 34px higher due to subtracting a phantom "Pin to taskbar" row from the jump list height.
     assert!(rt.find("menu-Pin to taskbar").is_none());
     let (_, close_center_y) = rt.find("menu-Close window").expect("Close window button");
-    let close_bottom = close_center_y + 16.5;
+    let close_bottom = close_center_y + 16.;
     assert!(
-        (h - close_bottom - 7.).abs() <= 1.5,
-        "expected ~7px bottom padding, got {} (h={h}, close_bottom={close_bottom})",
+        (h - close_bottom - 3.).abs() <= 1.5,
+        "expected ~3px bottom padding, got {} (h={h}, close_bottom={close_bottom})",
         h - close_bottom
     );
 
-    // Also verify non-clamped jump list (2 categories, 4 items = 180px) has no bottom gap.
+    // Also verify non-clamped jump list (2 categories, 4 items = 184px) has no bottom gap.
     rt.update(|s, _| {
         let p = s.shell.popup.as_mut().unwrap();
         p.jumps.clear();
@@ -1597,14 +1597,14 @@ fn non_pinnable_jumplist_height_matches_rendered_chrome_without_bottom_gap() {
         let (_, sh) = crate::ui::taskbar::popup_size(&rt.state, p, Some(&g), 1080.);
         sh
     };
-    assert_eq!(short_h, 303.);
+    assert_eq!(short_h, 289.);
     rt.set_viewport((w, short_h), 1.);
     rt.frame(0.);
     let (_, short_close_y) = rt.find("menu-Close window").expect("Close window button");
-    let short_bottom = short_close_y + 16.5;
+    let short_bottom = short_close_y + 16.;
     assert!(
-        (short_h - short_bottom - 7.).abs() <= 1.5,
-        "expected ~7px bottom padding for unclamped list, got {} (h={short_h}, close_bottom={short_bottom})",
+        (short_h - short_bottom - 3.).abs() <= 1.5,
+        "expected ~3px bottom padding for unclamped list, got {} (h={short_h}, close_bottom={short_bottom})",
         short_h - short_bottom
     );
 }

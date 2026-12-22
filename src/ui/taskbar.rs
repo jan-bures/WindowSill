@@ -1,7 +1,7 @@
 use super::*;
 use crate::taskbar::animation::BarMotion;
 use crate::taskbar::{
-    CARD_WIDTH, Group, Preview, PreviewCard, Rect, Section, Surface, TaskbarMetrics,
+    CARD_WIDTH, Group, NativeMenu, Preview, PreviewCard, Rect, Section, Surface, TaskbarMetrics,
     TaskbarModule as Widget, TaskbarMonitorMode as Mode, TaskbarSize, map_snap_tile,
     preview_slot_rects, reorder,
 };
@@ -64,11 +64,88 @@ fn glass(s: &State, t: Theme, w: f32, h: f32) -> El {
 fn fluent(t: Theme, key: impl Into<String>, name: impl Into<String>) -> El {
     btn(key, name, t)
         .radius(4.)
-        .fill(t.field.alpha(0.78))
-        .border(1. / t.scale, t.fg.alpha(0.14))
-        .hover_border(t.fg.alpha(0.21))
-        .hover_fill(t.hot)
-        .press_brightness(0.94)
+        .fill(t.control)
+        .border(1. / t.scale, t.control_line)
+        .hover_fill(t.control_hot)
+        .press_brightness(0.96)
+}
+// MenuFlyout metrics in mouse mode: 28 px items on a 32 px pitch, inset 5 px,
+// with full-width separators. `y` counts from MENU_EDGE.
+const MENU_EDGE: f32 = 3.;
+const MENU_ITEM: f32 = 32.;
+const MENU_RULE: f32 = 3.;
+const MENU_CAPTION: f32 = 28.;
+fn menu_size(items: usize, rules: usize) -> f32 {
+    MENU_EDGE * 2. + MENU_ITEM * items as f32 + MENU_RULE * rules as f32
+}
+fn menu_item(
+    t: Theme,
+    key: impl Into<String>,
+    title: &str,
+    icon: Option<char>,
+    width: f32,
+    y: f32,
+) -> El {
+    let mut item = btn(key, title, t)
+        .role("menuitem")
+        .size(width - 10., 28.)
+        .min_h(28.)
+        .radius(4.)
+        .absolute(5., y + 2.);
+    if let Some(icon) = icon {
+        // The close cross fills its em box, unlike the other icons.
+        item = item.child(if icon == '\u{e8bb}' {
+            glyph(icon, 12., t.fg).absolute(12., 7.)
+        } else {
+            glyph(icon, 16., t.fg).absolute(10., 4.5)
+        })
+    }
+    item.child(
+        body(title, t.fg)
+            .absolute(if icon.is_some() { 39. } else { 11. }, 4.)
+            .w(width - if icon.is_some() { 60. } else { 32. })
+            .truncate(),
+    )
+}
+/// A checked entry keeps the icon column, as ToggleMenuFlyoutItem does.
+fn menu_toggle(t: Theme, key: impl Into<String>, title: &str, on: bool, width: f32, y: f32) -> El {
+    menu_item(
+        t,
+        key,
+        title,
+        Some(if on { '\u{e73e}' } else { ' ' }),
+        width,
+        y,
+    )
+    .role("menuitemcheckbox")
+    .checked(on)
+}
+fn menu_rule(t: Theme, width: f32, y: f32) -> El {
+    el().absolute(0., y + 1.)
+        .size(width, 1. / t.scale)
+        .fill(t.divider)
+}
+/// A menu that opens under the button named by `settings_choice`, inside the
+/// flyout. Pressing elsewhere closes it.
+fn drop_menu(t: Theme, anchor: impl Into<String>, w: f32, h: f32) -> El {
+    let back = anchor.into();
+    el().key("settings-options")
+        .anchored(back.clone(), rune::Side::Bottom, rune::Align::End, 3.)
+        .anchored_round()
+        .size(w, h)
+        .radius(8.)
+        .fill(t.field)
+        .border(1. / t.scale, t.fg.alpha(0.09))
+        .shadow(
+            4.,
+            10.,
+            Color::BLACK.alpha(if t.dark { 0.36 } else { 0.18 }),
+        )
+        .modal_tx(true, move |s: &mut State, tx| {
+            s.shell.settings_choice = None;
+            tx.focus(back.clone(), false);
+            tx.instant()
+        })
 }
 fn start_icon(size: f32) -> El {
     let tile = (size - 2.) / 2.;
@@ -181,7 +258,7 @@ fn slot(s: &State, t: Theme, g: &Group, id: u64, lifted: bool, x: f32) -> El {
     let active = g.windows.iter().any(|w| w.is_foreground && !w.is_minimized);
     let stack = g.windows.len() > 1;
     let flash = g.windows.iter().any(|w| w.is_flashing);
-    let accent = rgb(s.system_accent);
+    let accent = t.accent;
     let highlighted = active || lifted;
     let mut item = chrome(s, t, format!("task-{}", g.key), g.name(s), highlighted);
     if stack && !highlighted && !flash {
@@ -452,8 +529,8 @@ fn apps(s: &State, t: Theme, id: u64, x: f32, width: f32, list: &[Group]) -> El 
     let start = chrome(s, t, "task-start", "Start", s.shell.open == Some(id))
         .absolute(5., 2.)
         .child(start_icon(m.start_icon * s.shell.motion.bounce(id, "").0))
-        .on_secondary_press(move |s: &mut State, p, tx| {
-            s.show_surface(id, String::new(), p.x, Surface::Menu, tx)
+        .on_secondary_press(move |s: &mut State, _, tx| {
+            s.native_menu(id, NativeMenu::Start, x + 5. + m.slot / 2., "", tx)
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
             s.press_task(id, "", false, tx);
@@ -580,11 +657,7 @@ fn apps(s: &State, t: Theme, id: u64, x: f32, width: f32, list: &[Group]) -> El 
                 el().size(ind_w, ind_h)
                     .absolute((m.slot - ind_w) / 2., top)
                     .radius(ind_h / 2.)
-                    .fill(if any_active {
-                        rgb(s.system_accent)
-                    } else {
-                        t.muted
-                    })
+                    .fill(if any_active { t.accent } else { t.muted })
                     .inert(),
             );
         }
@@ -751,7 +824,7 @@ fn zones(s: &State, id: u64, w: f32, count: usize) -> [Zone; 3] {
     unreachable!()
 }
 pub fn strip(s: &State, id: u64, w: f32, scale: f32) -> El {
-    let t = Theme::new(s.prefs.dark, scale);
+    let t = Theme::of(s, scale);
     let size = s.prefs.taskbar.size;
     let metrics = metrics(s);
     let surface = |w| {
@@ -916,9 +989,9 @@ pub fn strip(s: &State, id: u64, w: f32, scale: f32) -> El {
                 .size(width, h)
                 .radius(h / 2.)
                 .absolute(w - width - 12., metrics.pill_y + (metrics.pill_h - h) / 2.)
-                .fill(rgb(s.system_accent))
+                .fill(t.accent)
                 .hover_fill(t.accent)
-                .child(label("Done", size.pick(13., 12.), 600., WHITE))
+                .child(label("Done", size.pick(13., 12.), 600., t.on_accent))
                 .on_press(|s: &mut State| s.shell.editing(false)),
         );
     }
@@ -939,9 +1012,10 @@ pub(crate) fn spotify_tile(s: &State, g: &Group) -> bool {
         && widgets::source(s, Widget::NowPlaying).is_some()
 }
 fn menu_chrome_height(has_jumps: bool, window_count: usize, can_pin: bool) -> f32 {
-    (if has_jumps { 9. } else { 0. })
-        + if window_count > 0 { 114. } else { 46. }
-        + if can_pin { 34. } else { 0. }
+    menu_size(
+        1 + usize::from(can_pin) + if window_count > 0 { 2 } else { 0 },
+        usize::from(has_jumps),
+    )
 }
 fn jump_height(p: &crate::taskbar::Popup) -> f32 {
     let mut last = None;
@@ -950,7 +1024,7 @@ fn jump_height(p: &crate::taskbar::Popup) -> f32 {
         .map(|j| {
             let header = last != Some(&j.category);
             last = Some(&j.category);
-            if header { 58. } else { 32. }
+            if header { 60. } else { 32. }
         })
         .sum::<f32>()
         .min(312.)
@@ -983,10 +1057,10 @@ pub fn popup_size(
         Surface::QuickSettings => (348., 370.),
         Surface::Keyboard => (336., 216.),
         Surface::Weather => (380., widgets::weather_height(s, work)),
-        Surface::Phone => (300., 320.),
+        Surface::Phone => (340., widgets::phone_height(s)),
         Surface::AiUsage => (396., widgets::usage_height(s, work)),
         Surface::NowPlaying => (320., 210.),
-        Surface::Settings => (460., (work - 72.).clamp(1., 560.)),
+        Surface::Settings => (460., (work - 72.).clamp(1., 640.)),
         Surface::Preview => (
             16. + CARD_WIDTH * preview_count.max(1) as f32,
             if p.media != 0 || p.spotify_tile {
@@ -998,20 +1072,21 @@ pub fn popup_size(
         Surface::Menu => (
             248.,
             if p.key.starts_with("tray:") {
-                116.
+                menu_size(3, 0)
             } else if p.key == "clock-options" {
-                352.
-            } else if p.key.starts_with("move-") {
-                114.
-            } else if p.key.starts_with("show-") {
-                216.
-            } else if p.key.starts_with("module-") {
+                menu_size(9, 2) + MENU_CAPTION
+            } else if p.key == "input-options" {
+                menu_size(3, 1)
+            } else if ["move-", "show-", "module-"]
+                .iter()
+                .any(|kind| p.key.starts_with(kind))
+            {
                 edit::menu_height(s, &p.key)
             } else if let Some(g) = group {
                 let can_pin = g.pinned || crate::taskbar::pinnable_key(&g.key);
                 jump_height(p) + menu_chrome_height(!p.jumps.is_empty(), count, can_pin)
             } else {
-                250.
+                menu_size(6, 1) + MENU_CAPTION
             },
         ),
     }
@@ -1039,7 +1114,7 @@ pub fn popup(s: &State, (width, height): (f32, f32), scale: f32) -> El {
     popup_for(s, p, (width, height), scale)
 }
 fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), scale: f32) -> El {
-    let t = Theme::new(s.prefs.dark, scale);
+    let t = Theme::of(s, scale);
     let list = s.groups(p.monitor);
     let group = list.iter().find(|g| g.key == p.key);
     let n = group.map_or(0, |g| g.windows.len());
@@ -1278,7 +1353,7 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                 .any(|w| (w.is_foreground || p.prev_foreground == Some(w.hwnd)) && !w.is_minimized);
             let stack = g.windows.len() > 1;
             let flash = g.windows.iter().any(|w| w.is_flashing);
-            let accent = rgb(s.system_accent);
+            let accent = t.accent;
             let mut item = chrome(s, t, format!("overflow-task-{}", g.key), g.name(s), active);
             if stack && !active && !flash {
                 item = item
@@ -1417,15 +1492,9 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
     if p.kind != Surface::Menu {
         return widgets::panel(s, t, p.kind, panel, height);
     }
-    let mut y = 6.;
+    let mut y = MENU_EDGE;
     let line = |title: &'static str, icon: char, y: f32| {
-        btn(format!("menu-{title}"), title, t)
-            .role("menuitem")
-            .size(width - 12., 33.)
-            .radius(6.)
-            .absolute(6., y)
-            .child(glyph(icon, 14., t.fg).absolute(11., 8.))
-            .child(label(title, 13., 450., t.fg).absolute(39., 7.))
+        menu_item(t, format!("menu-{title}"), title, Some(icon), width, y)
     };
     if let Some(g) = group {
         let can_pin = g.pinned || crate::taskbar::pinnable_key(&g.key);
@@ -1434,81 +1503,75 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
             let h = jump_height(p).min((height - chrome).max(0.));
             let mut list = col()
                 .key("jump-list")
-                .size(width - 12., h)
-                .absolute(6., y)
+                .size(width, h)
+                .absolute(0., y)
                 .scroll(ScrollSpec::default());
             let mut last = None;
             for (i, j) in p.jumps.iter().enumerate() {
                 if last != Some(&j.category) {
                     list = list.child(
-                        label(&j.category, 12., 600., t.muted)
-                            .padding(5.)
-                            .size(width - 16., 26.)
-                            .min_h(26.)
-                            .truncate(),
+                        el().size(width, 28.).min_h(28.).child(
+                            caption(&j.category, t.muted)
+                                .absolute(16., 8.)
+                                .w(width - 32.)
+                                .truncate(),
+                        ),
                     );
                     last = Some(&j.category);
                 }
                 let item = j.clone();
                 list = list.child(
-                    btn(format!("jump-{i}"), &j.title, t)
-                        .role("menuitem")
-                        .size(width - 12., 32.)
-                        .min_h(32.)
-                        .radius(4.)
-                        .child(
-                            if let Some(im) = &j.artwork {
-                                el().size(16., 16.).pixels(im)
-                            } else {
-                                glyph(
-                                    if j.category == "Pinned" {
-                                        '\u{e718}'
-                                    } else if j.category == "Recent" {
-                                        '\u{e81c}'
-                                    } else {
-                                        '\u{e8bd}'
-                                    },
-                                    14.,
-                                    t.muted,
-                                )
-                            }
-                            .absolute(11., 8.),
-                        )
-                        .child(
-                            label(&j.title, 13., 450., t.fg)
-                                .absolute(39., 7.)
-                                .w(width - 62.)
-                                .truncate(),
-                        )
-                        .on_press(move |s: &mut State| s.launch_jump(item.clone())),
+                    el().size(width, MENU_ITEM).min_h(MENU_ITEM).child(
+                        btn(format!("jump-{i}"), &j.title, t)
+                            .role("menuitem")
+                            .size(width - 10., 28.)
+                            .absolute(5., 2.)
+                            .radius(4.)
+                            .child(
+                                if let Some(im) = &j.artwork {
+                                    el().size(16., 16.).pixels(im)
+                                } else {
+                                    glyph(
+                                        if j.category == "Pinned" {
+                                            '\u{e718}'
+                                        } else if j.category == "Recent" {
+                                            '\u{e81c}'
+                                        } else {
+                                            '\u{e8bd}'
+                                        },
+                                        16.,
+                                        t.fg,
+                                    )
+                                }
+                                .absolute(10., 5.),
+                            )
+                            .child(
+                                body(&j.title, t.fg)
+                                    .absolute(39., 4.)
+                                    .w(width - 60.)
+                                    .truncate(),
+                            )
+                            .on_press(move |s: &mut State| s.launch_jump(item.clone())),
+                    ),
                 );
             }
             y += h;
-            panel = panel.child(list).child(
-                el().absolute(10., y + 4.)
-                    .size(width - 20., 1. / t.scale)
-                    .fill(t.fg.alpha(0.16)),
-            );
-            y += 9.;
+            panel = panel.child(list).child(menu_rule(t, width, y));
+            y += MENU_RULE;
         }
         let target = g.clone();
         let name = g.name(s);
         panel = panel.child(
             btn("menu-launch", &name, t)
                 .role("menuitem")
-                .size(width - 12., 33.)
+                .size(width - 10., 28.)
                 .radius(4.)
-                .absolute(6., y)
-                .child(image(s, g, t, 18.).absolute(9., 7.))
-                .child(
-                    label(name, 13., 500., t.fg)
-                        .absolute(39., 7.)
-                        .w(width - 62.)
-                        .truncate(),
-                )
+                .absolute(5., y + 2.)
+                .child(image(s, g, t, 16.).absolute(10., 6.))
+                .child(body(name, t.fg).absolute(39., 4.).w(width - 60.).truncate())
                 .on_press(move |s: &mut State| s.new_instance(&target)),
         );
-        y += 34.;
+        y += MENU_ITEM;
         if can_pin {
             let key = g.key.clone();
             let fallback_icon = g.windows.iter().find_map(|w| w.icon.clone());
@@ -1528,14 +1591,14 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
                 s.shell.dismiss();
                 s.save();
             }));
-            y += 34.;
+            y += MENU_ITEM;
         }
         if n > 0 {
             let target = g.clone();
             panel = panel.child(
                 line("End task", '\u{f140}', y).on_press(move |s: &mut State| s.end_group(&target)),
             );
-            y += 34.;
+            y += MENU_ITEM;
             let all = g.windows.clone();
             panel = panel.child(
                 line(
@@ -1556,57 +1619,82 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
         }
         return panel;
     }
+    if p.key == "input-options" {
+        let (monitor, center) = (p.monitor, p.center);
+        for (i, (title, icon, page)) in [
+            ("Language settings", '\u{f2b7}', 8),
+            ("Keyboard settings", '\u{e765}', 5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = MENU_EDGE + MENU_ITEM * i as f32;
+            panel = panel.child(line(title, icon, y).on_press(move |s: &mut State| {
+                s.shell.dismiss();
+                s.shell.right.settings(page)
+            }))
+        }
+        y += MENU_ITEM * 2.;
+        return panel.child(menu_rule(t, width, y)).child(
+            line("Taskbar settings", '\u{e713}', y + MENU_RULE).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    s.show_surface(monitor, String::new(), center, Surface::Settings, tx)
+                },
+            ),
+        );
+    }
     if p.key == "clock-options" {
         for i in 0..4 {
-            panel = panel.child(edit::clock_item(s, t, i, width - 12.).absolute(6., y));
-            y += 34.;
+            panel = panel.child(edit::clock_item(s, t, i, width, y));
+            y += MENU_ITEM;
         }
+        panel = panel.child(menu_rule(t, width, y));
+        y += MENU_RULE;
     } else if !p.key.is_empty() {
         return panel;
     }
-    panel = panel
-        .child(
-            el().absolute(10., y + 2.)
-                .size(width - 20., 1.)
-                .fill(t.muted.alpha(0.18)),
-        )
-        .child(label("Show windows on", 11., 600., t.muted).absolute(18., y + 9.));
-    y += 28.;
+    panel = panel.child(caption("Show windows on", t.muted).absolute(16., y + 8.));
+    y += MENU_CAPTION;
     for (name, mode) in [
         ("All monitors", Mode::AllMonitors),
         ("Active monitor", Mode::ActiveMonitorOnly),
     ] {
-        let check = if mode == s.prefs.taskbar.taskbar_monitor_mode {
-            '\u{e73e}'
-        } else {
-            ' '
-        };
-        panel = panel.child(line(name, check, y).on_press(move |s: &mut State| {
-            s.prefs.taskbar.taskbar_monitor_mode = mode;
-            s.shell.dismiss();
-            s.save();
-        }));
-        y += 34.;
+        let on = mode == s.prefs.taskbar.taskbar_monitor_mode;
+        panel = panel.child(
+            menu_toggle(t, format!("menu-{name}"), name, on, width, y)
+                .role("menuitemradio")
+                .on_press(move |s: &mut State| {
+                    s.prefs.taskbar.taskbar_monitor_mode = mode;
+                    s.shell.dismiss();
+                    s.save();
+                }),
+        );
+        y += MENU_ITEM;
     }
     if p.key.is_empty() {
         let compact = s.prefs.taskbar.size == TaskbarSize::Compact;
         panel = panel.child(
-            line("Compact taskbar", if compact { '\u{e73e}' } else { ' ' }, y)
-                .role("menuitemcheckbox")
-                .checked(compact)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    s.shell.dismiss();
-                    s.apply_taskbar_size(
-                        if compact {
-                            TaskbarSize::Normal
-                        } else {
-                            TaskbarSize::Compact
-                        },
-                        tx,
-                    );
-                }),
+            menu_toggle(
+                t,
+                "menu-Compact taskbar",
+                "Compact taskbar",
+                compact,
+                width,
+                y,
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.shell.dismiss();
+                s.apply_taskbar_size(
+                    if compact {
+                        TaskbarSize::Normal
+                    } else {
+                        TaskbarSize::Compact
+                    },
+                    tx,
+                );
+            }),
         );
-        y += 34.;
+        y += MENU_ITEM;
     }
     let (monitor, center) = (p.monitor, p.center);
     panel = panel.child(
@@ -1621,27 +1709,23 @@ fn popup_for(s: &State, p: &crate::taskbar::Popup, (width, height): (f32, f32), 
         )
         .on_press(|s: &mut State| s.shell.editing(!s.shell.edit_mode)),
     );
-    y += 34.;
+    y += MENU_ITEM;
     panel = panel.child(line("Taskbar settings", '\u{e713}', y).on_press(
         move |s: &mut State, tx: &mut Tx| {
             s.show_surface(monitor, String::new(), center, Surface::Settings, tx)
         },
     ));
-    y += 34.;
-    panel
-        .child(
-            el().absolute(10., y + 2.)
-                .size(width - 20., 1.)
-                .fill(t.muted.alpha(0.18)),
-        )
-        .child(line("Exit WindowSill", '\u{e7e8}', y + 6.).on_press(
+    y += MENU_ITEM;
+    panel.child(menu_rule(t, width, y)).child(
+        line("Exit WindowSill", '\u{e7e8}', y + MENU_RULE).on_press(
             |s: &mut State, tx: &mut Tx| {
                 if s.shell.enabled && s.interactive && !cfg!(test) {
                     crate::taskbar::cleanup();
                     tx.quit()
                 }
             },
-        ))
+        ),
+    )
 }
 
 #[test]

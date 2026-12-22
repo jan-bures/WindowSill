@@ -68,10 +68,32 @@ void uncloak(HWND h) {
   }
 }
 
+} // namespace
+// A native context menu borrows Explorer's XAML island for as long as it is
+// open. The island always rests at its taskbar's origin, so this also repairs
+// the taskbar when WindowSill is killed with a menu on screen.
+void shell_home_islands(HWND bar) noexcept {
+  if (!explorer(bar))
+    return;
+  for (HWND h = nullptr;
+       (h = FindWindowExW(bar, h,
+                          L"Windows.UI.Composition.DesktopWindowContentBridge",
+                          nullptr));) {
+    RECT r{};
+    POINT origin{};
+    if (GetWindowRect(h, &r) && ClientToScreen(bar, &origin) &&
+        (r.left != origin.x || r.top != origin.y))
+      SetWindowPos(h, nullptr, 0, 0, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                       SWP_NOSENDCHANGING);
+  }
+}
+namespace {
 BOOL CALLBACK tray(HWND h, LPARAM restore) {
   if (!explorer(h))
     return TRUE;
   if (restore) {
+    shell_home_islands(h);
     uncloak(h);
     ShowWindow(h, SW_SHOW);
     SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,

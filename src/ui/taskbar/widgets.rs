@@ -374,7 +374,7 @@ fn media_button(
         if !enabled {
             t.muted.alpha(0.45)
         } else if primary {
-            t.field
+            t.on_accent
         } else if action == SpotifyUnsave {
             rgb(0x17b876)
         } else {
@@ -673,15 +673,13 @@ pub(super) fn panel(s: &State, t: Theme, kind: Surface, panel: El, height: f32) 
     match kind {
         Surface::AiUsage => usage(s, t, panel, height),
         Surface::Weather => forecast(s, t, panel, height),
-        Surface::Phone => phone(s, t, panel),
+        Surface::Phone => phone(s, t, panel, height),
         Surface::NowPlaying => player(s, t, panel),
         _ => panel,
     }
 }
 fn heading(t: Theme, text: &str) -> El {
-    label(text, 18., 650., t.fg)
-        .role("heading")
-        .absolute(18., 13.)
+    subtitle(text, t.fg).absolute(16., 12.)
 }
 mod usage;
 use usage::usage;
@@ -690,20 +688,25 @@ mod weather;
 mod weather_art;
 use weather::forecast;
 pub(super) use weather::weather_height;
-fn launch(t: Theme, name: &str, y: f32) -> El {
-    btn(format!("launch-{name}"), name, t)
-        .size(268., 34.)
-        .radius(7.)
-        .absolute(16., y)
-        .fill(t.field.alpha(0.7))
-        .gap(9.)
-        .child(label(name, 13., 550., t.fg))
-        .child(glyph('\u{e8a7}', 12., t.accent))
+const PHONE_LIST: f32 = 184.;
+const PHONE_FOOT: f32 = 48.;
+const NOTIFICATION: f32 = 56.;
+/// Up to three notifications are visible before the list scrolls.
+pub(super) fn phone_height(s: &State) -> f32 {
+    let count = s
+        .phone
+        .card
+        .iter()
+        .flat_map(|c| &c.recent)
+        .filter(|r| r.preview.is_some())
+        .count();
+    PHONE_LIST + NOTIFICATION * count.clamp(1, 3) as f32 + 8. + PHONE_FOOT
 }
-fn phone(s: &State, t: Theme, mut panel: El) -> El {
+fn phone(s: &State, t: Theme, mut panel: El, height: f32) -> El {
     use phone_card::Link;
+    const W: f32 = 340.;
     let card = s.phone.card.as_ref();
-    let mut status = row().absolute(18., 42.).size(264., 23.).center_y().gap(6.);
+    let mut status = row().absolute(16., 44.).size(308., 20.).center_y().gap(6.);
     if let Some(c) = card {
         for b in &c.status_items {
             if let Some(icon) = &b.icon {
@@ -714,24 +717,31 @@ fn phone(s: &State, t: Theme, mut panel: El) -> El {
                 ));
             }
             if let Some(text) = &b.text {
-                status = status.child(label(text, 12., 500., t.muted))
+                status = status.child(caption(text, t.muted))
             }
         }
     } else {
-        status = status.child(label("No linked device available", 12., 450., t.muted))
+        status = status.child(caption("No linked device available", t.muted))
     }
     panel = panel
         .child(
-            heading(t, card.map_or("Phone Link", |c| c.device_title.as_str()))
-                .w(264.)
+            subtitle(card.map_or("Phone Link", |c| c.device_title.as_str()), t.fg)
+                .absolute(16., 14.)
+                .w(308.)
                 .truncate(),
         )
         .child(status)
+        .child(footer_band(t, W, height, PHONE_FOOT))
         .child(
-            launch(t, "Open Phone Link", 270.).on_press(|s: &mut State| {
-                s.shell.dismiss();
-                s.system(SystemAction::Phone(0))
-            }),
+            btn("launch-Open Phone Link", "Open Phone Link", t)
+                .size(W - 10., 36.)
+                .radius(4.)
+                .absolute(5., height - 42.)
+                .child(body("Open Phone Link", t.fg).absolute(11., 8.))
+                .on_press(|s: &mut State| {
+                    s.shell.dismiss();
+                    s.system(SystemAction::Phone(0))
+                }),
         );
     for (i, (name, prefix, icon)) in [
         ("Messages", "ms-phone:messages", '\u{e8bd}'),
@@ -743,17 +753,14 @@ fn phone(s: &State, t: Theme, mut panel: El) -> El {
     {
         let action = card.and_then(|c| c.actions.iter().position(|a| a.url.starts_with(prefix)));
         panel = panel.child(
-            btn(format!("mobile-{i}"), name, t)
-                .size(86., 50.)
-                .absolute(16. + i as f32 * 91., 75.)
-                .radius(8.)
-                .fill(t.field.alpha(0.55))
+            control(t, format!("mobile-{i}"), name, 97., 64.)
+                .absolute(16. + i as f32 * 105.5, 76.)
                 .child(
                     col()
                         .center()
-                        .gap(3.)
-                        .child(glyph(icon, 16., t.accent))
-                        .child(label(name, 11.5, 500., t.fg)),
+                        .gap(6.)
+                        .child(glyph(icon, 20., t.fg))
+                        .child(caption(name, t.fg)),
                 )
                 .on_press(move |s: &mut State| {
                     s.shell.dismiss();
@@ -765,10 +772,10 @@ fn phone(s: &State, t: Theme, mut panel: El) -> El {
                 }),
         );
     }
-    panel = panel.child(label("Recent notifications", 12., 600., t.muted).absolute(18., 138.));
+    panel = panel.child(strong("Recent notifications", t.fg).absolute(16., 156.));
     let mut list = col()
-        .size(270., 98.)
-        .absolute(15., 159.)
+        .size(W - 10., (height - PHONE_LIST - PHONE_FOOT - 4.).max(1.))
+        .absolute(5., PHONE_LIST)
         .scroll(ScrollSpec::default());
     let mut count = 0;
     for (i, r) in card.into_iter().flat_map(|c| &c.recent).enumerate() {
@@ -776,32 +783,33 @@ fn phone(s: &State, t: Theme, mut panel: El) -> El {
         count += 1;
         list = list.child(
             btn(format!("notification-{i}"), &r.title, t)
-                .size(270., 48.)
-                .min_h(48.)
-                .radius(7.)
+                .size(W - 10., NOTIFICATION)
+                .min_h(NOTIFICATION)
+                .radius(4.)
                 .child(
-                    el().size(30., 30.)
-                        .absolute(4., 9.)
-                        .clip_rounded(6.)
+                    el().size(32., 32.)
+                        .absolute(11., 12.)
+                        .clip_rounded(4.)
                         .pixels(&r.icon),
                 )
                 .child(
-                    label(&preview.heading, 12.5, 600., t.fg)
-                        .w(152.)
+                    body(&preview.heading, t.fg)
+                        .w(190.)
                         .truncate()
-                        .absolute(44., 5.),
+                        .absolute(55., 9.),
                 )
                 .child(
-                    label(&preview.time, 11., 400., t.muted)
-                        .w(65.)
-                        .truncate()
-                        .absolute(201., 6.),
+                    row()
+                        .size(68., 16.)
+                        .absolute(251., 12.)
+                        .justify_end()
+                        .child(caption(&preview.time, t.muted)),
                 )
                 .child(
-                    label(&preview.body, 12., 400., t.muted)
-                        .w(218.)
+                    caption(&preview.body, t.muted)
+                        .w(264.)
                         .truncate()
-                        .absolute(44., 24.),
+                        .absolute(55., 30.),
                 )
                 .on_press(move |s: &mut State| {
                     s.shell.dismiss();
@@ -810,7 +818,10 @@ fn phone(s: &State, t: Theme, mut panel: El) -> El {
         );
     }
     if count == 0 {
-        list = list.child(label("No recent notifications", 13., 450., t.muted))
+        list = list.child(
+            el().size(W - 10., 40.)
+                .child(body("No recent notifications", t.muted).absolute(11., 8.)),
+        )
     }
     panel.child(list)
 }

@@ -53,6 +53,7 @@ unsafe extern "C" {
     pub fn tb_animate() -> bool;
     pub fn tb_end_task(pid: u32, hwnd: u64);
     fn tb_native_overflow() -> u64;
+    fn tb_native_menu(kind: i32, center: i32, bottom: i32) -> bool;
     fn tb_native_notifications() -> bool;
     pub fn tb_enable();
     pub fn tb_set_strip_height(dip: i32);
@@ -81,6 +82,10 @@ unsafe extern "C" {
         artist: *const u16,
         album: *const u16,
     ) -> bool;
+}
+/// Shows Explorer's menu and waits for it to close. Runs on a worker thread.
+pub(super) fn native_menu(menu: NativeMenu, center: i32, bottom: i32) -> bool {
+    unsafe { tb_native_menu(menu as i32, center, bottom) }
 }
 pub(super) fn open_native_quick_settings() -> bool {
     !cfg!(test) && unsafe { tb_native_quick_settings() }

@@ -5133,8 +5133,8 @@ fn shell_scene(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
         let slots = s.groups(1);
         let group = slots.iter().find(|g| g.key == p.key);
         let (sw, sh) = ui::taskbar::popup_size(s, p, group, h - strip_h);
-        let sw = sw.min(w);
-        let x = (p.center - sw / 2.).clamp(0., (w - sw).max(0.));
+        let sw = sw.min(w - 24.);
+        let x = (p.center - sw / 2.).clamp(12., (w - 12. - sw).max(12.));
         scene = scene.child(ui::taskbar::popup(s, (sw, sh), 1.).absolute(x, h - strip_h - 4. - sh));
     }
     scene
@@ -5173,6 +5173,10 @@ fn taskbar_fixture(path: PathBuf, height: f32) -> Harness {
     settle(&mut rt);
     rt
 }
+fn usage_view(rt: &mut Harness, key: &str) {
+    click(rt, "usage-view");
+    click(rt, key);
+}
 fn v23_scenes(out: &Path) {
     let path = out.join("v23-taskbar.json");
     let mut rt = taskbar_fixture(path.clone(), 720.);
@@ -5181,12 +5185,14 @@ fn v23_scenes(out: &Path) {
     click(&mut rt, "widget-AiUsage");
     rt.pointer_move(800., 20.);
     capture(&mut rt, out, "TaskbarAiFlyoutRedesignLight");
-    assert_eq!(&shell_rect(&rt, "task-flyout")[2..], &[396., 540.]);
+    assert_eq!(&shell_rect(&rt, "task-flyout")[2..], &[396., 570.]);
     let [_, list_y, _, list_h] = shell_rect(&rt, "usage-list");
-    let [_, card_y, _, card_h] = shell_rect(&rt, "usage-card-OpenCode Go");
+    let [_, card_y, _, card_h] = shell_rect(&rt, "usage-card-Antigravity");
     assert!(card_y + card_h <= list_y + list_h);
+    click(&mut rt, "usage-view");
+    capture(&mut rt, out, "TaskbarAiViewMenu");
     click(&mut rt, "usage-Left");
-    click(&mut rt, "usage-%");
+    usage_view(&mut rt, "usage-%");
     rt.update(|s, _| s.prefs.dark = true);
     rt.pointer_move(800., 20.);
     capture(&mut rt, out, "TaskbarAiFlyoutRedesignDark");
@@ -5205,11 +5211,11 @@ fn v23_scenes(out: &Path) {
     assert!(rt.state.shell.right.scrollbar.offset_y() > 0.);
     let [_, top, _, height] = shell_rect(&rt, "usage-card-Claude");
     assert!(
-        (top + height - y - h).abs() < 1.,
+        (y + h - top - height - 12.).abs() < 1.,
         "last card must be fully reachable"
     );
-    click(&mut rt, "usage-Used");
-    click(&mut rt, "usage-Rings");
+    usage_view(&mut rt, "usage-Used");
+    usage_view(&mut rt, "usage-Rings");
     rt.update(|s, tx| {
         s.prefs.dark = false;
         s.shell.dismiss();
@@ -7057,10 +7063,10 @@ fn generate_readme_showcase() {
     rt.pointer_move(20., 20.);
     save_png(&mut rt, "AiUsageDark");
 
-    click(&mut rt, "usage-Rings");
+    usage_view(&mut rt, "usage-Rings");
     rt.pointer_move(20., 20.);
     save_png(&mut rt, "AiUsageSingleDark");
-    click(&mut rt, "usage-Multi");
+    usage_view(&mut rt, "usage-Multi");
 
     // Calendar, Notifications & Taskbar Settings (Dark mode) with the same real-icon taskbar!
     rt.update(|s, _| {
@@ -7182,13 +7188,13 @@ fn ai_usage_limit_picker_and_concentric_mode() {
     );
 
     // Toggle Multi (concentric rings) mode and back to Rings
-    click(&mut rt, "usage-Multi");
+    usage_view(&mut rt, "usage-Multi");
     settle(&mut rt);
     assert_eq!(
         rt.state.prefs.taskbar.ai_pill_style,
         taskbar::AiPillStyle::ConcentricRings
     );
-    click(&mut rt, "usage-Rings");
+    usage_view(&mut rt, "usage-Rings");
     settle(&mut rt);
     assert_eq!(
         rt.state.prefs.taskbar.ai_pill_style,

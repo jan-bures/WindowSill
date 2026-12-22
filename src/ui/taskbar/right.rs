@@ -237,7 +237,11 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
                 .map_or("IME", |l| l.metadata().0);
             return panel.child(
                 button("keyboard", "Input language", Keyboard, x, width - x)
-                    .child(label(code, 11., 550., t.fg)),
+                    .child(label(code, 11., 550., t.fg))
+                    .on_secondary_press(move |s: &mut State, _, tx| {
+                        let center = left + (x + width) / 2.;
+                        s.show_surface(id, "input-options".into(), center, Menu, tx)
+                    }),
             );
         }
         Widget::Clock => {
@@ -260,11 +264,11 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
                 button("calendar", "Clock and calendar", Calendar, 0., width)
                     .child(clock)
                     .on_secondary_press(move |s: &mut State, _, tx| {
-                        s.show_surface(
+                        s.native_menu(
                             id,
-                            "clock-options".into(),
+                            NativeMenu::Clock,
                             left + width / 2.,
-                            Surface::Menu,
+                            "clock-options",
                             tx,
                         )
                     }),
@@ -272,11 +276,26 @@ pub(super) fn status(s: &State, t: Theme, id: u64, module: Widget, left: f32, wi
         }
         Widget::QuickStatus => {
             let compact = width < 40.;
-            let mut quick = button("quick", "Quick settings", QuickSettings, 0., width);
+            // One button to press, but each icon keeps its own Windows menu.
+            let [network, sound] = [(); 2].map(|_| rune::Live::new([0f32; 4]));
+            let icons = [network.clone(), sound.clone()];
+            let mut quick = button("quick", "Quick settings", QuickSettings, 0., width)
+                .on_secondary_press(move |s: &mut State, p, tx| {
+                    let [net_x, _, net_w, _] = icons[0].get();
+                    let [vol_x, _, vol_w, _] = icons[1].get();
+                    let (menu, x) = if net_w > 0. && p.x < (net_x + net_w + vol_x) / 2. {
+                        (NativeMenu::Network, net_x + net_w / 2.)
+                    } else {
+                        (NativeMenu::Sound, vol_x + vol_w / 2.)
+                    };
+                    s.native_menu(id, menu, x, "", tx)
+                });
             if !compact {
-                quick = quick.child(glyph(net(c).0, size.pick(15., 14.), t.fg))
+                quick = quick
+                    .child(glyph(net(c).0, size.pick(15., 14.), t.fg).drawn_rect_into(&network))
             }
-            quick = quick.child(glyph(volume(c), size.pick(16., 15.), t.fg));
+            quick =
+                quick.child(glyph(volume(c), size.pick(16., 15.), t.fg).drawn_rect_into(&sound));
             if !compact && c.battery.is_some() {
                 quick = quick.child(battery(c, t, size))
             }
@@ -464,16 +483,11 @@ pub(super) fn tray_menu(s: &State, t: Theme, p: &Popup, base: El, key: &str) -> 
         .any(|i| i.key == key && i.promoted(&s.prefs.taskbar));
     let (id, center) = (p.monitor, p.center);
     let (open, change) = (key.to_owned(), key.to_owned());
-    let line = |name: &'static str, ch, y| {
-        btn(format!("tray-action-{name}"), name, t)
-            .role("menuitem")
-            .size(236., 34.)
-            .radius(6.)
-            .absolute(6., y)
-            .child(glyph(ch, 14., t.fg).absolute(11., 9.))
-            .child(label(name, 13., 500., t.fg).absolute(38., 7.))
+    let line = |name: &'static str, ch, i: usize| {
+        let y = MENU_EDGE + MENU_ITEM * i as f32;
+        menu_item(t, format!("tray-action-{name}"), name, Some(ch), 248., y)
     };
-    base.child(line("Open", '\u{e8a7}', 6.).on_press(move |s: &mut State| {
+    base.child(line("Open", '\u{e8a7}', 0).on_press(move |s: &mut State| {
         s.shell.dismiss();
         s.shell.right.activate(&open)
     }))
@@ -485,12 +499,12 @@ pub(super) fn tray_menu(s: &State, t: Theme, p: &Popup, base: El, key: &str) -> 
                 "Move to hidden icons"
             },
             if pin { '\u{e718}' } else { '\u{e77a}' },
-            41.,
+            1,
         )
         .on_press(move |s: &mut State| move_tray(s, &change, pin)),
     )
     .child(
-        line("Open Windows tray", '\u{e8a7}', 76.)
+        line("Open Windows tray", '\u{e8a7}', 2)
             .on_press(move |s: &mut State, tx: &mut Tx| s.windows_tray(id, center, tx)),
     )
 }
@@ -532,41 +546,32 @@ fn overflow(s: &State, t: Theme, p: &Popup, base: El, h: f32) -> El {
     }
     let ready = s.shell.right.tray_drop == Some((id, true));
     let ink = if ready { t.accent } else { t.muted };
-    let mut panel = base
-        .child(grid)
-        .child(
-            el().absolute(12., h - 46.)
-                .size(196., 1.)
-                .fill(t.muted.alpha(0.2)),
-        )
-        .child(
-            btn("windows-tray", "Open Windows tray", t)
-                .size(104., 32.)
-                .absolute(109., h - 39.)
-                .radius(6.)
-                .gap(5.)
-                .child(label("Windows tray", 12., 550., t.accent))
-                .child(glyph('\u{e8a7}', 11., t.accent))
-                .on_press(move |s: &mut State, tx: &mut Tx| s.windows_tray(id, center, tx)),
-        );
+    let mut panel = base.child(grid).child(footer_band(t, 220., h, 46.)).child(
+        btn("windows-tray", "Open Windows tray", t)
+            .size(104., 32.)
+            .absolute(109., h - 39.)
+            .radius(4.)
+            .gap(6.)
+            .child(caption("Windows tray", t.fg))
+            .child(glyph('\u{e8a7}', 12., t.fg))
+            .on_press(move |s: &mut State, tx: &mut Tx| s.windows_tray(id, center, tx)),
+    );
     if !hidden.is_empty() {
         let mut hint = row()
             .absolute(7., h - 39.)
             .size(102., 32.)
             .center()
             .gap(4.)
-            .radius(6.);
+            .radius(4.);
         if ready {
             hint = hint.fill(t.accent.alpha(0.14));
         }
-        panel = panel.child(hint.child(glyph('\u{e74b}', 11., ink)).child(label(
+        panel = panel.child(hint.child(glyph('\u{e74b}', 12., ink)).child(caption(
             if ready {
                 "Pin to taskbar"
             } else {
                 "Drag to pin"
             },
-            11.,
-            550.,
             ink,
         )));
     }
@@ -574,7 +579,7 @@ fn overflow(s: &State, t: Theme, p: &Popup, base: El, h: f32) -> El {
 }
 fn keyboard(s: &State, t: Theme, mut base: El, h: f32) -> El {
     base = base
-        .child(label("Keyboard layout", 15., 620., t.fg).absolute(18., 15.))
+        .child(strong("Keyboard layout", t.fg).absolute(16., 15.))
         .child(label("+", 12., 500., t.muted).absolute(251., 17.));
     let mut win = el().size(11., 11.).label("Windows");
     for i in 0..4 {
@@ -584,18 +589,15 @@ fn keyboard(s: &State, t: Theme, mut base: El, h: f32) -> El {
                 .fill(t.fg),
         )
     }
-    for (x, w, content) in [
-        (218., 26., win),
-        (266., 54., label("Space", 12., 500., t.fg)),
-    ] {
+    for (x, w, content) in [(218., 26., win), (266., 54., caption("Space", t.fg))] {
         base = base.child(
             row()
                 .absolute(x, 13.)
                 .size(w, 24.)
-                .radius(5.)
+                .radius(4.)
                 .center()
-                .fill(t.field.alpha(0.65))
-                .border(1. / t.scale, t.muted.alpha(0.24))
+                .fill(t.control)
+                .border(1. / t.scale, t.control_line)
                 .child(content),
         );
     }
@@ -606,17 +608,12 @@ fn keyboard(s: &State, t: Theme, mut base: El, h: f32) -> El {
         let mut b = btn(format!("choice-{i}"), item.name.replace('\n', " "), t)
             .size(320., 56.)
             .min_h(56.)
-            .radius(6.)
-            .child(label(code, 13., 550., t.fg).absolute(16., 19.))
+            .radius(4.)
+            .child(body(code, t.fg).absolute(16., 18.))
+            .child(body(language, t.fg).absolute(64., 9.).w(244.).truncate())
             .child(
-                label(language, 14., 500., t.fg)
-                    .absolute(64., 7.)
-                    .w(244.)
-                    .truncate(),
-            )
-            .child(
-                label(layout, 12., 400., t.muted)
-                    .absolute(64., 29.)
+                caption(layout, t.muted)
+                    .absolute(64., 30.)
                     .w(244.)
                     .truncate(),
             )
@@ -625,27 +622,23 @@ fn keyboard(s: &State, t: Theme, mut base: El, h: f32) -> El {
                 s.shell.dismiss()
             });
         if item.selected {
-            b = b.fill(t.fg.alpha(0.065)).child(
+            b = b.fill(t.hover).child(
                 el().absolute(0., 18.)
                     .size(3., 20.)
                     .radius(1.5)
-                    .fill(rgb(s.system_accent)),
+                    .fill(t.accent),
             );
         }
         list = list.child(b);
     }
     base.child(list.absolute(8., 50.))
-        .child(
-            el().size(336., 1. / t.scale)
-                .absolute(0., h - 48.)
-                .fill(t.muted.alpha(0.22)),
-        )
+        .child(footer_band(t, 336., h, 48.))
         .child(
             btn("typing-settings", "More keyboard settings", t)
-                .size(320., 36.)
-                .absolute(8., h - 42.)
-                .radius(5.)
-                .child(label("More keyboard settings", 13., 500., t.accent).absolute(10., 9.))
+                .size(326., 36.)
+                .absolute(5., h - 42.)
+                .radius(4.)
+                .child(body("More keyboard settings", t.fg).absolute(11., 8.))
                 .on_press(|s: &mut State| {
                     s.shell.dismiss();
                     s.shell.right.settings(5)
@@ -661,26 +654,24 @@ fn choices(s: &State, t: Theme) -> El {
         let mut b = btn(format!("choice-{i}"), &name, t)
             .size(w, 42.)
             .min_h(42.)
-            .radius(6.)
+            .radius(4.)
             .child(glyph('\u{e767}', 16., t.fg).absolute(12., 11.))
-            .child(
-                label(&name, 13., 500., t.fg)
-                    .w(w - 74.)
-                    .truncate()
-                    .absolute(39., 12.),
-            )
+            .child(body(&name, t.fg).w(w - 74.).truncate().absolute(40., 11.))
             .on_press(move |s: &mut State| {
                 s.shell.right.choose(false, &key);
             });
         if item.selected {
-            b = b
-                .fill(t.hover)
-                .child(glyph('\u{e73e}', 14., t.accent).absolute(w - 26., 12.))
+            b = b.fill(t.hover).child(
+                el().size(3., 16.)
+                    .radius(1.5)
+                    .absolute(0., 13.)
+                    .fill(t.accent),
+            )
         }
         list = list.child(b)
     }
     if items.is_empty() {
-        list = list.child(label("No devices available", 13., 450., t.muted))
+        list = list.child(body("No devices available", t.muted))
     }
     list
 }
@@ -698,7 +689,7 @@ fn slider(s: &State, t: Theme, light: bool, y: f32) -> El {
     };
     let x = 190. * value.unwrap_or(0) as f32 / 100.;
     let ink = if value.is_some() {
-        rgb(s.system_accent)
+        t.accent
     } else {
         t.muted.alpha(0.35)
     };
@@ -766,15 +757,7 @@ fn slider(s: &State, t: Theme, light: bool, y: f32) -> El {
         .absolute(16., y)
         .child(symbol)
         .child(track)
-        .child(
-            label(
-                value.map_or("—".into(), |v| format!("{v}%")),
-                12.,
-                550.,
-                t.muted,
-            )
-            .absolute(252., 10.),
-        );
+        .child(caption(value.map_or("—".into(), |v| format!("{v}%")), t.muted).absolute(252., 10.));
     if !light && !s.shell.right.picker {
         line = line.child(
             btn("output", "Sound output", t)
@@ -790,7 +773,7 @@ fn slider(s: &State, t: Theme, light: bool, y: f32) -> El {
 fn quick(s: &State, t: Theme, p: &Popup, mut base: El) -> El {
     let r = &s.shell.right;
     let c = &r.controls;
-    let accent = rgb(s.system_accent);
+    let accent = t.accent;
     let monitor = p.monitor;
     let center = p.center;
     if r.picker {
@@ -803,16 +786,16 @@ fn quick(s: &State, t: Theme, p: &Popup, mut base: El) -> El {
                     .child(glyph('\u{e72b}', 15., t.fg))
                     .on_press(|s: &mut State| s.shell.right.picker = false),
             )
-            .child(label("Sound output", 17., 640., t.fg).absolute(54., 16.))
+            .child(strong("Sound output", t.fg).absolute(52., 18.))
             .child(choices(s, t).absolute(18., 60.))
             .child(slider(s, t, false, 258.))
+            .child(footer_band(t, 348., 370., 48.))
             .child(
                 btn("sound-settings", "Sound settings", t)
-                    .size(312., 40.)
-                    .radius(7.)
-                    .absolute(18., 314.)
-                    .fill(t.hover)
-                    .child(label("Sound settings", 13., 550., t.accent))
+                    .size(338., 36.)
+                    .radius(4.)
+                    .absolute(5., 328.)
+                    .child(body("Sound settings", t.fg).absolute(11., 8.))
                     .on_press(|s: &mut State| s.shell.right.settings(4)),
             );
     }
@@ -852,34 +835,34 @@ fn quick(s: &State, t: Theme, p: &Popup, mut base: El) -> El {
         ("task-settings", "Taskbar", '\u{e713}', false, "Settings"),
     ];
     for (i, (key, title, icon, active, status)) in tiles.into_iter().enumerate() {
-        let fill = if active { accent } else { t.field.alpha(0.74) };
+        let fill = if active { accent } else { t.control };
         let tile = btn(key, title, t)
             .absolute(16. + 107. * (i % 3) as f32, 16. + 89. * (i / 3) as f32)
             .size(102., 82.)
-            .radius(8.)
+            .radius(4.)
             .child(
                 row()
                     .absolute(1., 0.)
                     .size(100., 42.)
-                    .radius(7.)
+                    .radius(4.)
                     .fill(fill)
-                    .border(1., t.fg.alpha(0.09))
+                    .border(1. / t.scale, t.control_line)
                     .center()
-                    .child(glyph(icon, 18., if active { WHITE } else { t.fg })),
+                    .child(glyph(icon, 16., if active { t.on_accent } else { t.fg })),
             )
             .child(
                 row()
                     .absolute(0., 45.)
                     .size(102., 18.)
                     .center()
-                    .child(label(title, 12., 570., t.fg)),
+                    .child(caption(title, t.fg)),
             )
             .child(
                 row()
                     .absolute(0., 62.)
                     .size(102., 16.)
                     .center()
-                    .child(label(status, 11., 430., t.muted)),
+                    .child(caption(status, t.muted)),
             )
             .on_press(move |s: &mut State, tx: &mut Tx| match key {
                 "dnd" => s.shell.right.dnd = !s.shell.right.dnd,
@@ -897,16 +880,15 @@ fn quick(s: &State, t: Theme, p: &Popup, mut base: El) -> El {
         base = base.child(tile)
     }
     let mut footer = el()
-        .absolute(1., 312.)
-        .size(346., 57.)
-        .radius(12.)
-        .fill(t.fg.alpha(0.045))
+        .absolute(0., 322.)
+        .size(348., 48.)
+        .child(footer_band(t, 348., 48., 48.))
         .child(
             btn("settings-gear", "Windows Settings", t)
-                .size(38., 38.)
-                .radius(6.)
-                .absolute(294., 9.)
-                .child(glyph('\u{e713}', 17., t.fg))
+                .size(36., 36.)
+                .radius(4.)
+                .absolute(298., 6.)
+                .child(glyph('\u{e713}', 16., t.fg))
                 .on_press(|s: &mut State| s.shell.right.settings(0)),
         );
     if let Some(percent) = c.battery {
@@ -920,12 +902,12 @@ fn quick(s: &State, t: Theme, p: &Popup, mut base: El) -> El {
         footer = footer.child(
             row()
                 .size(260., 32.)
-                .absolute(18., 12.)
+                .absolute(18., 8.)
                 .center_y()
                 .gap(9.)
                 .child(battery(c, t, TaskbarSize::Normal))
-                .child(label(format!("{percent}%"), 13., 600., t.fg))
-                .child(label(time, 12., 430., t.muted)),
+                .child(body(format!("{percent}%"), t.fg))
+                .child(caption(time, t.muted)),
         )
     }
     base.child(slider(s, t, true, 202.))
@@ -959,21 +941,23 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
     ];
     let today = s.today();
     let sel = s.shell.right.selected.unwrap_or(today);
-    let accent = rgb(s.system_accent);
+    let accent = t.accent;
     let events = s.agenda();
     let [h, m, ..] = s.shell.clock;
     base = base
         .child(
-            label(
+            ramp(
                 format!("{h:02}:{m:02}:{:02}", s.shell.right.seconds),
-                25.,
-                590.,
+                "Segoe UI Variable Display, Segoe UI",
+                28.,
+                600.,
+                36.,
                 t.fg,
             )
-            .absolute(19., 9.),
+            .absolute(16., 6.),
         )
         .child(
-            label(
+            body(
                 format!(
                     "{}, {} {}, {}",
                     week[today.weekday()],
@@ -981,27 +965,23 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
                     today.2,
                     today.0
                 ),
-                12.5,
-                500.,
-                t.accent,
-            )
-            .absolute(20., 44.),
-        )
-        .child(el().absolute(1., 72.).size(334., 1.).fill(t.fg.alpha(0.09)))
-        .child(
-            label(
-                format!("{} {}", months[sel.1 as usize - 1], sel.0),
-                15.,
-                620.,
                 t.fg,
             )
-            .absolute(20., 82.),
+            .absolute(16., 43.),
+        )
+        .child(
+            el().absolute(0., 72.)
+                .size(336., 1. / t.scale)
+                .fill(t.divider),
+        )
+        .child(
+            strong(format!("{} {}", months[sel.1 as usize - 1], sel.0), t.fg).absolute(16., 82.),
         );
     base = base.child(
         fluent(t, "today", "Today")
             .size(64., 28.)
             .absolute(251., 22.)
-            .child(label("Today", 12., 550., t.accent))
+            .child(caption("Today", t.fg))
             .on_press(|s: &mut State| s.shell.right.selected = None),
     );
     for (offset, x, key, name, icon) in [
@@ -1024,13 +1004,13 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
                 .absolute(14. + 44. * i as f32, 109.)
                 .size(44., 20.)
                 .center()
-                .child(label(&d[..2], 11., 550., t.muted)),
+                .child(caption(&d[..2], t.fg)),
         )
     }
     for (i, date) in sel.grid().into_iter().enumerate() {
         let now = date == today;
         let color = if now {
-            WHITE
+            t.on_accent
         } else if date.1 != sel.1 {
             t.muted.alpha(0.6)
         } else {
@@ -1047,7 +1027,7 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
         .child(label(
             date.2.to_string(),
             12.,
-            if now { 650. } else { 480. },
+            if now { 600. } else { 400. },
             color,
         ))
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1067,28 +1047,19 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
                 el().absolute(12., 22.)
                     .size(4., 4.)
                     .radius(2.)
-                    .fill(if now { WHITE } else { accent })
+                    .fill(if now { t.on_accent } else { accent })
                     .inert(),
             )
         }
         base = base.child(b)
     }
-    base = base
-        .child(
-            el().absolute(1., 319.)
-                .size(334., 120.)
-                .radius(11.)
-                .fill(t.field.alpha(0.42)),
+    base = base.child(footer_band(t, 336., 440., 121.)).child(
+        strong(
+            format!("{} {}  ·  Outlook", months[sel.1 as usize - 1], sel.2),
+            t.fg,
         )
-        .child(
-            label(
-                format!("{} {}  ·  Outlook", months[sel.1 as usize - 1], sel.2),
-                13.,
-                600.,
-                t.fg,
-            )
-            .absolute(19., 329.),
-        );
+        .absolute(16., 327.),
+    );
     let Some(events) = events else {
         if let Some(message) = s.prefs.apps().find_map(|tile| {
             let v = s.live.widget(tile)?;
@@ -1104,13 +1075,13 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
                 _ => None,
             }
         }) {
-            return base.child(label(message, 13., 450., t.muted).absolute(20., 369.));
+            return base.child(body(message, t.muted).absolute(16., 363.));
         }
         return base.child(
             fluent(t, "calendar-setup", "Sign in to Outlook Calendar")
-                .size(296., 28.)
-                .absolute(20., 363.)
-                .child(label("Sign in to Outlook Calendar", 13., 580., t.accent))
+                .size(304., 32.)
+                .absolute(16., 363.)
+                .child(body("Sign in to Outlook Calendar", t.fg))
                 .on_press(move |s: &mut State| s.calendar_setup(monitor)),
         );
     };
@@ -1128,22 +1099,18 @@ fn calendar(s: &State, t: Theme, monitor: u64, mut base: El) -> El {
                 .size(300., 28.)
                 .min_h(28.)
                 .radius(4.)
-                .border(1. / t.scale, t.fg.alpha(0.12))
-                .fill(t.field.alpha(0.7))
-                .hover_fill(t.hot)
+                .border(1. / t.scale, t.card_line)
+                .fill(t.card)
+                .hover_fill(t.control_hot)
                 .center_y()
                 .gap(10.)
-                .child(el().size(3., 24.).radius(1.5).fill(accent))
-                .child(label(&e.time, 12., 500., t.muted).w(86.))
-                .child(tip(
-                    s,
-                    label(&e.title, 13., 550., t.fg).w(188.).truncate(),
-                    &e.title,
-                )),
+                .child(el().size(3., 16.).radius(1.5).fill(accent))
+                .child(caption(&e.time, t.muted).w(86.))
+                .child(tip(s, body(&e.title, t.fg).w(188.).truncate(), &e.title)),
         );
     }
     if empty {
-        agenda = agenda.child(label("No events for this day", 13., 450., t.muted))
+        agenda = agenda.child(body("No events for this day", t.muted))
     }
     base.child(agenda)
 }
@@ -1229,9 +1196,9 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
             .child(glyph(
                 if dnd { '\u{e708}' } else { '\u{ea8f}' },
                 14.,
-                if dnd { WHITE } else { t.fg },
+                if dnd { t.on_accent } else { t.fg },
             ))
-            .child(label("z", 9., 700., if dnd { WHITE } else { t.fg }).absolute(21., 0.))
+            .child(label("z", 9., 700., if dnd { t.on_accent } else { t.fg }).absolute(21., 0.))
             .on_press(|s: &mut State| {
                 s.shell.right.dnd = !s.shell.right.dnd;
                 s.fit_notifications()
@@ -1239,17 +1206,15 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
         "Do not disturb",
     );
     if dnd {
-        bell = bell
-            .fill(rgb(s.system_accent))
-            .hover_fill(rgb(s.system_accent).alpha(0.85));
+        bell = bell.fill(t.accent).hover_fill(t.accent.alpha(0.85));
     }
     base = base
-        .child(label("Notifications", 18., 640., t.fg).absolute(17., 15.))
+        .child(subtitle("Notifications", t.fg).absolute(16., 14.))
         .child(bell);
     let layout = NoticeLayout::new(&items, r);
     if dnd {
         base = base.child(
-            label("Do Not Disturb is on", 12., 550., t.accent)
+            caption("Do Not Disturb is on", t.muted)
                 .key("notice-dnd-caption")
                 .absolute(18., 47.),
         )
@@ -1260,7 +1225,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                 .size(348., (height - layout.top - BOTTOM).max(0.))
                 .absolute(0., layout.top)
                 .center()
-                .child(label("All caught up", 16., 580., t.muted)),
+                .child(body("All caught up", t.muted)),
         );
     }
     base = base.child(
@@ -1268,7 +1233,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
             .size(78., 26.)
             .opacity(((224. - s.shell.motion.bell_x(false)) / 8.).clamp(0., 1.))
             .absolute(254., 15.)
-            .child(label("Clear all", 12., 520., t.fg))
+            .child(caption("Clear all", t.fg))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.shell.right.dismiss(&ids);
                 s.shell.right.expanded.clear();
@@ -1333,7 +1298,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
             .gap(8.)
             .child(el().w(3.))
             .child(art)
-            .child(label(app, 12.5, 540., t.fg).w(248.).truncate())
+            .child(caption(app, t.fg).w(248.).truncate())
             .child(
                 tip(
                     s,
@@ -1414,7 +1379,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                 (card_dx, card_opacity)
             };
             let notice_click = item.clone();
-            let mut title_el = label(&item.title, 14., 620., t.fg)
+            let mut title_el = label(&item.title, 14., 600., t.fg)
                 .w(307. - left)
                 .absolute(left, 29.);
             title_el = if card_expanded {
@@ -1422,7 +1387,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
             } else {
                 title_el.truncate()
             };
-            let mut body_el = label(&item.body, 12.5, 440., t.muted)
+            let mut body_el = label(&item.body, 12.5, 400., t.muted)
                 .w(307. - left)
                 .max_lines(if card_expanded { 14 } else { 2 })
                 .absolute(left, body_y);
@@ -1441,16 +1406,11 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                 .opacity(opacity)
                 .animate_layout()
                 .frame_motion(rune::Curve::tween(0.16, rune::Easing::EASE_OUT))
-                .radius(7.)
-                .fill(t.field.alpha(0.74))
-                .hover_fill(t.hot.alpha(0.65))
-                .border(1. / t.scale, t.fg.alpha(0.11))
-                .child(
-                    label(stamp, 11., 450., t.muted)
-                        .w(160.)
-                        .truncate()
-                        .absolute(13., 8.),
-                )
+                .radius(4.)
+                .fill(t.card)
+                .hover_fill(t.control_hot)
+                .border(1. / t.scale, t.card_line)
+                .child(caption(stamp, t.muted).w(160.).truncate().absolute(13., 8.))
                 .child(title_el)
                 .child(body_el)
                 .on_hover_change(move |s: &mut State, on, _| {
@@ -1469,8 +1429,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                             .pixels(im),
                     );
                 }
-                card = card
-                    .child(label("via Phone Link", 11., 450., t.muted).absolute(left, height - 25.))
+                card = card.child(caption("via Phone Link", t.muted).absolute(left, height - 25.))
             }
             card = card
                 .child(
@@ -1561,7 +1520,7 @@ fn notifications(s: &State, t: Theme, mut base: El, height: f32) -> El {
                     fluent(t, format!("expand-{first}"), &title)
                         .size(138., ROW)
                         .min_h(ROW)
-                        .child(label(title, 12., 520., t.fg))
+                        .child(caption(title, t.fg))
                         .on_press(move |s: &mut State| {
                             s.shell.right.toggle_group(&app);
                             s.fit_notifications()

@@ -1,22 +1,23 @@
 use super::*;
 use ai_usage::Provider;
 
-const TOP: f32 = 48.;
-const FOOTER: f32 = 34.;
-const GAP: f32 = 6.;
+const TOP: f32 = 56.;
+const FOOTER: f32 = 48.;
+const GAP: f32 = 8.;
+const END: f32 = 12.;
 const WIDTH: f32 = 364.;
-const PAD: f32 = 14.;
+const PAD: f32 = 16.;
+/// Provider header, then one selectable row per limit inset by EDGE.
+const HEAD: f32 = 44.;
+const EDGE: f32 = 4.;
+/// Row height for a one-line name, and the extra height per wrapped line.
+const LIMIT: f32 = 60.;
+const LINE: f32 = 20.;
+const VIEW: &str = "usage-view";
+const VIEW_W: f32 = 216.;
+const VIEW_H: f32 = MENU_EDGE * 2. + MENU_ITEM * 5. + MENU_RULE + MENU_CAPTION;
 
-fn grid(p: &Provider) -> bool {
-    p.windows.len() == 2
-        && p.windows.iter().all(|w| {
-            matches!(
-                w.name.as_str(),
-                "5h Session" | "Weekly" | "Daily" | "Monthly"
-            )
-        })
-}
-// Wrap long model identifiers cleanly at word boundaries using realistic 12px
+// Wrap long model identifiers cleanly at word boundaries using realistic
 // glyph widths, falling back to mid-token splits only for unbroken strings.
 fn lines(name: &str) -> Vec<String> {
     let char_w = |c: char| -> f32 {
@@ -81,170 +82,117 @@ fn wrap_reason(text: &str) -> Vec<String> {
 }
 fn card_height(p: &Provider) -> f32 {
     if p.windows.is_empty() {
-        if let Some(reason) = p.reason.as_deref() {
-            let n = wrap_reason(reason).len().max(1);
-            42. + 15. * n as f32
-        } else {
-            40.
-        }
-    } else if grid(p) {
-        104.
+        HEAD + 16. * p.reason.as_deref().map_or(0, |r| wrap_reason(r).len()) as f32
     } else {
         let rows: f32 = p
             .windows
             .iter()
-            .map(|w| 49. + 16. * (lines(&w.name).len() - 1) as f32)
+            .map(|w| LIMIT + LINE * (lines(&w.name).len() - 1) as f32)
             .sum();
-        38. + rows + 4. * p.windows.len().saturating_sub(1) as f32 + 6.
+        HEAD + rows + EDGE
     }
 }
 pub(in crate::ui::taskbar) fn usage_height(s: &State, work: f32) -> f32 {
     let cards = &s.shell.usage.providers;
     let body =
         cards.iter().map(card_height).sum::<f32>() + GAP * cards.len().saturating_sub(1) as f32;
-    (TOP + body.max(58.) + FOOTER + 8.)
-        .min(540.)
+    // The View menu opens inside the flyout, so even one provider leaves room.
+    (TOP + body + END + FOOTER)
+        .max(TOP + VIEW_H + GAP)
+        .min(640.)
         .min((work - 96.).max(1.))
 }
-fn mode_segment(s: &State, t: Theme, x: f32, y: f32, width: f32, height: f32) -> El {
-    let selected = s.prefs.taskbar.ai_usage_show_left;
-    let mut group = row()
-        .size(width, height)
-        .absolute(x, y)
-        .radius(4.)
-        .fill(t.fg.alpha(0.04))
-        .border(1. / t.scale, t.fg.alpha(0.09));
-    let w = (width - 4.) / 2.;
-    let bh = height - 4.;
-    for (i, name) in ["Used", "Left"].into_iter().enumerate() {
-        let second = i == 1;
-        let active = selected == second;
-        let mut button = btn(format!("usage-{name}"), name, t)
-            .size(w, bh)
-            .absolute(2. + i as f32 * w, 2.)
-            .radius(3.)
-            .child(label(
-                name,
-                11.5,
-                if active { 600. } else { 400. },
-                if active { t.fg } else { t.muted },
-            ))
-            .on_press(move |s: &mut State| {
-                s.prefs.taskbar.ai_usage_show_left = second;
-                s.save();
-            });
-        if active {
-            button = button
-                .fill(t.field)
-                .border(1. / t.scale, t.fg.alpha(0.10))
-                .child(
-                    el().size(14., 2.)
-                        .radius(1.)
-                        .absolute((w - 14.) / 2., bh - 3.)
-                        .fill(t.accent)
-                        .inert(),
-                );
-        }
-        group = group.child(button);
-    }
-    group
-}
-fn style_segment(s: &State, t: Theme, x: f32, y: f32, width: f32, height: f32) -> El {
-    let current = s.prefs.taskbar.ai_pill_style;
-    let mut group = row()
-        .size(width, height)
-        .absolute(x, y)
-        .radius(4.)
-        .fill(t.fg.alpha(0.04))
-        .border(1. / t.scale, t.fg.alpha(0.09));
-    let items = [
+/// File Explorer's View menu: one quiet button instead of tabs for settings
+/// that are rarely changed.
+fn view_menu(s: &State, t: Theme) -> El {
+    let left = s.prefs.taskbar.ai_usage_show_left;
+    let style = s.prefs.taskbar.ai_pill_style;
+    let entries: [(&str, &str, bool, fn(&mut State)); 5] = [
+        ("usage-Used", "Show used", !left, |s| {
+            s.prefs.taskbar.ai_usage_show_left = false
+        }),
+        ("usage-Left", "Show left", left, |s| {
+            s.prefs.taskbar.ai_usage_show_left = true
+        }),
         (
             "usage-Rings",
-            "Ring",
-            "Single ring (selected limit)",
-            AiPillStyle::Rings,
+            "Selected limit",
+            style == AiPillStyle::Rings,
+            |s| s.prefs.taskbar.ai_pill_style = AiPillStyle::Rings,
         ),
         (
             "usage-Multi",
-            "Multi",
-            "Concentric rings (all limits)",
-            AiPillStyle::ConcentricRings,
+            "All limits",
+            style == AiPillStyle::ConcentricRings,
+            |s| s.prefs.taskbar.ai_pill_style = AiPillStyle::ConcentricRings,
         ),
         (
             "usage-%",
-            "%",
-            "Compact percentage",
-            AiPillStyle::CompactText,
+            "Percentage",
+            style == AiPillStyle::CompactText,
+            |s| s.prefs.taskbar.ai_pill_style = AiPillStyle::CompactText,
         ),
     ];
-    let w = (width - 4.) / items.len() as f32;
-    let bh = height - 4.;
-    for (i, (key, name, tip_text, style)) in items.into_iter().enumerate() {
-        let active = current == style;
-        let mut button = tip(
-            s,
-            btn(key, name, t)
-                .size(w, bh)
-                .absolute(2. + i as f32 * w, 2.)
-                .radius(3.)
-                .child(label(
-                    name,
-                    11.5,
-                    if active { 600. } else { 400. },
-                    if active { t.fg } else { t.muted },
-                ))
-                .on_press(move |s: &mut State| {
-                    s.prefs.taskbar.ai_pill_style = style;
-                    s.save();
-                }),
-            tip_text,
+    let mut menu = drop_menu(t, VIEW, VIEW_W, VIEW_H)
+        .role("menu")
+        .label("View");
+    let mut y = MENU_EDGE;
+    for (i, &(key, title, on, choose)) in entries.iter().enumerate() {
+        if i == 2 {
+            menu = menu
+                .child(menu_rule(t, VIEW_W, y))
+                .child(caption("On the taskbar", t.muted).absolute(16., y + MENU_RULE + 8.));
+            y += MENU_RULE + MENU_CAPTION;
+        }
+        let up = entries[i.saturating_sub(1)].0;
+        let down = entries[(i + 1).min(entries.len() - 1)].0;
+        menu = menu.child(
+            menu_item(
+                t,
+                key,
+                title,
+                Some(if on { '\u{e915}' } else { ' ' }),
+                VIEW_W,
+                y,
+            )
+            .role("menuitemradio")
+            .checked(on)
+            .on_key_preview(move |_: &mut State, e, tx| {
+                match e.key {
+                    Key::Up => tx.focus(up, true),
+                    Key::Down => tx.focus(down, true),
+                    _ => return false,
+                }
+                true
+            })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.shell.settings_choice = None;
+                choose(s);
+                s.save();
+                tx.focus(VIEW, false);
+                tx.instant()
+            }),
         );
-        if active {
-            button = button
-                .fill(t.field)
-                .border(1. / t.scale, t.fg.alpha(0.10))
-                .child(
-                    el().size(14., 2.)
-                        .radius(1.)
-                        .absolute((w - 14.) / 2., bh - 3.)
-                        .fill(t.accent)
-                        .inert(),
-                );
-        }
-        group = group.child(button);
+        y += MENU_ITEM;
     }
-    group
+    menu
 }
-fn bar_color(t: Theme, used: u32, dark: bool) -> Color {
+fn tier_color(t: Theme, used: u32, normal: Color) -> Color {
     match ai_usage::tier(used) {
-        0 => t.accent,
-        _ => rgb(gauges::color(used, dark)),
+        0 => normal,
+        1 => t.caution,
+        _ => t.critical,
     }
 }
-fn value_color(t: Theme, used: u32, dark: bool) -> Color {
-    match ai_usage::tier(used) {
-        0 => t.fg,
-        _ => rgb(gauges::color(used, dark)),
-    }
-}
-fn pace_badge(pace: &str, dark: bool) -> Option<(&str, Color, bool)> {
+/// Only a pace that needs attention. The tick on the bar shows the rest.
+fn pace_note(pace: &str, t: Theme) -> Option<(&str, Color)> {
     let p = pace.trim();
-    if p.is_empty() || p.eq_ignore_ascii_case("unknown") {
-        return None;
-    }
-    let (text, tint, warn) = match p.to_ascii_lowercase().as_str() {
-        "lasts until reset" | "on track" | "on pace" | "ok" => (
-            "On pace",
-            rgb(if dark { 0xc5c5c5 } else { 0x5d5d5d }),
-            false,
-        ),
-        "runs out before reset" | "fast" | "fast pace" | "high" => {
-            ("Fast pace", rgb(gauges::color(70, dark)), true)
-        }
-        "exhausted" | "limit reached" => ("Exhausted", rgb(gauges::color(95, dark)), true),
-        _ => (p, rgb(if dark { 0xc5c5c5 } else { 0x5d5d5d }), false),
-    };
-    Some((text, tint, warn))
+    Some(match p.to_ascii_lowercase().as_str() {
+        "" | "unknown" | "lasts until reset" | "on track" | "on pace" | "ok" => return None,
+        "runs out before reset" | "fast" | "fast pace" | "high" => ("Fast pace", t.caution),
+        "exhausted" | "limit reached" => ("Exhausted", t.critical),
+        _ => (p, t.muted),
+    })
 }
 fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
     let h = card_height(p);
@@ -254,58 +202,45 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         .key(format!("usage-card-{}", p.name))
         .size(WIDTH, h)
         .min_h(h)
-        .radius(6.)
-        .fill(if no_data {
-            t.field.alpha(0.55)
-        } else {
-            t.field
-        })
-        .border(1. / t.scale, t.fg.alpha(0.09))
-        .child(gauges::icon(&p.name, &[], s.prefs.dark, 16., t.scale).absolute(PAD, 10.))
-        .child(label(&p.name, 13., 600., if no_data { t.muted } else { t.fg }).absolute(38., 9.));
+        .radius(4.)
+        .fill(t.card)
+        .border(1. / t.scale, t.card_line)
+        .child(gauges::icon(&p.name, &[], s.prefs.dark, 20., t.scale).absolute(PAD, 12.))
+        .child(strong(&p.name, if no_data { t.muted } else { t.fg }).absolute(48., 12.));
+    let right = |text: El, x: f32, y: f32, w: f32| {
+        row()
+            .size(w, 16.)
+            .absolute(x, y)
+            .justify_end()
+            .inert()
+            .child(text)
+    };
     if no_data || stale {
-        let (status, pill_w, ink) = if no_data {
+        let (status, ink) = if no_data {
             match p.status.to_ascii_lowercase().as_str() {
-                "sign in" => ("Sign in", 54., rgb(gauges::color(70, s.prefs.dark))),
-                "update" => ("Update", 54., rgb(gauges::color(70, s.prefs.dark))),
-                "not installed" => ("Not installed", 78., t.muted),
-                "no plan" => ("No plan", 56., t.muted),
-                "unavailable" if p.reason.is_some() => ("Unavailable", 72., t.muted),
-                _ => ("No data", 54., t.muted),
+                "sign in" => ("Sign in", t.caution),
+                "update" => ("Update", t.caution),
+                "not installed" => ("Not installed", t.muted),
+                "no plan" => ("No plan", t.muted),
+                "unavailable" if p.reason.is_some() => ("Unavailable", t.muted),
+                _ => ("No data", t.muted),
             }
         } else {
-            ("Stale", 54., rgb(gauges::color(70, s.prefs.dark)))
+            ("Stale", t.caution)
         };
-        card = card.child(
-            row()
-                .size(pill_w, 18.)
-                .absolute(WIDTH - PAD - pill_w, 9.)
-                .center()
-                .radius(4.)
-                .fill(ink.alpha(0.10))
-                .child(label(status, 11., 500., ink)),
-        );
+        card = card.child(right(caption(status, ink), WIDTH - PAD - 120., 14., 120.));
         if no_data && let Some(reason) = p.reason.as_deref() {
             for (li, line) in wrap_reason(reason).into_iter().enumerate() {
-                card = card
-                    .child(label(line, 11.5, 400., t.muted).absolute(38., 31. + 15. * li as f32));
+                card = card.child(caption(line, t.muted).absolute(48., 34. + 16. * li as f32));
             }
         }
-    }
-    if !no_data {
-        card = card.child(
-            el().absolute(PAD, 33.)
-                .size(WIDTH - PAD * 2., 1. / t.scale)
-                .fill(t.fg.alpha(0.06))
-                .inert(),
-        );
     }
     let left = s.prefs.taskbar.ai_usage_show_left;
     let concentric = s.prefs.taskbar.ai_pill_style == AiPillStyle::ConcentricRings;
     let mode = if left { "left" } else { "used" };
-    let grid = grid(p);
-    let inner_w = WIDTH - PAD * 2.;
-    let w = if grid { (inner_w - 16.) / 2. } else { inner_w };
+    // Rows are inset by EDGE, their contents by PAD.
+    let row_w = WIDTH - EDGE * 2.;
+    let (x, w) = (PAD, WIDTH - PAD * 2.);
     let multi = p.windows.len() > 1;
     let longest_idx = p.longest_window_index().unwrap_or(0);
     let selected_idx = p
@@ -318,32 +253,22 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
         )
         .unwrap_or(0);
     let order = p.concentric_order();
-    let mut y = 39.;
+    let mut top = HEAD;
     for (i, window) in p.windows.iter().enumerate() {
-        if !grid && i > 0 {
-            card = card.child(
-                el().absolute(PAD, y - 4.)
-                    .size(inner_w, 1. / t.scale)
-                    .fill(t.fg.alpha(0.05))
-                    .inert(),
-            );
-        }
-        let x = PAD + if grid { i as f32 * (w + 16.) } else { 0. };
+        let y = top + 6.;
         let pct = window.percent(left);
-        let fill = bar_color(t, window.used, s.prefs.dark);
-        let ink = value_color(t, window.used, s.prefs.dark);
         let names = lines(&window.name);
-        let bar_y = y + 20. + 16. * (names.len() - 1) as f32;
-        let row_h = if grid { 58. } else { bar_y + 27. - y };
+        let bar_y = y + LINE * names.len() as f32 + 5.;
+        let row_h = LIMIT + LINE * (names.len() - 1) as f32;
         let is_selected = multi && !concentric && i == selected_idx;
         let ring_tag = if multi && concentric {
             order
                 .iter()
                 .position(|&idx| idx == i)
                 .map(|slot| match (order.len(), slot) {
-                    (_, 0) => "Outer",
-                    (3, 1) => "Mid",
-                    _ => "Inner",
+                    (_, 0) => "Outer ring",
+                    (3, 1) => "Middle ring",
+                    _ => "Inner ring",
                 })
         } else {
             None
@@ -355,21 +280,21 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
             let chosen = window.name.clone();
             let is_longest = i == longest_idx;
             let action_tip = if concentric {
-                format!("Click to show {} on taskbar in Ring/% mode", window.name)
+                "The taskbar shows all limits".into()
             } else if is_selected {
-                "Shown on taskbar · Click another limit to switch".into()
+                "Shown on the taskbar".into()
             } else {
-                format!("Show {} on taskbar", window.name)
+                "Show on the taskbar".into()
             };
             let tip_text = match &even_note {
                 Some(note) => format!("{note}\n{action_tip}"),
                 None => action_tip,
             };
-            let mut hit = tip(
+            card = card.child(tip(
                 s,
                 btn(format!("usage-pick-{}-{i}", p.name), &window.name, t)
-                    .size(w + 10., row_h)
-                    .absolute(x - 5., y - 2.)
+                    .size(row_w, row_h)
+                    .absolute(EDGE, top)
                     .radius(4.)
                     .on_press(move |s: &mut State| {
                         if is_longest {
@@ -383,167 +308,83 @@ fn card(s: &State, t: Theme, p: &Provider, elapsed: u64) -> El {
                         s.save();
                     }),
                 tip_text,
-            );
-            if is_selected {
-                hit = hit.fill(t.fg.alpha(0.035));
-            }
-            card = card.child(hit);
+            ));
         } else if let Some(note) = even_note {
             card = card.child(tip(
                 s,
-                el().size(w + 10., row_h)
-                    .absolute(x - 5., y - 2.)
-                    .radius(4.),
+                el().size(row_w, row_h).absolute(EDGE, top).radius(4.),
                 note,
             ));
         }
-        let title_x = if is_selected { x + 10. } else { x };
-        if is_selected {
-            card = card.child(
-                el().size(5., 5.)
-                    .radius(2.5)
-                    .absolute(x + 1., y + 7.)
-                    .fill(t.accent)
-                    .inert(),
-            );
-        }
         for (j, name) in names.iter().enumerate() {
-            card = card.child(
-                label(name, 12., if is_selected { 550. } else { 450. }, t.fg)
-                    .absolute(if j == 0 { title_x } else { x }, y + 1. + 16. * j as f32)
-                    .inert(),
-            );
+            let mut line = row()
+                .h(LINE)
+                .absolute(x, y + LINE * j as f32)
+                .center_y()
+                .gap(6.)
+                .inert()
+                .child(body(name, t.fg));
+            if j == 0 && is_selected {
+                line = line.child(glyph('\u{e840}', 12., t.accent));
+            } else if j == 0
+                && let Some(tag) = ring_tag
+            {
+                line = line.child(caption(tag, t.muted));
+            }
+            card = card.child(line);
         }
         card = card.child(
             row()
-                .size(84., 18.)
+                .size(84., LINE)
                 .absolute(x + w - 84., y)
                 .items_end()
                 .justify_end()
-                .gap(3.)
+                .gap(4.)
                 .inert()
-                .child(label(format!("{pct}%"), 12.5, 600., ink))
-                .child(label(mode, 11., 400., t.muted).pb(0.5)),
+                .child(strong(format!("{pct}%"), tier_color(t, window.used, t.fg)))
+                .child(caption(mode, t.muted).pb(1.)),
         );
-        let mut bar = el()
-            .size(w, 3.)
-            .absolute(x, bar_y)
-            .radius(1.5)
-            .fill(t.fg.alpha(0.12))
-            .inert();
-        if pct > 0 {
-            bar = bar.child(
-                el().size((w * pct as f32 / 100.).max(3.), 3.)
-                    .radius(1.5)
-                    .fill(fill),
-            );
-        }
-        let even_tick = even_pace.map(|ep| {
-            let tick_x = (w * ep as f32 / 100.).clamp(2., w - 2.);
-            el().size(4., 9.)
-                .absolute(x + tick_x - 2., bar_y - 3.)
-                .fill(t.field.alpha(0.88))
-                .inert()
-                .child(
-                    el().size(1.5, 9.)
-                        .absolute(1.25, 0.)
-                        .radius(0.75)
-                        .fill(t.fg.alpha(0.85)),
-                )
-        });
-        let reset = window.reset(elapsed);
-        let (first, second) = if grid {
-            reset.split_once(" · ").unwrap_or((&reset, ""))
-        } else {
-            (reset.as_str(), "")
-        };
-        let pace = pace_badge(&window.pace, s.prefs.dark);
-        let badge_w = if grid { 62. } else { 68. };
-        let reset_w = if !grid && pace.is_some() {
-            (w - badge_w - 8.).max(60.)
-        } else if grid && ring_tag.is_some() {
-            (w - 38.).max(60.)
-        } else {
-            w
-        };
-        card = card.child(bar);
-        if let Some(tick) = even_tick {
-            card = card.child(tick);
-        }
+        // ProgressBar: a one-pixel track under a three-pixel indicator.
         card = card.child(
-            label(first, 11., 400., t.muted)
-                .w(reset_w)
-                .truncate()
-                .absolute(x, bar_y + 7.)
+            el().size(w, 1.)
+                .absolute(x, bar_y + 1.)
+                .radius(0.5)
+                .fill(t.strong)
                 .inert(),
         );
-        if let Some(tag) = ring_tag {
-            if grid {
-                card = card.child(
-                    row()
-                        .size(36., 15.)
-                        .absolute(x + w - 36., bar_y + 7.)
-                        .center_y()
-                        .justify_end()
-                        .inert()
-                        .child(label(tag, 10., 550., t.accent)),
-                );
-            } else {
-                card = card.child(
-                    row()
-                        .size(36., 16.)
-                        .absolute(x + w - 122., y + 1.)
-                        .center()
-                        .radius(3.)
-                        .fill(t.accent.alpha(0.12))
-                        .inert()
-                        .child(label(tag, 10., 550., t.accent)),
-                );
-            }
-        }
-        if !second.is_empty() {
-            let second_w = if pace.is_some() {
-                (w - badge_w - 6.).max(40.)
-            } else {
-                w
-            };
+        if pct > 0 {
             card = card.child(
-                label(second, 11., 400., t.muted)
-                    .w(second_w)
-                    .truncate()
-                    .absolute(x, bar_y + 21.)
+                el().size((w * pct as f32 / 100.).max(3.), 3.)
+                    .absolute(x, bar_y)
+                    .radius(1.5)
+                    .fill(tier_color(t, window.used, t.accent))
                     .inert(),
             );
         }
-        if let Some((text, tint, warn)) = pace {
-            let badge_y = bar_y + if grid { 20. } else { 5. };
-            if warn {
-                card = card.child(
-                    row()
-                        .size(badge_w, 18.)
-                        .absolute(x + w - badge_w, badge_y)
-                        .radius(4.)
-                        .center()
-                        .fill(tint.alpha(0.12))
-                        .border(1. / t.scale, tint.alpha(0.22))
-                        .inert()
-                        .child(label(text, 10.5, 550., tint)),
-                );
-            } else {
-                card = card.child(
-                    row()
-                        .size(badge_w, 18.)
-                        .absolute(x + w - badge_w, badge_y)
-                        .center_y()
-                        .justify_end()
-                        .inert()
-                        .child(label(text, 11., 400., t.muted)),
-                );
-            }
+        if let Some(ep) = even_pace {
+            let tick = (w * ep as f32 / 100.).clamp(1., w - 1.);
+            card = card.child(
+                el().size(2., 9.)
+                    .absolute(x + tick - 1., bar_y - 3.)
+                    .radius(1.)
+                    .fill(t.fg.alpha(0.79))
+                    .inert(),
+            );
         }
-        if !grid {
-            y = bar_y + 33.;
+        let note_y = bar_y + 7.;
+        let pace = pace_note(&window.pace, t);
+        let note_w = if pace.is_some() { 72. } else { 0. };
+        card = card.child(
+            caption(window.reset(elapsed), t.muted)
+                .w(w - note_w)
+                .truncate()
+                .absolute(x, note_y)
+                .inert(),
+        );
+        if let Some((text, ink)) = pace {
+            card = card.child(right(caption(text, ink), x + w - note_w, note_y, note_w));
         }
+        top += row_h;
     }
     card
 }
@@ -558,79 +399,86 @@ pub(super) fn usage(s: &State, t: Theme, mut panel: El, height: f32) -> El {
     } else {
         "No readings".into()
     };
+    let footer_y = height - FOOTER;
+    let open = s.shell.settings_choice.as_deref() == Some(VIEW);
     panel = panel
+        .child(subtitle("AI Usage", t.fg).absolute(16., 14.))
         .child(
-            label("AI Usage", 16., 600., t.fg)
-                .role("heading")
-                .absolute(16., 13.),
+            btn(VIEW, "View", t)
+                .size(76., 32.)
+                .radius(4.)
+                .absolute(304., 12.)
+                .expanded(open)
+                .has_popup(rune::HasPopup::Menu)
+                .child(body("View", t.fg).absolute(12., 6.))
+                .child(glyph('\u{e70d}', 12., t.muted).absolute(52., 10.))
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.shell.settings_choice = Some(VIEW.into());
+                    let left = s.prefs.taskbar.ai_usage_show_left;
+                    tx.focus(if left { "usage-Left" } else { "usage-Used" }, false);
+                    tx.instant()
+                }),
         )
-        .child(mode_segment(s, t, 256., 10., 88., 28.))
+        .child(footer_band(t, 396., height, FOOTER))
+        .child(caption(stamp, t.muted).absolute(16., footer_y + 16.))
         .child(tip(
             s,
-            fluent(t, "usage-refresh", "Refresh")
-                .size(28., 28.)
+            btn("usage-refresh", "Refresh", t)
+                .size(32., 32.)
                 .radius(4.)
-                .absolute(352., 10.)
+                .absolute(348., footer_y + 8.)
                 .disabled(u.loading)
-                .child(glyph('\u{e72c}', 13., t.fg))
+                .child(glyph('\u{e72c}', 16., t.fg))
                 .on_press(|s: &mut State| s.shell.usage.refresh()),
-            "Refresh usage",
+            "Refresh",
         ));
-    let footer_y = height - FOOTER;
-    panel = panel
-        .child(
-            el().absolute(0., footer_y)
-                .size(396., 1. / t.scale)
-                .fill(t.fg.alpha(0.08))
-                .inert(),
-        )
-        .child(label(stamp, 11.5, 400., t.muted).absolute(16., footer_y + 9.))
-        .child(style_segment(s, t, 248., footer_y + 5., 132., 24.));
     if u.providers.is_empty() {
-        return panel.child(
-            label(
+        panel = panel.child(
+            body(
                 if u.loading {
                     "Reading usage…"
                 } else {
                     "No provider data available"
                 },
-                13.,
-                400.,
                 t.muted,
             )
-            .absolute(16., 64.),
+            .absolute(16., TOP + 4.),
         );
+    } else {
+        let h = (height - TOP - FOOTER).max(1.);
+        let mut list = col()
+            .key("usage-list")
+            .size(WIDTH, h)
+            .absolute(16., TOP)
+            .scroll(ScrollSpec::default())
+            .pb(END)
+            .gap(GAP);
+        for p in &u.providers {
+            list = list.child(card(s, t, p, u.elapsed(p)));
+        }
+        let overlay = &s.shell.right.scrollbar;
+        panel = panel
+            .child(overlay.watch(list))
+            .child(overlay.view(t, "usage-list", h).absolute(384., TOP));
     }
-    let h = (height - TOP - FOOTER - 8.).max(1.);
-    let mut list = col()
-        .key("usage-list")
-        .size(WIDTH, h)
-        .absolute(16., TOP)
-        .scroll(ScrollSpec::default())
-        .gap(GAP);
-
-    for p in &u.providers {
-        list = list.child(card(s, t, p, u.elapsed(p)));
+    if open {
+        panel = panel.child(view_menu(s, t));
     }
-    let overlay = &s.shell.right.scrollbar;
     panel
-        .child(overlay.watch(list))
-        .child(overlay.view(t, "usage-list", h).absolute(384., TOP))
 }
 
 #[test]
 fn usage_layout_keeps_models_stacked_and_respects_work_area() {
     let mut s = State::new(Prefs::default(), true);
     let providers = &s.shell.usage.providers;
-    assert!(grid(&providers[0]));
-    assert!(!grid(&providers[1]));
-    assert_eq!(card_height(providers.last().unwrap()), 40.);
-    assert_eq!(usage_height(&s, 1080.), 540.);
+    assert_eq!(card_height(&providers[0]), HEAD + LIMIT * 2. + EDGE);
+    assert_eq!(card_height(providers.last().unwrap()), HEAD);
+    assert_eq!(usage_height(&s, 1080.), 640.);
     assert_eq!(usage_height(&s, 500.), 404.);
     s.shell.usage.providers.truncate(1);
-    assert_eq!(usage_height(&s, 1080.), TOP + 104. + FOOTER + 8.);
+    assert_eq!(usage_height(&s, 1080.), TOP + 168. + END + FOOTER);
     s.shell.usage.providers.clear();
-    assert_eq!(usage_height(&s, 1080.), TOP + 58. + FOOTER + 8.);
+    assert_eq!(usage_height(&s, 1080.), TOP + VIEW_H + GAP);
     assert_eq!(lines("Claude and GPT models (weekly)").len(), 1);
     assert_eq!(lines("Claude and GPT models (5h)").len(), 1);
     let name = "Gemini 3 Pro / very-long-model-identifier".repeat(4);
@@ -643,7 +491,7 @@ fn usage_layout_keeps_models_stacked_and_respects_work_area() {
         reason: Some("Login expired — run `claude` to refresh".into()),
         windows: vec![],
     };
-    assert_eq!(card_height(&with_reason), 57.);
+    assert_eq!(card_height(&with_reason), 60.);
     let wrapped = wrap_reason(
         "Antigravity CLI not signed in — run `agy` to sign in with your Google AI subscription",
     );
