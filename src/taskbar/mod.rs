@@ -336,7 +336,25 @@ impl Shell {
         if !self.start_anim.moving() {
             return false;
         }
-        let (_, dy, alpha) = self.start_anim.step(Instant::now());
+        let now = Instant::now();
+        if matches!(self.start_anim, StartAnim::Opening { waiting: true, .. }) {
+            let start = self.move_cards();
+            let phone = self.phone.as_ref();
+            if self.start_anim.wait_for_cards(now, || {
+                desktop::card_presented(start)
+                    && phone.is_none_or(|(_, h)| {
+                        h.with_raw_handle(|raw| {
+                            matches!(raw.as_raw(), rune::raw_window_handle::RawWindowHandle::Win32(win)
+                                if desktop::card_presented(win.hwnd.get() as u64))
+                        })
+                        .unwrap_or(false)
+                    })
+            }) {
+                tx.wake_after(Duration::from_millis(8));
+                return false;
+            }
+        }
+        let (_, dy, alpha) = self.start_anim.step(now);
         if matches!(self.start_anim, StartAnim::Closed) {
             self.finish_hide();
         } else {
@@ -530,7 +548,11 @@ impl Shell {
             self.scale = 1. / scale;
             let now = Instant::now();
             let animate = !cfg!(test) && self.open != Some(id) && unsafe { desktop::tb_animate() };
+            let reversing = matches!(self.start_anim, StartAnim::Closing { monitor, .. } if monitor == id);
             self.start_anim.open(now, id, r, animate);
+            if animate && !reversing {
+                self.start_anim.stage_open(m.bounds.bottom);
+            }
             let (_, dy, alpha) = self.start_anim.step(now);
             self.start_alpha = Some(alpha);
             self.slide_y = dy * scale;

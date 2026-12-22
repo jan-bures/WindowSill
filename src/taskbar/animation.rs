@@ -7,6 +7,7 @@ pub(super) enum StartAnim {
     Closed,
     Opening {
         started: Instant,
+        waiting: bool,
         monitor: u64,
         target: Rect,
         initial: f32,
@@ -34,6 +35,7 @@ impl StartAnim {
         *self = if animate {
             Self::Opening {
                 started: now,
+                waiting: false,
                 monitor,
                 target,
                 initial,
@@ -42,7 +44,41 @@ impl StartAnim {
             Self::Open { monitor }
         };
     }
+    pub fn stage_open(&mut self, screen_bottom: i32) {
+        if let Self::Opening {
+            initial,
+            target,
+            waiting,
+            ..
+        } = self
+        {
+            // Keep a pixel on the chosen monitor so the compositor can present.
+            *initial = (screen_bottom - 1 - target.y).max(0) as f32;
+            *waiting = true;
+        }
+    }
+    pub fn wait_for_cards(&mut self, now: Instant, ready: impl FnOnce() -> bool) -> bool {
+        if let Self::Opening {
+            started, waiting, ..
+        } = self
+            && *waiting
+        {
+            // A missing companion must never leave Start stranded off screen.
+            if now.saturating_duration_since(*started) < std::time::Duration::from_millis(500)
+                && !ready()
+            {
+                return true;
+            }
+            *waiting = false;
+            *started = now;
+        }
+        false
+    }
     pub fn close(&mut self, now: Instant, monitor: u64, from: Rect, animate: bool) {
+        if matches!(self, Self::Opening { waiting: true, .. }) {
+            *self = Self::Closed;
+            return;
+        }
         let (_, y, _) = self.step(now);
         *self = if animate && *self != Self::Closed {
             Self::Closing {
@@ -62,10 +98,14 @@ impl StartAnim {
             Self::Open { .. } => (Rect::default(), 0., 1.),
             Self::Opening {
                 started,
+                waiting,
                 monitor,
                 target,
                 initial: y,
             } => {
+                if waiting {
+                    return (target, y, 1.);
+                }
                 let t = (elapsed(started) / 0.220).min(1.);
                 if t >= 1. {
                     *self = Self::Open { monitor }
@@ -88,6 +128,33 @@ impl StartAnim {
         }
     }
 }
+#[test]
+fn start_waits_for_both_cards_before_timing_the_slide() {
+    let t = Instant::now();
+    let after = |ms| t + std::time::Duration::from_millis(ms);
+    let r = Rect {
+        y: 187,
+        bottom: 1018,
+        ..Default::default()
+    };
+    let mut anim = StartAnim::Closed;
+    anim.open(t, 1, r, true);
+    anim.stage_open(1080);
+    let mut cancelled = anim;
+    cancelled.close(after(20), 1, r, true);
+    assert_eq!(cancelled, StartAnim::Closed);
+    let mut timeout = anim;
+    assert!(!timeout.wait_for_cards(after(500), || false));
+    assert_eq!(timeout.step(after(720)).1, 0.);
+    assert!(anim.wait_for_cards(after(80), || false));
+    assert_eq!(anim.step(after(80)).1, 892.);
+    assert!(!anim.wait_for_cards(after(100), || true));
+    assert_eq!(anim.step(after(100)).1, 892.);
+    assert!(!anim.wait_for_cards(after(140), || panic!("already presented")));
+    assert_eq!(anim.step(after(210)).1, 892. / 32.);
+    assert_eq!(anim.step(after(320)).1, 0.);
+}
+
 #[test]
 fn full_height_quintic_open_cubic_close_and_reversal() {
     let at = |base: Instant, n| base + std::time::Duration::from_millis(n);

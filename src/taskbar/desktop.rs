@@ -1,6 +1,22 @@
 use super::*;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
+pub(super) fn card_presented(hwnd: u64) -> bool {
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: usize) -> i32;
+        fn DwmGetWindowAttribute(hwnd: usize, attr: u32, value: *mut u32, size: u32) -> i32;
+    }
+    const DWMWA_CLOAKED: u32 = 14;
+    let mut cloaked = 0;
+    // Rune shows Windows handles cloaked until the first frame is presented.
+    unsafe {
+        hwnd != 0
+            && IsWindowVisible(hwnd as usize) != 0
+            && (DwmGetWindowAttribute(hwnd as usize, DWMWA_CLOAKED, &mut cloaked, 4) < 0
+                || cloaked == 0)
+    }
+}
+
 type Emit = unsafe extern "C" fn(
     *mut std::ffi::c_void,
     u64,
