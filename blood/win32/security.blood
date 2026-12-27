@@ -8,6 +8,7 @@ pub struct DataBlob {
 }
 
 pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1u32
+pub const CRED_TYPE_GENERIC: u32 = 1u32
 
 pub shareable extern service Crypt32 {
     fn crypt_protect_data(
@@ -51,6 +52,11 @@ pub shareable extern service Kernel32Mem {
     fn local_free(ptr: u64) -> u64 = "LocalFree"
     fn rtl_zero_memory(ptr: u64, len: u64) = "RtlZeroMemory"
     fn rtl_copy_memory(dst: u64, @ptr src: [u8], len: u64) = "RtlMoveMemory"
+}
+
+pub shareable extern service Advapi32Cred {
+    fn cred_read_w(@ptr target: [u16], cred_type: u32, flags: u32, mut out_cred: u64) -> i32 = "CredReadW"
+    fn cred_free(cred: u64) = "CredFree"
 }
 
 /// Minimal 24-byte PROPVARIANT layout on x86_64 Windows.
@@ -102,6 +108,27 @@ pub fn protect_bytes(seal: bool, input: [u8]) -> Option<Vec<u8>> needs { Crypt32
     Kernel32Mem.rtl_zero_memory(blob_out.pb_data, n)
     let _ = Kernel32Mem.local_free(blob_out.pb_data)
     .Some(out)
+}
+
+/// Whether Windows Credential Manager holds a generic credential `target` with a secret in it.
+/// The secret is never returned, and the copy Windows hands out is zeroed before it is freed
+/// (`native/security.cpp::fm_read_generic_credential`).
+pub fn cred_exists(target: str) -> bool needs { Advapi32Cred, std.Unsafe } {
+    if target.is_empty() { return false }
+    let cred: u64 = 0u64
+    if Advapi32Cred.cred_read_w(to_utf16(target), CRED_TYPE_GENERIC, 0u32, mut cred) == 0i32 || cred == 0u64 {
+        return false
+    }
+    defer Advapi32Cred.cred_free(cred)
+    // CREDENTIALW on x86_64: CredentialBlobSize at byte 32, CredentialBlob at byte 40.
+    let size = std.ffi.Ptr.from_raw<u32>(cred).read_at(8u64).to_u64()
+    let blob = std.ffi.Ptr.from_raw<u64>(cred).read_at(5u64)
+    if size == 0u64 || blob == 0u64 { return false }
+    let secret = std.ffi.MutPtr.from_raw<u8>(blob)
+    for i in 0..size {
+        secret.write_at(i, 0u8)
+    }
+    true
 }
 
 /// Generate a fresh GUID as 16 raw bytes (`fm_binding_id`).
@@ -157,5 +184,12 @@ test "dpapi roundtrip and guid" {
         assert back == plain
         let g = create_guid()
         assert g.is_some()
+    }
+}
+
+test "credential lookup reports missing generic credentials" {
+    provide { Advapi32Cred, std.Unsafe } {
+        assert !cred_exists("")
+        assert !cred_exists("windowsill-test:no-such-credential-7f3c1e52")
     }
 }

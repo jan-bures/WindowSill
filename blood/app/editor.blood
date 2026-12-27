@@ -72,6 +72,16 @@ pub enum EditorCmd {
     GroupSelection
     UnpinSelection
     ToggleFolder(str)
+    // The pointer drags a tile over this one; the dragged tile's own ID clears the target.
+    HoverTile(str)
+    // Only the host can carry these out; `execute` leaves the board alone.
+    CustomizeFolders
+    AccountSettings
+    Power(PowerAction)
+    PhoneSystem(PhoneTarget)
+    RefreshPhone
+    PickBackgroundImage
+    ClearBackgroundImage
     Cancel
 }
 
@@ -131,6 +141,9 @@ pub struct MenuChoice {
     pub label: str
     pub cmd: EditorCmd
     pub cascade: bool = false
+    /// The entry of `ContextMenu.submenu` this row opens.
+    pub picker: Option<u64> = .None
+    pub enabled: bool = true
 }
 
 pub fn MenuChoice.new(label: str, cmd: EditorCmd) -> MenuChoice {
@@ -175,6 +188,17 @@ pub fn ContextMenu.with_id(move m: ContextMenu, id: str) -> ContextMenu {
 
 pub fn ContextMenu.push(mut m: ContextMenu, choice: MenuChoice) {
     m.choices.push(choice.clone())
+}
+
+/// Adds a row that opens `picker`, or a disabled row when there is nothing to pick.
+pub fn ContextMenu.push_picker(mut m: ContextMenu, label: str, cmd: EditorCmd, picker: ContextMenu) {
+    if picker.choices.is_empty() {
+        m.choices.push(MenuChoice { label: label.clone(), cmd: cmd.clone(), enabled: false })
+        return
+    }
+    let at = m.submenu.len()
+    m.choices.push(MenuChoice { label: label.clone(), cmd: cmd.clone(), cascade: true, picker: .Some(at) })
+    m.submenu.push(picker.clone())
 }
 
 pub fn ContextMenu.has_choice(m: ContextMenu, label: str) -> bool {
@@ -823,33 +847,10 @@ pub fn create_folder_pair(mut board: core.BoardState, first_id: str, second_id: 
     .None
 }
 
+/// Moves a top-level app to the end of a folder, on a free cell so the layout can be saved.
 priv fn add_tile_to_folder(mut board: core.BoardState, app_id: str, folder_id: str) -> bool {
-    // Check both ends first: a tile taken off the board must have a folder to land in.
-    if app_tile_of(board, app_id).is_none() || folder_of(board, folder_id).is_none() { return false }
-    let taken = take_root_item(mut board, app_id)
-    if taken is .None { return false }
-    let .Some(item) = taken else { return false }
-    match item {
-        .App(a) => {
-            for gi in 0..board.groups.len() {
-                for ii in 0..board.groups[gi].items.len() {
-                    match board.groups[gi].items[ii].clone() {
-                        .Folder(f) => {
-                            if f.layout.instance_id == folder_id {
-                                let next = f.clone()
-                                next.children.push(a.clone())
-                                board.groups[gi].items[ii] = core.BoardItem.Folder(next)
-                                return true
-                            }
-                        }
-                        .App(_) => {}
-                    }
-                }
-            }
-        }
-        .Folder(_) => {}
-    }
-    false
+    let .Some(f) = folder_of(board, folder_id) else { return false }
+    board.add_to_folder(app_id, folder_id, f.children.len())
 }
 
 priv fn move_out_of_folder(mut board: core.BoardState, id: str) -> bool {
@@ -1190,6 +1191,15 @@ pub fn EditorState.close_jump(mut e: EditorState, target: Option<str>) {
     }
 }
 
+/// Marks the tile a drag would combine with. The dragged tile itself means none.
+pub fn EditorState.hover_tile(mut e: EditorState, target: str) {
+    let .Some(d) = e.drag.clone() else { return }
+    let over: Option<str> = if target == d.id { .None } else { .Some(target.clone()) }
+    let since = d.hover_since
+    let _ = d.set_hover(over, since)
+    e.drag = .Some(d)
+}
+
 // --- History and commands ---
 
 pub fn EditorState.record(mut e: EditorState, old: core.BoardState) {
@@ -1302,7 +1312,14 @@ pub fn EditorState.execute(mut e: EditorState, mut board: core.BoardState, apps:
             e.notice = "Background image selected"
             return board.clone()
         }
-        .ResetBackground => {
+        .HoverTile(id) => {
+            e.hover_tile(id)
+            return board.clone()
+        }
+        .CustomizeFolders | .AccountSettings | .Power(_) | .PhoneSystem(_) | .RefreshPhone | .PickBackgroundImage => {
+            return board.clone()
+        }
+        .ResetBackground | .ClearBackgroundImage => {
             e.tile_style = core.TileStyle.BackgroundImage
             e.notice = "Background reset"
             return board.clone()
@@ -1374,12 +1391,14 @@ pub fn EditorState.execute(mut e: EditorState, mut board: core.BoardState, apps:
             return board.clone()
         }
         .CreateFolder(a, b) => {
-            if create_folder_pair(mut board, a, b) is .Some(fid) {
+            // The core operation lays the children out on free cells, which saving requires.
+            if board.create_folder(a, b) is .Some(fid) {
                 e.record(before)
-                e.active = .Some(fid)
                 e.notice = "Folder created"
+                e.begin_rename(board, fid)
+                return board.clone()
             }
-            return board.clone()
+            return before.clone()
         }
         .RenameFolder(id, label) => {
             if mutate_folder_label(mut board, id, label) {
@@ -1499,16 +1518,17 @@ pub fn EditorState.execute(mut e: EditorState, mut board: core.BoardState, apps:
         .GroupSelection => {
             let ids = e.selected_tiles.clone()
             if ids.len() >= 2u64 {
-                if create_folder_pair(mut board, ids[0], ids[1]) is .Some(fid) {
+                if board.create_folder(ids[1], ids[0]) is .Some(fid) {
                     for k in 2..ids.len() {
                         let _ = add_tile_to_folder(mut board, ids[k], fid)
                     }
                     e.record(before)
                     e.active = .Some(fid)
                     e.notice = "Folder created"
+                    return board.clone()
                 }
             }
-            return board.clone()
+            return before.clone()
         }
         .MoveGroupUp(gid) => {
             if group_index_of(board, gid) is .Some(gi) {
@@ -1923,8 +1943,40 @@ pub fn build_styles_menu(id: str, editor: EditorState, is_app: bool, surface: Op
         menu.push(MenuChoice.new(checked_label(editor.tile_style == styles[i], names[i]), EditorCmd.SetTileStyle(styles[i])))
     }
     menu.push(MenuChoice.new("Accent color", EditorCmd.SetTileStyle(core.TileStyle.Accent)))
-    menu.push(MenuChoice.new("Choose background image", EditorCmd.PickBackground))
-    menu.push(MenuChoice.new("Reset to default image", EditorCmd.ResetBackground))
+    menu.push(MenuChoice.new("Choose background image…", EditorCmd.PickBackgroundImage))
+    menu.push(MenuChoice.new("Reset to default image", EditorCmd.ClearBackgroundImage))
+    menu
+}
+
+/// The top-level app tiles other than `id`, in board order.
+pub fn other_root_apps(board: core.BoardState, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let roots = root_ids(board)
+    for i in 0..roots.len() {
+        if roots[i] != id && app_tile_of(board, roots[i]).is_some() { out.push(roots[i].clone()) }
+    }
+    out
+}
+
+/// Every top-level app; picking one moves it to the end of folder `folder_id`.
+pub fn build_add_pin_menu(board: core.BoardState, apps: [core.App], folder_id: str, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("Add existing pin", x, y)
+    menu.panel_id = .Some(folder_id.clone())
+    let others = other_root_apps(board, folder_id)
+    for i in 0..others.len() {
+        menu.push(MenuChoice.new(editor_title(board, apps, others[i]), EditorCmd.AddToFolder(others[i].clone(), folder_id.clone())))
+    }
+    menu
+}
+
+/// Every other top-level app; picking one makes a folder of it and `id`.
+pub fn build_new_folder_menu(board: core.BoardState, apps: [core.App], id: str, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("New folder with", x, y)
+    menu.panel_id = .Some(id.clone())
+    let others = other_root_apps(board, id)
+    for i in 0..others.len() {
+        menu.push(MenuChoice.new(editor_title(board, apps, others[i]), EditorCmd.CreateFolder(id.clone(), others[i].clone())))
+    }
     menu
 }
 
@@ -1942,16 +1994,12 @@ pub fn build_organize_menu(editor: EditorState, board: core.BoardState, apps: [c
     }
     menu.push(MenuChoice.new("New group", EditorCmd.NewGroup(id.clone())))
     if folder {
-        menu.push(MenuChoice.new("Add existing pin", EditorCmd.AddToFolder(id.clone(), "")))
+        menu.push_picker("Add existing pin…", EditorCmd.AddToFolder("", id.clone()), build_add_pin_menu(board, apps, id, x, y))
     } else if parent.is_some() {
         menu.push(MenuChoice.new("Move out of folder", EditorCmd.Out(id.clone())))
     } else {
-        let others = false
-        let roots = root_ids(board)
-        for i in 0..roots.len() {
-            if roots[i] != id && app_tile_of(board, roots[i]) is .Some(_) { others = true }
-        }
-        if others { menu.push(MenuChoice.new("New folder with", EditorCmd.CreateFolder(id.clone(), ""))) }
+        let picker = build_new_folder_menu(board, apps, id, x, y)
+        if !picker.choices.is_empty() { menu.push_picker("New folder with…", EditorCmd.CreateFolder(id.clone(), ""), picker) }
         let roots2 = root_ids(board)
         for i in 0..roots2.len() {
             if roots2[i] == id { continue }
@@ -2062,6 +2110,15 @@ pub fn build_cascade_menu(editor: EditorState, board: core.BoardState, apps: [co
                 .None => .None
             }
         }
+        // The rows that open a picker leave the tile to pick empty.
+        .AddToFolder(app_id, folder_id) => {
+            if !app_id.is_empty() { return .None }
+            .Some(build_add_pin_menu(board, apps, folder_id, x, y))
+        }
+        .CreateFolder(first, second) => {
+            if !second.is_empty() { return .None }
+            .Some(build_new_folder_menu(board, apps, first, x, y))
+        }
         _ => .None
     }
 }
@@ -2079,27 +2136,40 @@ pub fn build_group_menu(board: core.BoardState, gid: str, index: u64, count: u64
     menu
 }
 
+/// The footer menus and "Start personalization"; any other `kind` lists the Start folders.
+/// Phone Link lists the built-in actions: `flyout_phone_panel` covers a published card.
 pub fn build_bottom_menu(kind: str, board: core.BoardState, x: f32, y: f32) -> ContextMenu {
-    let above = kind != "Start personalization"
-    if kind == "Start personalization" {
-        let menu = ContextMenu.new(kind, x, y)
-        menu.above = above
-        menu.push(MenuChoice.cascade("Tile style", EditorCmd.SetTileStyle(core.TileStyle.IconColor)))
-        return menu
-    }
-    if kind == "Account" {
-        let menu = ContextMenu.new(kind, x, y)
-        menu.above = above
-        menu.push(MenuChoice.new("Customize Start folders", EditorCmd.SetAppView(board.app_view)))
-        menu.push(MenuChoice.new("Import Windows Start pins", EditorCmd.ImportStart))
-        menu.push(MenuChoice.cascade("Tile style", EditorCmd.SetTileStyle(core.TileStyle.IconColor)))
-        return menu
-    }
     let menu = ContextMenu.new(kind, x, y)
-    menu.above = above
-    for i in 0..FOLDER_NAMES.len() {
-        menu.push(MenuChoice.new(FOLDER_NAMES[i], EditorCmd.ToggleFolder(FOLDER_NAMES[i].clone())))
+    menu.above = kind != "Start personalization"
+    match kind {
+        "Power" => {
+            menu.push(MenuChoice.new("Lock", EditorCmd.Power(PowerAction.Lock)))
+            menu.push(MenuChoice.new("Sleep", EditorCmd.Power(PowerAction.Sleep)))
+            menu.push(MenuChoice.new("Shut down", EditorCmd.Power(PowerAction.ShutDown)))
+            menu.push(MenuChoice.new("Restart", EditorCmd.Power(PowerAction.Restart)))
+        }
+        "Phone Link" => {
+            menu.push(MenuChoice.new("Open Phone Link", EditorCmd.PhoneSystem(PhoneTarget.App)))
+            menu.push(MenuChoice.new("Mobile device settings", EditorCmd.PhoneSystem(PhoneTarget.Settings)))
+            menu.push(MenuChoice.new("Refresh status", EditorCmd.RefreshPhone))
+        }
+        "Start personalization" => {
+            menu.push(MenuChoice.cascade("Tile style", EditorCmd.SetTileStyle(core.TileStyle.IconColor)))
+        }
+        "Account" => {
+            menu.push(MenuChoice.new("Account settings", EditorCmd.AccountSettings))
+            menu.push(MenuChoice.new("Customize Start folders…", EditorCmd.CustomizeFolders))
+            menu.push(MenuChoice.new("Import Windows Start pins", EditorCmd.ImportStart))
+            menu.push(MenuChoice.cascade("Tile style", EditorCmd.SetTileStyle(core.TileStyle.IconColor)))
+            menu.push(MenuChoice.new("Lock", EditorCmd.Power(PowerAction.Lock)))
+        }
+        _ => {
+            for i in 0..FOLDER_NAMES.len() {
+                menu.push(MenuChoice.new(FOLDER_NAMES[i], EditorCmd.ToggleFolder(FOLDER_NAMES[i].clone())))
+            }
+        }
     }
+    let _ = board
     menu
 }
 
@@ -2370,4 +2440,99 @@ test "an unknown folder target loses no tile and Rename group starts the inline 
     let _ = e.execute(mut b, apps.view_of(), menu.choices[0].cmd)
     assert e.renaming && opt_str_eq(e.editing_group, gid)
     assert e.history.is_empty()
+}
+
+priv fn picker_test_apps() -> Vec<core.App> {
+    [
+        core.App { source: core.Entry { name: "Mail" }, key: "0123456789abcdef" },
+        core.App { source: core.Entry { name: "Photos" }, key: "fedcba9876543210" },
+        core.App { source: core.Entry { name: "Chess" }, key: "1111222233334444" },
+    ]
+}
+
+test "New folder with lists the other root apps and pairs the picked one" {
+    let apps = picker_test_apps()
+    let e = EditorState {}
+    let b = core.BoardState {}
+    for i in 0..apps.len() { assert b.pin(apps[i].key).is_some() }
+    let organize = build_organize_menu(e, b, apps.view_of(), "a-0123456789abcdef", 0.0, 0.0)
+    let at = organize.choice_index("New folder with…") ?? 99u64
+    assert organize.choices[at].cascade && organize.choices[at].picker == .Some(0u64)
+    let picker = organize.submenu[0].clone()
+    assert picker.title == "New folder with"
+    assert picker.choices.len() == 2u64
+    assert picker.choices[0].label == "Photos" && picker.choices[1].label == "Chess"
+    let direct = build_cascade_menu(e, b, apps.view_of(), "a-0123456789abcdef", organize.choices[at].cmd, 0.0, 0.0)
+    assert direct is .Some(m) && m.title == "New folder with"
+
+    let made = e.execute(mut b, apps.view_of(), picker.choices[1].cmd)
+    assert e.history.len() == 1u64
+    let fid = parent_of(made, "a-0123456789abcdef") ?? ""
+    assert !fid.is_empty() && opt_str_eq(parent_of(made, "a-1111222233334444"), fid)
+    assert parent_of(made, "a-fedcba9876543210").is_none()
+    // A new folder opens with its name ready to edit, and the layout can be saved.
+    assert e.renaming && opt_str_eq(e.open, fid)
+    assert made.is_valid({ _ => true })
+}
+
+test "Add existing pin lists the root apps and moves the picked one into the folder" {
+    let apps = picker_test_apps()
+    let e = EditorState {}
+    let b = core.BoardState {}
+    for i in 0..apps.len() { assert b.pin(apps[i].key).is_some() }
+    let fid = b.create_folder("a-0123456789abcdef", "a-fedcba9876543210") ?? ""
+    assert !fid.is_empty()
+    let organize = build_organize_menu(e, b, apps.view_of(), fid, 0.0, 0.0)
+    assert !organize.has_choice("New folder with…")
+    let at = organize.choice_index("Add existing pin…") ?? 99u64
+    assert organize.choices[at].cascade && organize.choices[at].enabled
+    let picker = organize.submenu[0].clone()
+    assert picker.title == "Add existing pin"
+    // Tiles already in the folder are not offered.
+    assert picker.choices.len() == 1u64 && picker.choices[0].label == "Chess"
+
+    let filled = e.execute(mut b, apps.view_of(), picker.choices[0].cmd)
+    assert opt_str_eq(parent_of(filled, "a-1111222233334444"), fid)
+    assert root_ids(filled).len() == 1u64
+    assert filled.is_valid({ _ => true })
+
+    // With no root app left the row stays, disabled.
+    let none = build_organize_menu(e, filled, apps.view_of(), fid, 0.0, 0.0)
+    let last = none.choice_index("Add existing pin…") ?? 99u64
+    assert !none.choices[last].enabled && !none.choices[last].cascade
+}
+
+test "grouping a selection makes a folder that can be saved" {
+    let apps = picker_test_apps()
+    let e = EditorState {}
+    let b = core.BoardState {}
+    for i in 0..apps.len() {
+        assert b.pin(apps[i].key).is_some()
+        e.toggle_tile("a-${apps[i].key}")
+    }
+    let made = e.execute(mut b, apps.view_of(), EditorCmd.GroupSelection)
+    let f = made.folder(opt_str(e.active, ""))
+    assert f is .Some(v) && v.children.len() == 3u64
+    assert made.is_valid({ _ => true })
+}
+
+test "bottom menus carry their own commands" {
+    let b = core.BoardState {}
+    let account = build_bottom_menu("Account", b, 0.0, 0.0)
+    assert account.above && account.choices.len() == 5u64
+    assert account.choices[0].cmd == EditorCmd.AccountSettings
+    assert account.choices[1].cmd == EditorCmd.CustomizeFolders
+    assert account.choices[4].cmd == EditorCmd.Power(PowerAction.Lock)
+    let power = build_bottom_menu("Power", b, 0.0, 0.0)
+    assert power.choices.len() == 4u64
+    assert power.choices[3].cmd == EditorCmd.Power(PowerAction.Restart)
+    let phone = build_bottom_menu("Phone Link", b, 0.0, 0.0)
+    assert phone.choices.len() == 3u64
+    assert phone.choices[0].cmd == EditorCmd.PhoneSystem(PhoneTarget.App)
+    let look = build_bottom_menu("Start personalization", b, 0.0, 0.0)
+    assert !look.above && look.choices.len() == 1u64 && look.choices[0].cascade
+    let styles = build_styles_menu("", EditorState {}, false, .None, 0.0, 0.0)
+    let pick = styles.choice_index("Choose background image…") ?? 99u64
+    assert styles.choices[pick].cmd == EditorCmd.PickBackgroundImage
+    assert styles.choices[pick + 1u64].cmd == EditorCmd.ClearBackgroundImage
 }

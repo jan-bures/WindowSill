@@ -501,11 +501,15 @@ pub struct FlyoutChoice {
     /// `.Some` for rows that show a check mark when on.
     pub checked: Option<bool> = .None
     pub cascade: bool = false
+    /// The entry of `FlyoutPanel.pickers` this submenu row opens as the third level.
+    pub picker: Option<u64> = .None
+    pub enabled: bool = true
 }
 
 pub struct FlyoutPanel {
     pub title: str = ""
     pub choices: Vec<FlyoutChoice> = []
+    pub pickers: Vec<FlyoutPanel> = []
 }
 
 /// The preferences menus read for their check marks, switches and swatches.
@@ -637,6 +641,26 @@ pub fn flyout_panel(kind: FlyoutKind, ctx: FlyoutContext, card: Option<PhoneCard
     }
 }
 
+/// The flyout command for an `editor.blood` menu row. What a flyout command already does goes
+/// there, so both menu builders behave alike; the rest stays an editor command.
+priv fn flyout_command(cmd: EditorCmd) -> FlyoutCommand {
+    match cmd {
+        .CustomizeFolders => .Customize
+        .AccountSettings => .AccountSettings
+        .Power(action) => .Power(action)
+        .PhoneSystem(target) => .PhoneSystem(target)
+        .RefreshPhone => .RefreshPhone
+        .ImportStart => .ImportPins
+        .ToggleFolder(name) => {
+            for i in 0..FOLDER_NAMES.len() {
+                if FOLDER_NAMES[i] == name { return .ToggleFolder(i) }
+            }
+            .Editor(cmd.clone())
+        }
+        _ => .Editor(cmd.clone())
+    }
+}
+
 /// Turns an `editor.blood` tile, folder, group or app menu into a drawable panel. The check
 /// prefix written by `checked_label` becomes `checked`.
 pub fn flyout_from_menu(menu: ContextMenu) -> FlyoutPanel {
@@ -649,12 +673,16 @@ pub fn flyout_from_menu(menu: ContextMenu) -> FlyoutPanel {
         let label = if on { raw[mark.len()..raw.len()].trim().clone() } else { raw.trim().clone() }
         choices.push(FlyoutChoice {
             label: move label,
-            cmd: .Editor(menu.choices[i].cmd.clone()),
+            cmd: flyout_command(menu.choices[i].cmd),
             checked: checked,
             cascade: menu.choices[i].cascade,
+            picker: menu.choices[i].picker,
+            enabled: menu.choices[i].enabled,
         })
     }
-    FlyoutPanel { title: menu.title.clone(), choices: move choices }
+    let pickers: Vec<FlyoutPanel> = []
+    for i in 0..menu.submenu.len() { pickers.push(flyout_from_menu(menu.submenu[i])) }
+    FlyoutPanel { title: menu.title.clone(), choices: move choices, pickers: move pickers }
 }
 
 /// The groups `flyout_divider` separates.
@@ -819,12 +847,26 @@ pub fn flyout_sub_rect(root: FlyoutRect, p: FlyoutPanel, action: u64, sub: Flyou
     FlyoutRect { x: x, y: apps_clamp(y, 8.0, std.f32.max(h - sh - 8.0, 8.0)), w: sw, h: sh }
 }
 
+/// The third level's width: narrow for accent colors, wider for a list of apps.
+pub fn flyout_palette_width(p: FlyoutPanel, w: f32) -> f32 {
+    let accents = p.choices.is_empty() || p.choices[0].cmd is .SetAccent(_)
+    let want: f32 = if accents {
+        FLYOUT_PALETTE_W
+    } else if flyout_long_label(p) {
+        322.0
+    } else {
+        222.0
+    }
+    std.f32.min(want, w - 16.0)
+}
+
 pub fn flyout_palette_rect(at: FlyoutRect, sub: FlyoutPanel, index: u64, colors: FlyoutPanel, w: f32, h: f32) -> FlyoutRect {
+    let pw = flyout_palette_width(colors, w)
     let ph = flyout_height(colors, h)
     let right = at.x + at.w
-    let x = if right + FLYOUT_PALETTE_W + 6.0 <= w { right - 1.0 } else { std.f32.max(at.x - FLYOUT_PALETTE_W + 1.0, 6.0) }
+    let x = if right + pw + 6.0 <= w { right - 1.0 } else { std.f32.max(at.x - pw + 1.0, 6.0) }
     let y = std.f32.min(at.y + flyout_offset(sub, index) - 4.0, h - ph - 8.0)
-    FlyoutRect { x: x, y: y, w: FLYOUT_PALETTE_W, h: ph }
+    FlyoutRect { x: x, y: y, w: pw, h: ph }
 }
 
 /// The row after (or before) `i`, wrapping within `n` rows.
@@ -915,7 +957,17 @@ priv fn flyout_len(p: Option<FlyoutPanel>) -> u64 {
 }
 
 pub fn flyout_enabled(c: FlyoutChoice, ctx: FlyoutContext) -> bool {
-    !(c.cmd is .ImportPins) || ctx.can_import
+    c.enabled && (!(c.cmd is .ImportPins) || ctx.can_import)
+}
+
+/// What submenu row `c` opens beside it: its picker, else the accent palette.
+priv fn flyout_third_level(sub: Option<FlyoutPanel>, c: FlyoutChoice, ctx: FlyoutContext) -> FlyoutPanel {
+    if c.picker is .Some(n) {
+        if sub is .Some(p) {
+            if n < p.pickers.len() { return p.pickers[n].clone() }
+        }
+    }
+    flyout_accent_panel(ctx.tile_accent)
 }
 
 /// Points at root row `i`, opening or closing the submenu beside it.
@@ -947,11 +999,13 @@ priv fn AppsFlyoutState.hover_choice(mut s: AppsFlyoutState, level: FlyoutLevel,
         }
         .Sub => {
             let .Some(c) = flyout_choice_at(s.fly.sub, i) else { return .Nothing }
+            let moved = s.fly.index != i
             s.fly.index = i
             if !c.cascade {
                 s.fly.palette = .None
-            } else if s.fly.palette.is_none() {
-                s.fly.palette = .Some(flyout_accent_panel(ctx.tile_accent))
+            } else if moved || s.fly.palette.is_none() {
+                let next = flyout_third_level(s.fly.sub, c, ctx)
+                s.fly.palette = .Some(move next)
                 s.fly.swatch = 0u64
             }
         }
@@ -1437,6 +1491,7 @@ priv fn draw_apps_list_item(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, i: u64,
         v.text_box("app-label", apps[i].source.name, .Fill, .Hug, label_st)
     }
     v.on_click(AppsFlyoutMsg.LaunchApp(i))
+    v.describe_click_label(apps[i].source.name)
     apps_on_menu(mut v, i)
 }
 
@@ -1453,6 +1508,7 @@ priv fn draw_apps_grid_row(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, ids: [u6
                 v.text_box("app-label", apps[i].source.name, .Fixed(cell_w - 8.0), .Fixed(36.0), label_st)
             }
             v.on_click(AppsFlyoutMsg.LaunchApp(i))
+            v.describe_click_label(apps[i].source.name)
             apps_on_menu(mut v, i)
         }
     }
@@ -1802,8 +1858,8 @@ priv fn editor_symbol(cmd: EditorCmd) -> str {
         .EditLayout => "pencil"
         .DoneEditing => "checkmark"
         .Undo => "arrow.uturn.backward"
-        .PickBackground => "photo"
-        .ResetBackground => "arrow.clockwise"
+        .PickBackground | .PickBackgroundImage => "photo"
+        .ResetBackground | .ClearBackgroundImage => "arrow.clockwise"
         .ImportStart => "square.and.arrow.down"
         .ToggleFolder(_) => "folder"
         _ => "gear"
@@ -1874,7 +1930,7 @@ priv fn draw_flyout(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, fly: FlyoutStat
                 draw_flyout_panel(mut v, pal, "submenu", sub, .Sub, sub_at, fly, ctx)
                 if fly.palette is .Some(colors) {
                     let colors_at = flyout_palette_rect(sub_at, sub, fly.index, colors, w, h)
-                    draw_flyout_panel(mut v, pal, "accent-palette", colors, .Palette, colors_at, fly, ctx)
+                    draw_flyout_panel(mut v, pal, "third-level", colors, .Palette, colors_at, fly, ctx)
                 }
             }
         }
@@ -2084,6 +2140,7 @@ priv fn draw_confirm(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, c: FlyoutConfi
 
 /// The Phone Link card: the published card when there is one, else what Windows knows.
 /// (`x`, `y`) is the card's corner in the window; its menu opens above the More button.
+/// `wallpaper` fills the drawn phone's screen, which is a plain accent color without it.
 pub fn draw_phone_companion(
     mut v: ui.View<AppsFlyoutMsg>,
     pal: Palette,
@@ -2093,6 +2150,7 @@ pub fn draw_phone_companion(
     y: f32,
     w: f32,
     h: f32,
+    wallpaper: Option<ui.ImageId> = .None,
 ) {
     let hovered: Option<u64> = match state.recent {
         .Some(at) => .Some(at.0)
@@ -2110,7 +2168,7 @@ pub fn draw_phone_companion(
     v.stack("fold-card", ui.Box { w: .Fixed(w), h: .Fixed(h), style: card_st }) { mut v =>
         match state.phone_card {
             .Some(c) => draw_phone_published(mut v, pal, c, hovered, w, h)
-            .None => draw_phone_fallback(mut v, pal, status, w, h)
+            .None => draw_phone_fallback(mut v, pal, status, wallpaper, w, h)
         }
         v.col("phone-line-layer", apps_layer(0.0, h - 52.0)) { mut v =>
             v.rect("phone-line", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: line_st })
@@ -2285,7 +2343,7 @@ priv fn draw_phone_battery(mut v: ui.View<AppsFlyoutMsg>, level: Option<u8>, ink
     v.decorative()
 }
 
-priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status: PhoneStatus, w: f32, h: f32) {
+priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status: PhoneStatus, wallpaper: Option<ui.ImageId>, w: f32, h: f32) {
     let compact = h < 570.0
     let inner = w - 32.0
     let top: f32 = if compact { 10.0 } else { 32.0 }
@@ -2294,7 +2352,7 @@ priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status:
     let y = top + ph + 9.0
     let start = y + if compact { 61.0 } else { 76.0 }
     let frame_st = v.style(ui.Style { bg: .Some(color_rgb(0x202020u32)), radius: 9.0, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.25 })
-    let screen_st = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(pal.accent.with_alpha(1.0), color_rgb(0x101830u32), 0.45)), radius: 7.0 })
+    let screen_st = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(pal.accent.with_alpha(1.0), color_rgb(0x101830u32), 0.45)), radius: 7.0, clip_children: true })
     let lens_st = v.style(ui.Style { bg: .Some(color_rgb(0x000000u32)), radius: 2.0 })
     let split_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.18)) })
     let name_st = apps_centered_style(mut v, pal.fg, 17.0, ui.FACE_SEMIBOLD)
@@ -2308,7 +2366,9 @@ priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status:
     v.col("phone-preview-layer", apps_layer(std.f32.round((w - pw) / 2.0), top)) { mut v =>
         v.stack("phone-preview", ui.Box { w: .Fixed(pw), h: .Fixed(ph), style: frame_st }) { mut v =>
             v.col("phone-screen-layer", apps_layer(3.0, 3.0)) { mut v =>
-                v.rect("phone-screen", ui.Box { w: .Fixed(pw - 6.0), h: .Fixed(ph - 6.0), style: screen_st })
+                v.stack("phone-screen", ui.Box { w: .Fixed(pw - 6.0), h: .Fixed(ph - 6.0), style: screen_st }) { mut v =>
+                    if wallpaper is .Some(img) { v.image("phone-wallpaper", ui.Size { w: pw - 6.0, h: ph - 6.0 }, img) }
+                }
             }
             v.col("phone-lens-layer", apps_layer(pw / 2.0 - 2.0, 5.0)) { mut v =>
                 v.rect("phone-lens", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: lens_st })
@@ -2447,6 +2507,7 @@ pub fn draw_apps_footer(
                         v.button_styled("retry", "Retry", tool_st, AppsFlyoutMsg.RetrySave)
                     } else if undo {
                         v.button_styled("undo", "Undo", tool_st, AppsFlyoutMsg.UndoLayout)
+                        v.describe_click_label("Undo · Ctrl+Z")
                     }
                 }
             }
@@ -2728,4 +2789,82 @@ test "phone labels and footer layout" {
     assert lay.start == 748.0 - 14.0 - 280.0
     assert lay.user_w == 176.0
     assert apps_footer_layout(400.0, 10u64, 0.0).step == 31.0
+}
+
+test "the third level opens a tile picker and runs the picked pair" {
+    let apps: Vec<core.App> = [
+        core.App { source: core.Entry { name: "Mail" }, key: "0123456789abcdef" },
+        core.App { source: core.Entry { name: "Photos" }, key: "fedcba9876543210" },
+        core.App { source: core.Entry { name: "Chess" }, key: "1111222233334444" },
+    ]
+    let ctx = FlyoutContext {}
+    let e = EditorState {}
+    let b = core.BoardState {}
+    for i in 0..apps.len() { assert b.pin(apps[i].key).is_some() }
+    let id = "a-0123456789abcdef"
+    let menu = build_tile_menu(e, b, apps.view_of(), id, 30.0, 40.0)
+    let root = menu.choice_index("Organize") ?? 99u64
+    let s = AppsFlyoutState.new()
+    s.show_menu(menu)
+    assert s.apply(AppsFlyoutMsg.HoverChoice(.Root, root), apps.view_of(), ctx) is .Cascade(n) && n == root
+    let organize = build_organize_menu(e, b, apps.view_of(), id, 30.0, 40.0)
+    s.show_submenu(organize)
+    let at = organize.choice_index("New folder with…") ?? 99u64
+
+    // Clicking the row opens the picker beside the submenu instead of running a command.
+    assert s.apply(AppsFlyoutMsg.Choose(.Sub, at), apps.view_of(), ctx) is .Nothing
+    assert s.fly.palette is .Some(p) && p.title == "New folder with"
+    assert s.fly.palette is .Some(q) && q.choices.len() == 2u64
+    let picked = s.apply(AppsFlyoutMsg.Choose(.Palette, 1u64), apps.view_of(), ctx)
+    assert picked is .Run(.Editor(cmd)) && cmd == EditorCmd.CreateFolder(id, "a-1111222233334444")
+    assert s.fly.root.is_none()
+}
+
+test "a folder's picker adds a pin, and is disabled when no pin is left" {
+    let apps: Vec<core.App> = [
+        core.App { source: core.Entry { name: "Mail" }, key: "0123456789abcdef" },
+        core.App { source: core.Entry { name: "Photos" }, key: "fedcba9876543210" },
+        core.App { source: core.Entry { name: "Chess" }, key: "1111222233334444" },
+    ]
+    let ctx = FlyoutContext {}
+    let e = EditorState {}
+    let b = core.BoardState {}
+    for i in 0..apps.len() { assert b.pin(apps[i].key).is_some() }
+    let fid = b.create_folder("a-0123456789abcdef", "a-fedcba9876543210") ?? ""
+    let menu = build_organize_menu(e, b, apps.view_of(), fid, 0.0, 0.0)
+    let at = menu.choice_index("Add existing pin…") ?? 99u64
+    let s = AppsFlyoutState.new()
+    s.show_submenu(menu)
+    let _ = s.apply(AppsFlyoutMsg.HoverChoice(.Sub, at), apps.view_of(), ctx)
+    assert s.fly.palette is .Some(p) && p.title == "Add existing pin"
+    let picked = s.apply(AppsFlyoutMsg.Choose(.Palette, 0u64), apps.view_of(), ctx)
+    assert picked is .Run(.Editor(cmd)) && cmd == EditorCmd.AddToFolder("a-1111222233334444", fid.clone())
+
+    assert b.add_to_folder("a-1111222233334444", fid, 2u64)
+    let empty = flyout_from_menu(build_organize_menu(e, b, apps.view_of(), fid, 0.0, 0.0))
+    assert !flyout_enabled(empty.choices[at], ctx)
+}
+
+test "bottom menus run the same commands as the flyout panels" {
+    let b = core.BoardState {}
+    let account = flyout_from_menu(build_bottom_menu("Account", b, 0.0, 0.0))
+    let built = flyout_account_panel()
+    assert account.choices.len() == built.choices.len()
+    for i in 0..built.choices.len() { assert account.choices[i].label == built.choices[i].label }
+    assert account.choices[1].cmd == FlyoutCommand.Customize
+    assert account.choices[2].cmd == FlyoutCommand.ImportPins
+    let power = flyout_from_menu(build_bottom_menu("Power", b, 0.0, 0.0))
+    assert power.choices[2].cmd == FlyoutCommand.Power(PowerAction.ShutDown)
+    let phone = flyout_from_menu(build_bottom_menu("Phone Link", b, 0.0, 0.0))
+    assert phone.choices[1].cmd == FlyoutCommand.PhoneSystem(PhoneTarget.Settings)
+    let folders = flyout_from_menu(build_bottom_menu("Start folders", b, 0.0, 0.0))
+    assert flyout_is_sheet(folders) && folders.choices[8].cmd == FlyoutCommand.ToggleFolder(8u64)
+}
+
+test "a picker is wider than the accent palette" {
+    let colors = flyout_accent_panel(.None)
+    assert flyout_palette_width(colors, 800.0) == FLYOUT_PALETTE_W
+    let pins = FlyoutPanel { title: "Add existing pin", choices: [flyout_choice("Mail", .Editor(EditorCmd.AddToFolder("a-1", "f-1")))] }
+    assert flyout_palette_width(pins, 800.0) == 222.0
+    assert flyout_palette_width(pins, 200.0) == 184.0
 }

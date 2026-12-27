@@ -21,11 +21,21 @@ priv const HOST_UPLOADS: u64 = 48u64
 priv const HOST_MAX_FILES: u64 = 8u64
 priv const HOST_MAX_QUERY: u64 = 256u64
 priv const HOST_NOTICE_NS: u64 = 4000000000u64
+/// Longest side of the picture behind the tiles, and the largest file it is read from.
+priv const HOST_IMAGE_SIDE: u32 = 1920u32
+priv const HOST_IMAGE_BYTES: u64 = 67108864u64
+// Tile menu rows that only the host can carry out. `EditorCmd` has no entry for them, so they
+// travel in `EditorCmd.Open` with a prefix that no tile ID has.
+priv const HOST_SIGN_IN: str = "host:sign-in:"
+priv const HOST_PHOTOS: str = "host:photos:"
 
 @derive(Copy, Eq)
 pub enum WinId {
     Start
+    /// The bar of the primary monitor.
     Taskbar
+    /// The bar of another monitor, by its `HMONITOR`.
+    SecondaryTaskbar(u64)
     /// The open taskbar flyout: `AppState.taskbar_right.popup` says which one.
     TaskbarPopup
 }
@@ -62,7 +72,27 @@ pub enum Msg {
     Tiles(TilesMsg)
     Editor(EditorCmd)
     Apps(AppsFlyoutMsg)
+    /// From the open flyout, which belongs to the bar used last.
     Right(TaskbarRightMsg)
+    /// From the bar on this monitor.
+    BarRight(u64, TaskbarRightMsg)
+}
+
+/// Work that opens a dialog or needs an account. `main` runs it between two turns. The strings
+/// are tile instance IDs.
+pub enum HostTask {
+    TileImage
+    PhotoFolder(str)
+    SignIn(str)
+}
+
+/// The images of one secondary bar. Images belong to the window they were uploaded to.
+pub struct BarImages {
+    pub hwnd: u64 = 0u64
+    pub groups: Map<str, ui.ImageId> = Map.new()
+    pub tray: Map<u64, ui.ImageId> = Map.new()
+    pub art: ui.ImageId = ui.ImageId.none()
+    pub art_key: u64 = 0u64
 }
 
 priv fn host_zero_pair() -> (u64, u64) { (0u64, 0u64) }
@@ -107,7 +137,20 @@ pub struct AppState {
 
     // Taskbar
     pub taskbar_right: TaskbarRightState = TaskbarRightState {}
-    pub taskbar_groups: Vec<core.TaskGroup> = []
+    /// Monitor ID to the groups on its bar. `taskbar_right.groups` has those of the active bar.
+    pub bar_groups: Map<u64, Vec<core.TaskGroup>> = Map.new()
+    /// The primary monitor. `taskbar_right.monitor` is the one whose bar was used last.
+    pub primary: core.BarMonitor = core.BarMonitor {}
+    pub secondary_monitors: Vec<win32.MonitorRect> = []
+    pub bar_images: Map<u64, BarImages> = Map.new()
+    /// The flyout's own images, valid while `popup_hwnd` is its window.
+    pub popup_hwnd: u64 = 0u64
+    pub popup_images: Map<str, ui.ImageId> = Map.new()
+    pub popup_tray: Map<u64, ui.ImageId> = Map.new()
+    pub popup_art: ui.ImageId = ui.ImageId.none()
+    pub popup_art_key: u64 = 0u64
+    /// `TrayItem.icon_id` to pixels, for windows that open later.
+    pub tray_pixels: Map<u64, core.Icon> = Map.new()
     pub widgets: TaskbarWidgetProps = TaskbarWidgetProps {}
     pub usage_menu: bool = false
     /// Provider row and usage window (0 is all of them) picked in the usage flyout.
@@ -123,6 +166,10 @@ pub struct AppState {
     pub phone_ready: bool = false
     pub weather: Option<core.Forecast> = .None
     pub media_art: ui.ImageId = ui.ImageId.none()
+    pub media_art_key: u64 = 0u64
+    /// The cover on show and a hash of its pixels, 0 without one.
+    pub media_icon: Option<core.Icon> = .None
+    pub media_key: u64 = 0u64
     pub clock: core.BarClock = core.BarClock {}
     pub now_ns: u64 = 0u64
 
@@ -138,6 +185,16 @@ pub struct AppState {
     pub raise_start: bool = false
     pub ticked: bool = false
     pub shell_wanted: bool = false
+    pub task: Option<HostTask> = .None
+    /// The account being signed in and the tile it is for.
+    pub signing_in: Option<(core.AdapterBinding, str)> = .None
+    /// The picture behind the tiles, from `prefs.tile_image`, and its size in pixels.
+    pub tile_image: ui.ImageId = ui.ImageId.none()
+    pub tile_image_w: f32 = 0.0
+    pub tile_image_h: f32 = 0.0
+    pub tile_image_dirty: bool = false
+    /// The path that was read last, also when it failed.
+    pub tile_image_from: Option<str> = .None
 }
 
 // ---------------------------------------------------------------------------
@@ -245,18 +302,19 @@ priv fn host_points(m: core.BarMonitor, r: core.BarRect) -> HostRect {
     }
 }
 
-priv fn host_strip(s: AppState) -> core.BarRect {
-    s.taskbar_right.monitor.strip(s.taskbar_right.prefs.size.metrics().strip_h)
+/// The bar of `m`, in pixels.
+priv fn host_strip(s: AppState, m: core.BarMonitor) -> core.BarRect {
+    m.strip(s.taskbar_right.prefs.size.metrics().strip_h)
 }
 
-priv fn host_bar_rect(s: AppState) -> HostRect {
-    host_points(s.taskbar_right.monitor, host_strip(s))
+priv fn host_bar_rect(s: AppState, m: core.BarMonitor) -> HostRect {
+    host_points(m, host_strip(s, m))
 }
 
 /// Height a flyout may use, in points.
 priv fn host_work_h(s: AppState) -> f32 {
     let m = s.taskbar_right.monitor
-    let bar = host_strip(s)
+    let bar = host_strip(s, m)
     let bottom = if m.work.bottom < bar.y { m.work.bottom } else { bar.y }
     std.f32.max((bottom - m.work.y).to_f32() / host_scale(m), 200.0)
 }
@@ -266,13 +324,13 @@ priv fn host_popup_rect(s: AppState) -> HostRect {
     let m = s.taskbar_right.monitor
     let size = taskbar_popup_size(s.taskbar_right, host_work_h(s))
     let center = m.bounds.x + m.px(p.center)
-    host_points(m, m.above(host_strip(s), center, size.w, size.h))
+    host_points(m, m.above(host_strip(s, m), center, size.w, size.h))
 }
 
-/// Start sits above the bar, or in the middle of the work area without one.
+/// Start sits above the primary bar, or in the middle of the work area without one.
 priv fn host_start_origin(s: AppState) -> HostRect {
-    let m = s.taskbar_right.monitor
-    if s.taskbar_enabled { return host_points(m, m.start_bounds(host_strip(s), s.start_w, s.start_h)) }
+    let m = s.primary
+    if s.taskbar_enabled { return host_points(m, m.start_bounds(host_strip(s, m), s.start_w, s.start_h)) }
     let area = host_points(m, m.work)
     HostRect {
         x: std.f32.max(area.x + (area.w - s.start_w) / 2.0, area.x),
@@ -286,26 +344,66 @@ priv fn host_bar_box(r: win32.Rect) -> core.BarRect {
     core.BarRect { x: r.left, y: r.top, right: r.right, bottom: r.bottom }
 }
 
-/// The primary monitor. `hwnd` is a window on it, for the exact DPI, or 0 for the desktop's.
-priv fn host_read_monitor(hwnd: u64) -> Option<core.BarMonitor> needs { win32.User32Win } {
-    let .Some(info) = win32.primary_monitor_info() else { return .None }
-    let source = if hwnd != 0u64 { hwnd } else { win32.User32Win.get_desktop_window() }
-    let dpi = win32.User32Win.get_dpi_for_window(source)
-    let origin = win32.Point { x: 0i32, y: 0i32 }
-    .Some(core.BarMonitor {
-        id: win32.User32Win.monitor_from_point(move origin, win32.MONITOR_DEFAULTTOPRIMARY),
-        bounds: host_bar_box(info.rc_monitor),
-        work: host_bar_box(info.rc_work),
-        dpi: if dpi == 0u32 { 96u32 } else { dpi },
-        primary: 1u32,
-    })
+priv fn host_bar_monitor(r: win32.MonitorRect) -> core.BarMonitor {
+    core.BarMonitor {
+        id: r.id,
+        bounds: core.BarRect { x: r.left, y: r.top, right: r.right, bottom: r.bottom },
+        work: core.BarRect { x: r.work_left, y: r.work_top, right: r.work_right, bottom: r.work_bottom },
+        dpi: if r.dpi == 0u32 { 96u32 } else { r.dpi },
+        primary: if r.primary { 1u32 } else { 0u32 },
+    }
 }
 
-priv fn host_set_monitor(mut s: AppState, m: core.BarMonitor) {
-    if s.taskbar_right.monitor == m { return }
-    s.taskbar_right.monitor = m
-    s.taskbar_right.monitors = [m]
+priv fn host_find_monitor(s: AppState, id: u64) -> Option<core.BarMonitor> {
+    for m in s.taskbar_right.monitors {
+        if m.id == id { return .Some(m) }
+    }
+    .None
+}
+
+/// Take over the monitors Windows reports. A display change only shows up here, once a second.
+priv fn host_set_monitors(mut s: AppState, rects: [win32.MonitorRect]) {
+    if rects.is_empty() { return }
+    let first: u64 = 0u64
+    for i in 0..rects.len() {
+        if rects[i].primary {
+            first = i
+            break
+        }
+    }
+    let all: Vec<core.BarMonitor> = []
+    let others: Vec<win32.MonitorRect> = []
+    for i in 0..rects.len() {
+        all.push(host_bar_monitor(rects[i]))
+        if i != first { others.push(rects[i]) }
+    }
+    if all == s.taskbar_right.monitors { return }
+    s.primary = all[first]
+    s.secondary_monitors = others
+    s.taskbar_right.monitors = all
+    // Stay on the monitor in use while it exists. Its bounds or DPI may have changed.
+    let active = host_find_monitor(s, s.taskbar_right.monitor.id) ?? s.primary
+    if active.id != s.taskbar_right.monitor.id { host_forget_popup(mut s) }
+    s.taskbar_right.monitor = active
     s.place_dirty = true
+    host_refresh_groups(mut s)
+}
+
+/// Close the flyout of another bar without a message to `taskbar_right_update`.
+priv fn host_forget_popup(mut s: AppState) {
+    s.taskbar_right.popup = .None
+    s.popup_focused = false
+    s.usage_menu = false
+}
+
+/// Make the bar of monitor `id` the active one: its groups and geometry serve the next flyout.
+priv fn host_use_monitor(mut s: AppState, id: u64) {
+    if s.taskbar_right.monitor.id == id { return }
+    let .Some(m) = host_find_monitor(s, id) else { return }
+    host_forget_popup(mut s)
+    s.taskbar_right.task_drag = .None
+    s.taskbar_right.monitor = m
+    s.taskbar_right.groups = s.bar_groups.lookup(id) ?? []
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +413,8 @@ priv fn host_set_monitor(mut s: AppState, m: core.BarMonitor) {
 fn draw_window(id: WinId, s: AppState, mut v: ui.View<Msg>) {
     match id {
         .Start => host_draw_start(s, mut v)
-        .Taskbar => host_draw_taskbar(s, mut v)
+        .Taskbar => host_draw_taskbar(s, s.primary, mut v)
+        .SecondaryTaskbar(id) => { if host_find_monitor(s, id) is .Some(m) { host_draw_taskbar(s, m, mut v) } }
         .TaskbarPopup => host_draw_popup(s, mut v)
     }
 }
@@ -428,10 +527,18 @@ priv fn host_draw_home(s: AppState, pal: Palette, lay: HostLayout, mut v: ui.Vie
         v.spacer("pinned-gap", .Fill, .Fixed(1.0))
         v.button_styled("edit-toggle", if s.editor.editing { "Done" } else { "Edit" }, button_st, Msg.ToggleEditing)
     }
-    v.scroll("tiles-scroll", ui.Box { w: .Fill, h: .Fixed(lay.tiles_h) }) { mut v =>
-        v.scope("tiles", { move m => Msg.Tiles(move m) }, { mut v =>
-            draw_tile_board(mut v, pal, s.board, s.apps.view_of(), s.app_images, s.editor, s.attention, s.now_ns)
-        })
+    let area_st = v.style(ui.Style { radius: 8.0, clip_children: true })
+    v.stack("tiles-area", ui.Box { w: .Fill, h: .Fixed(lay.tiles_h), style: area_st }) { mut v =>
+        if s.editor.tile_style == core.TileStyle.BackgroundImage && !s.tile_image.is_none() {
+            // Fill the whole area and keep the picture's proportions. The rest is clipped.
+            let k = std.f32.max(lay.main_w / s.tile_image_w, lay.tiles_h / s.tile_image_h)
+            v.image("tiles-image", ui.Size { w: s.tile_image_w * k, h: s.tile_image_h * k }, s.tile_image)
+        }
+        v.scroll("tiles-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scope("tiles", { move m => Msg.Tiles(move m) }, { mut v =>
+                draw_tile_board(mut v, pal, s.board, s.apps.view_of(), s.app_images, s.editor, s.attention, s.now_ns)
+            })
+        }
     }
     if lay.recent { host_draw_recent(s, pal, mut v) }
     v.row("apps-head", ui.Box { w: .Fill, h: .Fixed(HOST_HEAD_H), gap: 6.0, align: .Center }) { mut v =>
@@ -504,24 +611,54 @@ priv fn host_draw_results(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn host_draw_taskbar(s: AppState, mut v: ui.View<Msg>) {
+/// The state one bar draws: its monitor, groups and images. The open flyout and a dragged app
+/// belong to the active bar only.
+priv fn host_bar_state(s: AppState, m: core.BarMonitor) -> (TaskbarRightState, TaskbarWidgetProps) {
+    let st = s.taskbar_right.clone()
+    let widgets = s.widgets.clone()
+    if st.monitor.id != m.id {
+        st.popup = .None
+        st.task_drag = .None
+        widgets.weather.open = false
+        widgets.usage.open = false
+        widgets.media.open = false
+    }
+    st.monitor = m
+    st.groups = s.bar_groups.lookup(m.id) ?? []
+    if m.id != s.primary.id {
+        let own = s.bar_images.lookup(m.id) ?? BarImages {}
+        st.group_icons = own.groups.clone()
+        st.tray_icons = own.tray.clone()
+        widgets.media.data.art = own.art
+    }
+    (st, widgets)
+}
+
+priv fn host_draw_taskbar(s: AppState, m: core.BarMonitor, mut v: ui.View<Msg>) {
     let pal = palette(s.board.dark, s.accent_rgb)
     let bar_st = v.style(ui.Style { bg: .Some(pal.bg) })
-    let w = host_bar_rect(s).w
+    let w = host_bar_rect(s, m).w
+    let id = m.id
+    let (st, widgets) = host_bar_state(s, m)
     v.row("taskbar-root", ui.Box { w: .Fill, h: .Fill, style: bar_st }) { mut v =>
         // Start, the grouped apps, weather, AI usage, media, tray and clock, in saved order.
-        v.scope("bar", { move m => Msg.Right(move m) }, { mut v =>
-            draw_taskbar_right(s.taskbar_right, s.widgets, s.apps.view_of(), w, mut v)
+        v.scope("bar", { move msg => Msg.BarRight(id, move msg) }, { mut v =>
+            draw_taskbar_right(st, widgets, s.apps.view_of(), w, mut v)
         })
     }
 }
 
 priv fn host_draw_popup(s: AppState, mut v: ui.View<Msg>) {
     let work = host_work_h(s)
+    let st = s.taskbar_right.clone()
+    st.group_icons = s.popup_images.clone()
+    st.tray_icons = s.popup_tray.clone()
+    let widgets = s.widgets.clone()
+    widgets.media.data.art = s.popup_art
     v.stack("popup-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.key(.Escape, ui.Mods {}, Msg.Right(TaskbarRightMsg.Dismiss))
         v.scope("flyout", { move m => Msg.Right(move m) }, { mut v =>
-            draw_taskbar_flyout(s.taskbar_right, s.widgets, s.apps.view_of(), work, mut v)
+            draw_taskbar_flyout(st, widgets, s.apps.view_of(), work, mut v)
         })
     }
 }
@@ -548,7 +685,7 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     if s.taskbar_enabled {
         // Still about the Start window: `on_close` belongs to the last declared one.
         sh.on_close(Msg.StartClosed)
-        let bar = host_bar_rect(s)
+        let bar = host_bar_rect(s, s.primary)
         sh.window_with(
             WinId.Taskbar,
             "WindowSill Taskbar",
@@ -562,6 +699,22 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
                 capacity: 1024u64,
             },
         )
+        for other in s.secondary_monitors {
+            let r = host_bar_rect(s, host_bar_monitor(other))
+            sh.window_with(
+                WinId.SecondaryTaskbar(other.id),
+                "WindowSill Taskbar",
+                ui.app.WindowSpec {
+                    kind: ui.app.WindowKind.OverlayHud {
+                        size: ui.app.Size { w: r.w, h: r.h },
+                        origin: .Some(ui.app.Point { x: r.x, y: r.y }),
+                        visible: true,
+                    },
+                    theme,
+                    capacity: 1024u64,
+                },
+            )
+        }
         if s.taskbar_right.popup.is_some() {
             let r = host_popup_rect(s)
             sh.window_with(
@@ -737,6 +890,7 @@ priv fn host_adopt_prefs(mut s: AppState) {
     s.taskbar_right.prefs = s.prefs.taskbar.clone()
     s.editor.tile_style = s.prefs.tile_style
     s.editor.tile_accent = s.prefs.tile_accent
+    if s.prefs.tile_image != s.tile_image_from { s.tile_image_dirty = true }
     s.editor.app_view = s.board.app_view
 }
 
@@ -786,6 +940,7 @@ priv fn host_task_windows(windows: [win32.LiveWindow]) -> Vec<core.TaskWindow> {
             is_foreground: w.active,
             is_minimized: w.minimized,
             frame: host_bar_box(w.rect),
+            aumid: w.aumid.clone(),
         })
     }
     out
@@ -795,14 +950,19 @@ priv fn host_refresh_groups(mut s: AppState) {
     // A drag holds indexes into the groups it started with.
     if s.taskbar_right.task_drag.is_some() { return }
     let windows = host_task_windows(s.live_windows.view_of())
-    s.taskbar_groups = core.task_groups(
-        s.apps.view_of(),
-        windows.view_of(),
-        s.taskbar_right.prefs,
-        s.taskbar_right.order,
-        s.taskbar_right.monitor.id,
-    )
-    s.taskbar_right.groups = s.taskbar_groups.clone()
+    let bars: Map<u64, Vec<core.TaskGroup>> = Map.new()
+    for m in s.taskbar_right.monitors {
+        let groups = core.task_groups(
+            s.apps.view_of(),
+            windows.view_of(),
+            s.taskbar_right.prefs,
+            s.taskbar_right.order,
+            m.id,
+        )
+        bars.insert(m.id, groups)
+    }
+    s.taskbar_right.groups = bars.lookup(s.taskbar_right.monitor.id) ?? []
+    s.bar_groups = bars
 }
 
 priv fn host_phone(s: AppState) -> Option<core.PhoneCard> {
@@ -842,8 +1002,9 @@ priv fn host_media_data(s: AppState) -> MediaData {
         album: m.album.clone(),
         source: m.source.label(),
         playing: m.playing,
-        position: host_media_time(at),
-        duration: host_media_time(m.duration_ms),
+        // Windows' media sessions come without a timeline. Show no time rather than a wrong one.
+        position: if m.duration_ms == 0u64 { "" } else { host_media_time(at) },
+        duration: if m.duration_ms == 0u64 { "" } else { host_media_time(m.duration_ms) },
         progress: if m.duration_ms == 0u64 { 0.0 } else { at.to_f32() / m.duration_ms.to_f32() },
         art: s.media_art,
         has_track: true,
@@ -1007,11 +1168,67 @@ priv fn host_open_menu(mut s: AppState, menu: ContextMenu) {
     s.menu = .Some(menu.clone())
 }
 
+/// The provider a tile can sign in to: that of its live tile, or the one its app suggests.
+priv fn host_account_of(s: AppState, id: str) -> Option<str> {
+    let .Some(tile) = app_tile_of(s.board, id) else { return .None }
+    match tile.adapter {
+        .Mail(_) => return .Some("Mail")
+        .Calendar(_) => return .Some("Calendar")
+        .None => {}
+        _ => return .None
+    }
+    let .Some(i) = editor_app_index(s.apps.view_of(), tile.key) else { return .None }
+    let suggested = core.catalog_provider(s.apps[i].source) ?? ""
+    match suggested {
+        "Mail" | "Outlook" => .Some("Mail")
+        "Calendar" => .Some("Calendar")
+        _ => .None
+    }
+}
+
+/// The tile's account needs a new sign-in, which a click then starts.
+priv fn host_signed_out(s: AppState, id: str) -> bool {
+    let .Some(tile) = app_tile_of(s.board, id) else { return false }
+    if tile.live_disabled || host_account_of(s, id).is_none() { return false }
+    let .Some(i) = s.live_tiles.find(tile.adapter) else { return false }
+    match s.live_tiles.slots[i].view.status {
+        .Error { message, .. } => message == "Sign in again"
+        _ => false
+    }
+}
+
+/// Add the rows of a tile's live source to its menu.
+priv fn host_source_rows(s: AppState, id: str, mut menu: ContextMenu) {
+    if s.editor.editing { return }
+    let .Some(tile) = app_tile_of(s.board, id) else { return }
+    if host_account_of(s, id).is_some() {
+        let label = if tile.adapter == core.AdapterBinding.None { "Sign in…" } else { "Sign in again…" }
+        menu.push(MenuChoice.new(label, EditorCmd.Open("${HOST_SIGN_IN}${id}")))
+    }
+    if tile.adapter is .Photos(_) {
+        menu.push(MenuChoice.new("Choose photo folder…", EditorCmd.Open("${HOST_PHOTOS}${id}")))
+    }
+}
+
+/// Take a row of `host_source_rows`. False for a plain tile ID.
+priv fn host_source_command(mut s: AppState, id: str) -> bool {
+    if id.starts_with(HOST_SIGN_IN) {
+        s.task = .Some(HostTask.SignIn(id[HOST_SIGN_IN.len()..id.len()].clone()))
+        return true
+    }
+    if id.starts_with(HOST_PHOTOS) {
+        s.task = .Some(HostTask.PhotoFolder(id[HOST_PHOTOS.len()..id.len()].clone()))
+        return true
+    }
+    false
+}
+
 /// Commands that leave the board alone. False when `cmd` is not one of them.
 priv fn host_editor_outside(mut s: AppState, cmd: EditorCmd) -> bool {
     match cmd {
         .Launch(id) => { if host_app_of(s, id) is .Some(i) { host_launch_app(mut s, i) } }
         .Open(id) => {
+            if host_source_command(mut s, id) { return true }
             if folder_of(s.board, id).is_some() { return false }
             if host_app_of(s, id) is .Some(i) { host_launch_app(mut s, i) }
         }
@@ -1030,11 +1247,14 @@ priv fn host_editor_outside(mut s: AppState, cmd: EditorCmd) -> bool {
             }
         }
         .ImportStart => host_import(mut s)
-        .PickBackground => host_notify(mut s, "Choosing a picture isn’t available yet")
-        .ResetBackground => {
+        // The dialog blocks, so `main` opens it after this turn.
+        .PickBackground | .PickBackgroundImage => s.task = .Some(HostTask.TileImage)
+        .ResetBackground | .ClearBackgroundImage => {
             s.prefs.tile_image = .None
+            s.tile_image_dirty = true
             s.dirty_prefs = true
         }
+        .HoverTile(id) => host_hover_tile(mut s, id)
         .SetAppView(view) => {
             s.board.app_view = view
             s.editor.app_view = view
@@ -1044,6 +1264,22 @@ priv fn host_editor_outside(mut s: AppState, cmd: EditorCmd) -> bool {
         _ => return false
     }
     true
+}
+
+/// Run an editor command, including those that act on Windows instead of the board.
+priv fn host_editor_command(mut s: AppState, cmd: EditorCmd) needs { win32.User32Clip, win32.PowrProf } {
+    match cmd {
+        .Power(action) => host_power(mut s, action)
+        .PhoneSystem(target) => host_phone_system(mut s, target)
+        .RefreshPhone => s.pending_cmds.push(WorkerCmd.RefreshPhone)
+        .AccountSettings => host_account_settings(mut s)
+        .CustomizeFolders => {
+            let ctx = host_flyout_context(s)
+            let open = AppsFlyoutMsg.OpenFlyout(FlyoutKind.Folders, HOST_PAD, host_layout(s).footer_y)
+            let _ = s.apps_flyout.apply(move open, s.apps.view_of(), ctx)
+        }
+        _ => host_editor(mut s, cmd)
+    }
 }
 
 /// Run an editor command. `EditorState.execute` changes the board and keeps the undo history.
@@ -1122,6 +1358,15 @@ priv fn host_commit_rename(mut s: AppState) {
     }
 }
 
+/// Mark the tile a drag would combine with. The dragged tile's own ID clears the mark.
+priv fn host_hover_tile(mut s: AppState, id: str) {
+    s.editor.hot_tile = .Some(id.clone())
+    let .Some(d) = s.editor.drag.clone() else { return }
+    let over: Option<str> = if id == d.id { .None } else { .Some(id.clone()) }
+    let _ = d.set_hover(over, s.now_ns.to_f64() / 1000000000.0)
+    s.editor.drag = .Some(d)
+}
+
 priv fn host_tiles(mut s: AppState, move msg: TilesMsg) {
     match move msg {
         .Activate(id) => {
@@ -1129,6 +1374,8 @@ priv fn host_tiles(mut s: AppState, move msg: TilesMsg) {
                 s.editor.toggle_tile(id)
             } else if folder_of(s.board, id).is_some() {
                 s.editor.toggle_folder(s.board, id)
+            } else if host_signed_out(s, id) {
+                s.task = .Some(HostTask.SignIn(id.clone()))
             } else if host_app_of(s, id) is .Some(i) {
                 host_launch_app(mut s, i)
             }
@@ -1136,6 +1383,7 @@ priv fn host_tiles(mut s: AppState, move msg: TilesMsg) {
         .Select(id) => s.editor.toggle_tile(id)
         .ContextMenu(id, x, y) => {
             let menu = build_tile_menu(s.editor, s.board, s.apps.view_of(), id, x, y)
+            host_source_rows(s, id, mut menu)
             host_open_menu(mut s, menu)
         }
         .GroupMenu(gid, x, y) => {
@@ -1166,12 +1414,7 @@ priv fn host_tiles(mut s: AppState, move msg: TilesMsg) {
             d.cursor_y = y
             s.editor.drag = .Some(d)
         }
-        .HoverTile(id) => {
-            s.editor.hot_tile = .Some(id.clone())
-            let .Some(d) = s.editor.drag.clone() else { return }
-            let _ = d.set_hover(.Some(id), s.now_ns.to_f64() / 1000000000.0)
-            s.editor.drag = .Some(d)
-        }
+        .HoverTile(id) => host_hover_tile(mut s, id)
         .DragEnd => host_drop_tile(mut s)
         .DragCancel => s.editor.drag = .None
     }
@@ -1192,26 +1435,28 @@ priv fn host_phone_system(mut s: AppState, target: PhoneTarget) {
     host_hide_start(mut s)
 }
 
-priv fn host_power(mut s: AppState, action: PowerAction) needs { win32.User32Clip } {
+priv fn host_account_settings(mut s: AppState) {
+    host_open_uri(mut s, "ms-settings:yourinfo")
+    host_hide_start(mut s)
+}
+
+priv fn host_power(mut s: AppState, action: PowerAction) needs { win32.User32Clip, win32.PowrProf } {
     match action {
         .Lock => { let _ = win32.User32Clip.lock_work_station() }
-        .Sleep => host_run_tool(mut s, "rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0")
+        .Sleep => { if !win32.suspend_sleep() { host_notify(mut s, "Windows refused to sleep") } }
         .ShutDown => host_run_tool(mut s, "shutdown.exe", "/s /t 0")
         .Restart => host_run_tool(mut s, "shutdown.exe", "/r /t 0")
     }
 }
 
-priv fn host_run_flyout(mut s: AppState, move cmd: FlyoutCommand) needs { win32.User32Clip } {
+priv fn host_run_flyout(mut s: AppState, move cmd: FlyoutCommand) needs { win32.User32Clip, win32.PowrProf } {
     match move cmd {
         .SetView(view) => host_editor(mut s, EditorCmd.SetAppView(view))
         .Power(action) => host_power(mut s, action)
         .PhoneSystem(target) => host_phone_system(mut s, target)
         .PhoneOverflow(i, _) => host_open_phone(mut s, core.PhoneLink.Overflow(i))
         .RefreshPhone => s.pending_cmds.push(WorkerCmd.RefreshPhone)
-        .AccountSettings => {
-            host_open_uri(mut s, "ms-settings:yourinfo")
-            host_hide_start(mut s)
-        }
+        .AccountSettings => host_account_settings(mut s)
         .ImportPins => host_import(mut s)
         .ToggleFolder(i) => {
             if i < 9u64 {
@@ -1229,7 +1474,7 @@ priv fn host_run_flyout(mut s: AppState, move cmd: FlyoutCommand) needs { win32.
         }
         .PickBackground => host_editor(mut s, EditorCmd.PickBackground)
         .ResetBackground => host_editor(mut s, EditorCmd.ResetBackground)
-        .Editor(edit) => host_editor(mut s, edit)
+        .Editor(edit) => host_editor_command(mut s, edit)
         // `AppsFlyoutState` opens these panels itself.
         .Customize | .Styles | .Accents => {}
     }
@@ -1259,7 +1504,9 @@ priv fn host_retry_prefs(mut s: AppState) needs { std.sys.Fs, win32.Ole32 } {
     }
 }
 
-priv fn host_apps(mut s: AppState, move msg: AppsFlyoutMsg) needs { std.sys.Fs, win32.Ole32, win32.User32Clip } {
+priv fn host_apps(mut s: AppState, move msg: AppsFlyoutMsg) needs {
+    std.sys.Fs, win32.Ole32, win32.User32Clip, win32.PowrProf
+} {
     // Any other flyout replaces the tile menu whose rows `Cascade` counts.
     if msg is .OpenFlyout(_, _, _) { s.menu = .None }
     let ctx = host_flyout_context(s)
@@ -1461,7 +1708,7 @@ priv fn host_right_effect(mut s: AppState, move effect: TaskbarRightEffect, mut 
 priv fn host_right(mut s: AppState, move msg: TaskbarRightMsg, mut cmds: ui.Cmds<Msg>) needs {
     std.sys.Process, win32.User32Win, win32.ShellReplaceApi
 } {
-    let strip_w = host_bar_rect(s).w
+    let strip_w = host_bar_rect(s, s.taskbar_right.monitor).w
     let effects = taskbar_right_update(mut s.taskbar_right, s.widgets, move msg, strip_w, s.now_ns)
     for effect in move effects { host_right_effect(mut s, move effect, mut cmds) }
     host_refresh_widgets(mut s)
@@ -1514,6 +1761,7 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
     win32.User32Clip,
     win32.DwmEx,
     win32.Ole32,
+    win32.PowrProf,
     win32.ShellReplaceApi,
 } {
     s.now_ns = std.sys.Clock.now()
@@ -1608,9 +1856,14 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         }
         .PopupClosed => host_right(mut s, TaskbarRightMsg.Dismiss, mut cmds)
         .Tiles(m) => host_tiles(mut s, move m)
-        .Editor(cmd) => host_editor(mut s, cmd)
+        .Editor(cmd) => host_editor_command(mut s, cmd)
         .Apps(m) => host_apps(mut s, move m)
         .Right(m) => host_right(mut s, move m, mut cmds)
+        .BarRight(id, m) => {
+            if m is .Noop { return }
+            host_use_monitor(mut s, id)
+            host_right(mut s, move m, mut cmds)
+        }
     }
 }
 
@@ -1684,6 +1937,30 @@ priv fn host_take_files(mut s: AppState, hits: Vec<WorkerFile>) {
         seen.push(low)
         s.files.push(hit.clone())
     }
+}
+
+/// A sign-in or a new photo folder is done. The tile's source starts again with it.
+priv fn host_source_ready(mut s: AppState, binding: core.AdapterBinding, ok: bool, note: str) {
+    let waiting = s.signing_in.clone()
+    if waiting is .Some(w) {
+        if w.0 == binding {
+            s.signing_in = .None
+            // A first sign-in makes the tile live. A failed one leaves it as it was.
+            if ok && app_tile_of(s.board, w.1) is .Some(tile) && tile.adapter != binding {
+                if s.board.set_adapter(w.1, binding) {
+                    s.dirty_prefs = true
+                    // Undo must not bring back the tile without its account.
+                    s.editor.history = []
+                    s.editor.redo_stack = []
+                }
+            }
+        }
+    }
+    host_notify(mut s, note)
+    if !ok { return }
+    // `host_sync_live` starts it again, and a new source reads at once.
+    s.live_tiles.invalidate(binding, s.now_ns, mut s.attention)
+    s.pending_cmds.push(WorkerCmd.StopTile(binding.clone()))
 }
 
 priv fn host_apply(mut s: AppState, move event: WorkerEvent) needs {
@@ -1761,8 +2038,12 @@ priv fn host_apply(mut s: AppState, move event: WorkerEvent) needs {
             s.controls = c
         }
         .Brightness(level) => s.taskbar_right.right.brightness = level
-        .Tray(rows) => {
-            for i in 0..s.taskbar_right.right.tray.len() { s.taskbar_right.right.tray[i].match_metadata(rows) }
+        .TrayItems { items, icons } => {
+            let pixels: Map<u64, core.Icon> = Map.new()
+            for pair in icons { pixels.insert(pair.0, pair.1.clone()) }
+            s.tray_pixels = pixels
+            s.taskbar_right.right.tray = items
+            s.place_dirty = true
         }
         .JumpList { key, items } => {
             let current = false
@@ -1772,23 +2053,12 @@ priv fn host_apply(mut s: AppState, move event: WorkerEvent) needs {
                 s.place_dirty = true
             }
         }
-        .Media(session) => {
-            let binding = core.AdapterBinding.NowPlaying("taskbar")
-            if s.live_tiles.find(binding) is .Some(i) {
-                let shown = s.live_tiles.slots[i].view.clone()
-                let generation = shown.generation
-                let next = core.media_show(session, 1u64, move shown)
-                let _ = s.live_tiles.apply(binding, generation, core.TileUpdate.Replace(next), s.now_ns, mut s.attention)
-                s.media_dirty = true
-            }
-        }
         .Notices(rows) => {
             s.taskbar_right.right.toasts = rows
             host_refresh_notices(mut s)
             s.place_dirty = true
         }
-        // The bar shows its empty state for a source without a Windows reader.
-        .Unavailable(_) => {}
+        .SourceReady { binding, ok, note } => host_source_ready(mut s, binding, ok, note)
         .Tile { binding, generation, update } => {
             let note = s.live_tiles.apply(binding, generation, move update, s.now_ns, mut s.attention)
             if note is .Some(text) { host_notify(mut s, text) }
@@ -1857,10 +2127,161 @@ priv fn host_flush_icons(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
         }
         let icon = core.Icon { w: item.1.w, h: item.1.h, rgba: item.1.rgba.clone() }
         host_swap_image(mut runner, WinId.Start, mut s.app_images, item.0, icon)
-        if s.taskbar_enabled { host_swap_image(mut runner, WinId.Taskbar, mut s.taskbar_right.group_icons, item.0, icon) }
+        if !s.taskbar_enabled { continue }
+        host_swap_image(mut runner, WinId.Taskbar, mut s.taskbar_right.group_icons, item.0, icon)
+        // The flyout and the other bars only hold the icons they show. `host_sync_images` adds
+        // the missing ones; this replaces those that changed.
+        if s.popup_images.contains(item.0) {
+            host_swap_image(mut runner, WinId.TaskbarPopup, mut s.popup_images, item.0, icon)
+        }
+        let bars = s.bar_images.keys()
+        for id in bars {
+            let own = s.bar_images.lookup(id) ?? BarImages {}
+            if !own.groups.contains(item.0) { continue }
+            host_swap_image(mut runner, WinId.SecondaryTaskbar(id), mut own.groups, item.0, icon)
+            s.bar_images.insert(id, own)
+        }
     }
     runner.invalidate_all()
     !s.pending_icons.is_empty()
+}
+
+/// Upload the group icons a window lacks. True when more are waiting.
+priv fn host_fill_groups(
+    mut runner: ui.app.Runner<WinId, Msg>,
+    id: WinId,
+    mut images: Map<str, ui.ImageId>,
+    groups: [core.TaskGroup],
+    apps: [core.App],
+) -> bool needs { ui.WindowHost } {
+    let sent: u64 = 0u64
+    for g in groups {
+        if images.contains(g.key) { continue }
+        let .Some(i) = g.app else { continue }
+        if i >= apps.len() { continue }
+        let .Some(icon) = apps[i].icon.clone() else { continue }
+        if sent >= HOST_UPLOADS { return true }
+        let .Some(img) = host_upload(mut runner, id, icon) else { continue }
+        images.insert(g.key.clone(), img)
+        sent += 1u64
+    }
+    if sent != 0u64 { runner.invalidate(id) }
+    false
+}
+
+/// Bring a window's tray icons in line with `pixels`.
+priv fn host_fill_tray(
+    mut runner: ui.app.Runner<WinId, Msg>,
+    id: WinId,
+    mut images: Map<u64, ui.ImageId>,
+    pixels: Map<u64, core.Icon>,
+) needs { ui.WindowHost } {
+    let changed = false
+    let held = images.keys()
+    for key in held {
+        if pixels.contains(key) { continue }
+        let old = images.lookup(key) ?? ui.ImageId.none()
+        let _ = images.remove(key)
+        host_free_image(mut runner, id, old)
+        changed = true
+    }
+    for key in pixels.keys() {
+        if images.contains(key) { continue }
+        let .Some(icon) = pixels.lookup(key) else { continue }
+        let .Some(img) = host_upload(mut runner, id, icon) else { continue }
+        images.insert(key, img)
+        changed = true
+    }
+    if changed { runner.invalidate(id) }
+}
+
+/// Give a window the current cover. True when it changed.
+priv fn host_fill_art(
+    mut runner: ui.app.Runner<WinId, Msg>,
+    id: WinId,
+    mut art: ui.ImageId,
+    mut key: u64,
+    want: u64,
+    icon: Option<core.Icon>,
+) -> bool needs { ui.WindowHost } {
+    if key == want { return false }
+    let old = art
+    art = ui.ImageId.none()
+    if icon is .Some(px) { art = host_upload(mut runner, id, px) ?? ui.ImageId.none() }
+    key = want
+    host_free_image(mut runner, id, old)
+    runner.invalidate(id)
+    true
+}
+
+/// Upload what the bars and the open flyout show but do not have yet. A window that was closed
+/// took its images along, so a new handle starts empty. True when more icons are waiting.
+priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) -> bool needs { ui.WindowHost } {
+    if !s.taskbar_enabled { return false }
+    let more = false
+    if runner.window_handle(WinId.Taskbar) != 0u64 {
+        let groups = s.bar_groups.lookup(s.primary.id) ?? []
+        if host_fill_groups(mut runner, WinId.Taskbar, mut s.taskbar_right.group_icons, groups.view_of(), s.apps.view_of()) {
+            more = true
+        }
+        host_fill_tray(mut runner, WinId.Taskbar, mut s.taskbar_right.tray_icons, s.tray_pixels)
+        if host_fill_art(mut runner, WinId.Taskbar, mut s.media_art, mut s.media_art_key, s.media_key, s.media_icon) {
+            host_refresh_widgets(mut s)
+        }
+    }
+
+    let popup = runner.window_handle(WinId.TaskbarPopup)
+    if popup != s.popup_hwnd {
+        s.popup_hwnd = popup
+        s.popup_images = Map.new()
+        s.popup_tray = Map.new()
+        s.popup_art = ui.ImageId.none()
+        s.popup_art_key = 0u64
+    }
+    if popup != 0u64 {
+        let groups = s.taskbar_right.groups.clone()
+        if host_fill_groups(mut runner, WinId.TaskbarPopup, mut s.popup_images, groups.view_of(), s.apps.view_of()) {
+            more = true
+        }
+        host_fill_tray(mut runner, WinId.TaskbarPopup, mut s.popup_tray, s.tray_pixels)
+        let _ = host_fill_art(mut runner, WinId.TaskbarPopup, mut s.popup_art, mut s.popup_art_key, s.media_key, s.media_icon)
+    }
+
+    let bars: Map<u64, BarImages> = Map.new()
+    for m in s.secondary_monitors {
+        let id = WinId.SecondaryTaskbar(m.id)
+        let hwnd = runner.window_handle(id)
+        if hwnd == 0u64 { continue }
+        let own = s.bar_images.lookup(m.id) ?? BarImages {}
+        if own.hwnd != hwnd { own = BarImages { hwnd } }
+        let groups = s.bar_groups.lookup(m.id) ?? []
+        if host_fill_groups(mut runner, id, mut own.groups, groups.view_of(), s.apps.view_of()) { more = true }
+        host_fill_tray(mut runner, id, mut own.tray, s.tray_pixels)
+        let _ = host_fill_art(mut runner, id, mut own.art, mut own.art_key, s.media_key, s.media_icon)
+        bars.insert(m.id, own)
+    }
+    s.bar_images = bars
+    more
+}
+
+/// Read `prefs.tile_image` and give it to Start. False when the file cannot be shown.
+priv fn host_load_tile_image(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) -> bool needs {
+    std.sys.Fs, ui.WindowHost
+} {
+    s.tile_image_dirty = false
+    s.tile_image_from = s.prefs.tile_image.clone()
+    let old = s.tile_image
+    s.tile_image = ui.ImageId.none()
+    host_free_image(mut runner, WinId.Start, old)
+    runner.invalidate(WinId.Start)
+    let .Some(path) = s.prefs.tile_image.clone() else { return true }
+    let raw = std.sys.Fs.read_regular_bounded(path, HOST_IMAGE_BYTES) catch { _ => return false }
+    let .Some(icon) = core.photo_decode_bytes(raw.view_of(), HOST_IMAGE_SIDE) else { return false }
+    let .Some(img) = host_upload(mut runner, WinId.Start, icon) else { return false }
+    s.tile_image = img
+    s.tile_image_w = icon.w.to_f32()
+    s.tile_image_h = icon.h.to_f32()
+    true
 }
 
 priv fn host_phone_icon(mut runner: ui.app.Runner<WinId, Msg>, icon: core.PhoneIcon, mut used: Vec<ui.ImageId>) -> Option<PhoneIcon> needs { ui.WindowHost } {
@@ -1912,14 +2333,13 @@ priv fn host_build_phone(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
     s.apps_flyout.phone_card = .Some(out)
 }
 
-priv fn host_upload_art(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs { ui.WindowHost } {
+/// Note the cover of the song on show. `host_sync_images` uploads it.
+priv fn host_take_art(mut s: AppState) {
     let art: Option<core.Icon> = .None
     if host_track(s) is .Some(found) { art = s.live_tiles.slots[found.0].view.artwork.clone() }
-    let old = s.media_art
-    s.media_art = ui.ImageId.none()
-    if art is .Some(icon) { s.media_art = host_upload(mut runner, WinId.Taskbar, icon) ?? ui.ImageId.none() }
-    host_free_image(mut runner, WinId.Taskbar, old)
-    host_refresh_widgets(mut s)
+    s.media_key = 0u64
+    if art is .Some(icon) { s.media_key = std.num.max(std.hash.fnv1a(icon.rgba.view_of()), 1u64) }
+    s.media_icon = art
 }
 
 priv fn host_move_panel(mut runner: ui.app.Runner<WinId, Msg>, id: WinId, r: HostRect) needs { ui.WindowHost } {
@@ -1935,8 +2355,95 @@ priv fn host_move_panel(mut runner: ui.app.Runner<WinId, Msg>, id: WinId, r: Hos
 priv fn host_place_windows(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs { ui.WindowHost } {
     s.place_dirty = false
     if !s.taskbar_enabled { return }
-    host_move_panel(mut runner, WinId.Taskbar, host_bar_rect(s))
+    host_move_panel(mut runner, WinId.Taskbar, host_bar_rect(s, s.primary))
     if s.taskbar_right.popup.is_some() { host_move_panel(mut runner, WinId.TaskbarPopup, host_popup_rect(s)) }
+}
+
+/// Put the other bars where they belong, in pixels: with mixed scaling a point does not name one
+/// place on the desktop. Does nothing to a bar that is already there.
+priv fn host_place_bars(runner: ui.app.Runner<WinId, Msg>, s: AppState) needs { win32.User32Win } {
+    if !s.taskbar_enabled { return }
+    for other in s.secondary_monitors {
+        let hwnd = runner.window_handle(WinId.SecondaryTaskbar(other.id))
+        if hwnd == 0u64 { continue }
+        let want = host_strip(s, host_bar_monitor(other))
+        let have = win32.Rect {}
+        if win32.User32Win.get_window_rect(hwnd, mut have) == 0i32 || host_bar_box(have) == want { continue }
+        let _ = win32.User32Win.set_window_pos(
+            hwnd,
+            win32.HWND_TOPMOST,
+            want.x,
+            want.y,
+            want.width(),
+            want.height(),
+            win32.SWP_NOACTIVATE,
+        )
+    }
+}
+
+/// Start opens on the monitor whose Start button was pressed.
+priv fn host_start_follow(s: AppState, hwnd: u64) needs { win32.User32Win } {
+    if !s.taskbar_enabled || hwnd == 0u64 || s.taskbar_right.monitors.len() < 2u64 { return }
+    let m = s.taskbar_right.monitor
+    if win32.User32Win.monitor_from_window(hwnd, win32.MONITOR_DEFAULTTONEAREST) == m.id { return }
+    let at = m.start_bounds(host_strip(s, m), s.start_w, s.start_h)
+    let flags = win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE
+    let _ = win32.User32Win.set_window_pos(hwnd, 0u64, at.x, at.y, 0i32, 0i32, flags)
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs and accounts
+// ---------------------------------------------------------------------------
+
+priv fn host_pick_tile_image(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState, owner: u64) needs {
+    std.sys.Fs, ui.WindowHost, win32.Ole32, win32.ComCall, win32.ComShellCall, win32.FileDialogCall,
+    win32.Kernel32Mem, win32.Kernel32Fs, std.Unsafe
+} {
+    let .Some(path) = win32.pick_image_file(owner) else { return }
+    let before = s.prefs.tile_image.clone()
+    s.prefs.tile_image = .Some(path)
+    if !host_load_tile_image(mut runner, mut s) {
+        s.prefs.tile_image = before
+        let _ = host_load_tile_image(mut runner, mut s)
+        host_notify(mut s, "Couldn’t open this picture")
+        return
+    }
+    s.editor.tile_style = core.TileStyle.BackgroundImage
+    s.dirty_prefs = true
+}
+
+/// Start a sign-in for a tile. The usage worker waits for the browser.
+priv fn host_sign_in(mut s: AppState, id: str) needs { win32.Ole32 } {
+    if s.signing_in.is_some() {
+        host_notify(mut s, "Finish the sign-in in your browser first")
+        return
+    }
+    let .Some(tile) = app_tile_of(s.board, id) else { return }
+    let .Some(provider) = host_account_of(s, id) else { return }
+    let binding = tile.adapter.clone()
+    if binding == core.AdapterBinding.None {
+        let .Some(fresh) = core.new_id() else { return }
+        binding = core.AdapterBinding.of(provider, fresh) ?? core.AdapterBinding.None
+    }
+    s.signing_in = .Some((binding.clone(), id.clone()))
+    s.pending_cmds.push(WorkerCmd.SignIn(binding))
+    host_notify(mut s, "Continue in your browser")
+}
+
+priv fn host_run_task(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState, task: HostTask, owner: u64) needs {
+    std.sys.Fs, ui.WindowHost, win32.Ole32, win32.ComCall, win32.ComShellCall, win32.FileDialogCall,
+    win32.Kernel32Mem, win32.Kernel32Fs, std.Unsafe
+} {
+    match task {
+        .TileImage => host_pick_tile_image(mut runner, mut s, owner)
+        .PhotoFolder(id) => {
+            let .Some(tile) = app_tile_of(s.board, id) else { return }
+            if win32.pick_folder(owner) is .Some(root) {
+                s.pending_cmds.push(WorkerCmd.SetPhotoFolder { binding: tile.adapter.clone(), root: root.clone() })
+            }
+        }
+        .SignIn(id) => host_sign_in(mut s, id)
+    }
 }
 
 /// Fit Start to its columns after the phone panel was shown or hidden.
@@ -2020,13 +2527,15 @@ priv fn host_run_catalog(jobs: std.sync.Channel<WkCatalogJob>, env_map: std.sys.
 }
 
 priv fn host_run_lane(jobs: std.sync.Channel<WkJob>, env_map: std.sys.EnvMap) -> u64 needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock,
-    win32.Kernel32, win32.Kernel32Fs, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time,
-    win32.User32Win, win32.User32Clip, win32.Shell32, win32.Ole32, win32.Advapi32, win32.Crypt32,
-    win32.Secur32, win32.DwmEx, win32.ComCall, win32.ComShellCall, win32.WinHttp,
+    std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+    win32.Kernel32, win32.Kernel32Fs, win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time,
+    win32.User32Win, win32.User32Clip, win32.User32Icon, win32.Gdi32, win32.Shell32, win32.Ole32,
+    win32.Advapi32, win32.Advapi32Cred, win32.BCrypt, win32.Crypt32, win32.Secur32, win32.DwmEx,
+    win32.ComCall, win32.ComShellCall, win32.WinHttp,
     win32.SystemControlsCom, win32.SystemControlsApi, win32.SystemControlsNet, win32.SystemControlsBt,
     win32.SystemControlsMonitor, win32.MediaTrayApi, win32.MediaTrayComCall, win32.MediaTrayAdvapi,
-    std.Unsafe,
+    win32.MediaTraySys, win32.MediaTrayUia, win32.MediaTrayWinRt, win32.MediaTrayWinRtCall,
+    win32.MediaTrayOleDbCall, std.Unsafe,
 } {
     let map = env_map.clone()
     provide { std.sys.Env.Fixed(move map) } {
@@ -2049,16 +2558,23 @@ pub fn main() -> u8 {
             ui.WindowHost,
             win32.Kernel32,
             win32.Kernel32Fs,
+            win32.Kernel32Geo,
             win32.Kernel32Mem,
             win32.Kernel32Sys,
             win32.Kernel32Time,
             win32.User32Win,
             win32.User32Clip,
+            win32.User32Icon,
+            win32.MonitorApi,
+            win32.MonitorDpiCall,
+            win32.PowrProf,
             win32.Shell32,
             win32.Shell32Bar,
             win32.ShellReplaceApi,
             win32.Ole32,
             win32.Advapi32,
+            win32.Advapi32Cred,
+            win32.BCrypt,
             win32.Crypt32,
             win32.WinHttp,
             win32.Gdi32,
@@ -2067,6 +2583,7 @@ pub fn main() -> u8 {
             win32.ComCall,
             win32.ComShellCall,
             win32.ComImageCall,
+            win32.FileDialogCall,
             win32.Msi,
             win32.Secur32,
             win32.SystemControlsCom,
@@ -2077,6 +2594,11 @@ pub fn main() -> u8 {
             win32.MediaTrayApi,
             win32.MediaTrayComCall,
             win32.MediaTrayAdvapi,
+            win32.MediaTraySys,
+            win32.MediaTrayUia,
+            win32.MediaTrayWinRt,
+            win32.MediaTrayWinRtCall,
+            win32.MediaTrayOleDbCall,
         } {
             // Command line. Everything but `--start-only` and `--no-replace` ends here.
             let args = std.os.args()
@@ -2149,7 +2671,8 @@ pub fn main() -> u8 {
             let (start_w, start_h) = state.prefs.window_size()
             state.start_w = start_w
             state.start_h = start_h
-            if host_read_monitor(0u64) is .Some(m) { host_set_monitor(mut state, m) }
+            let screens = win32.enumerate_monitors()
+            host_set_monitors(mut state, screens.view_of())
             host_refresh_clock(mut state)
             host_apps_changed(mut state)
             host_refresh_widgets(mut state)
@@ -2185,7 +2708,6 @@ pub fn main() -> u8 {
             state.pending_cmds.push(WorkerCmd.WatchTaskbar(state.taskbar_enabled))
             state.pending_cmds.push(WorkerCmd.WatchPhone(state.board.show_phone || state.taskbar_enabled))
             state.pending_cmds.push(WorkerCmd.WatchUsage(true))
-            if state.taskbar_enabled { state.pending_cmds.push(WorkerCmd.RefreshTray) }
 
             let env_snap = std.sys.Env.snapshot()
             scope {
@@ -2200,6 +2722,8 @@ pub fn main() -> u8 {
                 let shell = win32.ShellReplaceState { interactive: true }
                 let armed = false
                 let autohides = false
+                // Bars that already have their DWM frame. A bar on a new monitor gets it later.
+                let framed: Vec<u64> = []
                 while alive {
                     state.now_ns = std.sys.Clock.now()
                     let start_hwnd = runner.window_handle(WinId.Start)
@@ -2207,8 +2731,16 @@ pub fn main() -> u8 {
 
                     if !state.chrome_applied {
                         win32.apply_window_chrome(start_hwnd, state.board.dark, 2u32, true)
-                        if bar_hwnd != 0u64 { win32.apply_window_chrome(bar_hwnd, state.board.dark, 1u32, true) }
+                        framed = []
                         state.chrome_applied = true
+                    }
+                    let bars: Vec<u64> = [bar_hwnd]
+                    for m in state.secondary_monitors { bars.push(runner.window_handle(WinId.SecondaryTaskbar(m.id))) }
+                    framed.retain { h => bars.contains(h) }
+                    for bar in bars {
+                        if bar == 0u64 || framed.contains(bar) { continue }
+                        win32.apply_window_chrome(bar, state.board.dark, 1u32, true)
+                        framed.push(bar)
                     }
 
                     // Worker results.
@@ -2226,7 +2758,20 @@ pub fn main() -> u8 {
                     }
                     if state.media_dirty {
                         state.media_dirty = false
-                        host_upload_art(mut runner, mut state)
+                        host_take_art(mut state)
+                    }
+                    if host_sync_images(mut runner, mut state) { runner.wake_now() }
+                    if state.tile_image_dirty && !host_load_tile_image(mut runner, mut state) {
+                        host_notify(mut state, "Couldn’t open the tile background picture")
+                    }
+
+                    // A dialog or a sign-in picked in the last turn. A dialog blocks this loop.
+                    let picked = state.task.clone()
+                    if picked is .Some(task) {
+                        state.task = .None
+                        host_run_task(mut runner, mut state, task, start_hwnd)
+                        runner.invalidate_all()
+                        runner.wake_now()
                     }
 
                     // Commands from the last `update` and from the events above.
@@ -2260,15 +2805,19 @@ pub fn main() -> u8 {
                     // Window places.
                     if state.ticked {
                         state.ticked = false
-                        if host_read_monitor(bar_hwnd) is .Some(m) { host_set_monitor(mut state, m) }
+                        let found = win32.enumerate_monitors()
+                        host_set_monitors(mut state, found.view_of())
                     }
                     if state.resize_start { host_fit_start(mut runner, mut state) }
                     if state.place_dirty { host_place_windows(mut runner, mut state) }
+                    host_place_bars(runner, state)
 
                     alive = runner.next(mut state, declare_shell, draw_window, update)
                     if state.raise_start {
                         state.raise_start = false
-                        let _ = win32.User32Win.set_foreground_window(runner.window_handle(WinId.Start))
+                        let raised = runner.window_handle(WinId.Start)
+                        host_start_follow(state, raised)
+                        let _ = win32.User32Win.set_foreground_window(raised)
                     }
                 }
 
@@ -2276,13 +2825,12 @@ pub fn main() -> u8 {
                 // does the same when this one crashes.
                 if armed { host_release_shell(mut shell, autohides) }
                 host_flush_prefs(mut state)
+                let stop_event = workers.stop_event
                 Workers.stop(move workers)
                 runner.close()
-                // The catalog thread waits in the kernel for folder changes and has no stop signal
-                // yet, so a join would never return. Everything is saved and restored: end here.
-                std.sys.Process.exit(0u8)
-
+                // The catalog worker waits on the stop event, so it is closed after that thread.
                 let _ = std.tasks.Task.join_ok(move t0)
+                win32.close_stop_event(stop_event)
                 let _ = std.tasks.Task.join_ok(move t1)
                 let _ = std.tasks.Task.join_ok(move t2)
                 let _ = std.tasks.Task.join_ok(move t3)

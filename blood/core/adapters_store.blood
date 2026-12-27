@@ -223,14 +223,27 @@ pub fn sval_encode(v: SVal) -> str {
     out.to_str() catch { _ => "" }
 }
 
+/// True when a JSON number has a fraction or an exponent, so it is a float.
+priv fn sval_is_float_text(raw: [u8]) -> bool {
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' { return true }
+    }
+    false
+}
+
 priv fn sval_encode_into(v: SVal, mut out: std.bytes.Bytes) {
     match v {
         .Null => out.push_str("null")
         .Bool(b) => out.push_str(if b { "true" } else { "false" })
         .Int(n) => out.push_str("$n")
         .Float(f) => {
-            if f == f {
-                out.push_str("$f")
+            if std.f64.is_finite(f) {
+                // A whole float prints without a point, which would read back as an integer.
+                let text = "$f"
+                out.push_str(text)
+                let digits = std.bytes.of_str(text)
+                if !sval_is_float_text(digits.view_of()) { out.push_str(".0") }
             } else {
                 out.push_str("null")
             }
@@ -264,7 +277,9 @@ priv fn sval_from_node(n: std.json.DocNode) -> Option<SVal> {
         return .Some(.Bool(b))
     }
     if n.is_number() {
-        if n.as_i64() is .Some(i) { return .Some(.Int(i)) }
+        if !sval_is_float_text(n.raw_bytes()) {
+            if n.as_i64() is .Some(i) { return .Some(.Int(i)) }
+        }
         let f = n.as_f64() ?? 0.0
         return .Some(.Float(f))
     }
@@ -372,7 +387,9 @@ priv fn store_lock_path(path: str) -> str {
 
 pub fn Store.update(s: Store, id: str, grant: Option<SVal>, expected: Option<SVal>) -> Option<()> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
     let .Some(path) = s.path.clone() else { return .None }
-    let parent = std.path.parent(path) catch { _ => return .None }
+    // `std.path` only knows `/`, and grants live under a Windows path.
+    let parent = au_win_parent(path)
+    if parent.is_empty() { return .None }
     std.sys.Fs.make_dir_all(parent) catch { _ => return .None }
     // Serialize read-modify-replace across instances. A busy writer fails visibly.
     let held = std.sys.Fs.try_lock_path(store_lock_path(path)) catch { _ => return .None }
@@ -789,7 +806,18 @@ pub fn read_client_id_from_json(bytes: [u8], spotify: bool) -> Option<str> {
     if valid_client_id(id) { .Some(id.clone()) } else { .None }
 }
 
-pub fn client_id(spotify: bool) -> Result<str, Error> needs { std.sys.Fs, std.sys.Env } {
+/// The first file in `paths` that holds a usable client id.
+priv fn client_id_from_files(paths: Vec<str>, spotify: bool) -> Option<str> needs { std.sys.Fs } {
+    for path in paths {
+        let bytes = std.sys.Fs.read(path) catch { _ => continue }
+        let .Some(id) = read_client_id_from_json(bytes.view_of(), spotify) else { continue }
+        return .Some(id)
+    }
+    .None
+}
+
+/// The environment, then `oauth.json` in the data folder, then `oauth.json` next to the program.
+pub fn client_id(spotify: bool) -> Result<str, Error> needs { std.sys.Fs, std.sys.Env, win32.Kernel32Geo } {
     let env = if spotify { "WINDOWSILL_SPOTIFY_CLIENT_ID" } else { "WINDOWSILL_MS_CLIENT_ID" }
     let legacy = if spotify { "FLUENT_METRO_SPOTIFY_CLIENT_ID" } else { "FLUENT_METRO_MS_CLIENT_ID" }
     let first: Option<str> = if std.sys.Env.var(env) is .Some(v) { .Some(v) } else { std.sys.Env.var(legacy) }
@@ -802,12 +830,9 @@ pub fn client_id(spotify: bool) -> Result<str, Error> needs { std.sys.Fs, std.sy
         candidates.push("$local\\WindowSill\\oauth.json")
         candidates.push("$local\\FluentMetro\\oauth.json")
     }
-    for path in candidates {
-        let bytes = std.sys.Fs.read(path) catch { _ => continue }
-        let .Some(id) = read_client_id_from_json(bytes.view_of(), spotify) else { continue }
-        return .Ok(id)
-    }
-    .Err(.Unconfigured)
+    if win32.exe_dir() is .Some(dir) { candidates.push(au_win_join(dir, "oauth.json")) }
+    let .Some(id) = client_id_from_files(candidates, spotify) else { return .Err(.Unconfigured) }
+    .Ok(id)
 }
 
 pub fn authorize_url(g: SVal, redirect: str, verifier: str, nonce: str, state: str) -> Result<str, Error> needs { win32.BCrypt } {
@@ -1026,6 +1051,155 @@ pub fn exchange(g: SVal, fields: str, nonce: Option<str>, now: u64) -> Result<SV
     exchange_data(g, data, nonce, now)
 }
 
+// ---------- Loopback sign-in ----------
+
+/// How long the browser may take to come back.
+pub const OAUTH_SIGN_IN_NS: u64 = 180000000000
+
+/// How long one connection may take to send its request.
+priv const OAUTH_READ_NS: u64 = 3000000000
+priv const OAUTH_MAX_REQUEST: u64 = 16384
+
+/// Listens on 127.0.0.1 only. Microsoft accepts any port. Spotify matches the registered
+/// addresses exactly, so its two registered ports come before a free one.
+priv fn oauth_listen(spotify: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    // Without address reuse no other program can share the port and take the code.
+    let options = std.sys.ListenOptions { reuse_addr: false, backlog: 8 }
+    if spotify {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(43821), options) catch {
+            _ => std.sys.Net.listen(std.sys.SocketAddr.localhost(43822), options) catch {
+                _ => std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options)?
+            }
+        }
+        return fd
+    }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), options)?
+}
+
+/// What one browser request means for the sign-in that is waiting.
+@derive(Eq)
+pub enum OauthRequest {
+    /// Not the callback of this sign-in. Keep waiting.
+    Ignored
+    /// The user or the provider refused.
+    Denied
+    Code(str)
+}
+
+pub fn oauth_request(raw: str, port: u16, state: str) -> OauthRequest {
+    if !raw.contains("\r\n\r\n") { return OauthRequest.Ignored }
+    let lines = raw.split("\r\n")
+    // Another host name means the request did not come from our redirect.
+    let host = "Host: 127.0.0.1:$port"
+    let ours = false
+    for i in 1..lines.len() {
+        if std.text.eq_ignore_ascii_case(lines[i], host) { ours = true }
+    }
+    if !ours { return OauthRequest.Ignored }
+    let first = lines[0].clone()
+    if callback(first, state) is .Some(code) { return OauthRequest.Code(code.clone()) }
+    if first.starts_with("GET /callback?") && first.contains("error=") && first.contains("state=$state") {
+        return OauthRequest.Denied
+    }
+    OauthRequest.Ignored
+}
+
+/// The request head as text, or "" when it is late, too long or not UTF-8.
+priv fn oauth_receive(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + OAUTH_READ_NS
+    while buf.len() < OAUTH_MAX_REQUEST && std.sys.Clock.now() < deadline {
+        let room = OAUTH_MAX_REQUEST - buf.len()
+        // `std.u64.MAX` stands for "nothing yet".
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, room) catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { std.u64.MAX } else { 0 }
+        }
+        if got == 0 { break }
+        if got == std.u64.MAX {
+            std.sys.Clock.sleep(std.time.millis(10))
+        } else if std.text.from_utf8_lossy(buf.view_of()).contains("\r\n\r\n") {
+            break
+        }
+    }
+    buf.to_str() catch { _ => "" }
+}
+
+/// Answers the browser. The tab may be closed already, so a failed write changes nothing.
+priv fn oauth_reply(fd: std.os.Fd, status: str, message: str) needs { std.sys.Net } {
+    let body = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>WindowSill</title><body><p>${message}</p></body></html>"
+    let text = "HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\r\n${body}"
+    let bytes = std.bytes.of_str(text)
+    std.sys.Net.set_nonblocking(fd, false) catch { _ => return }
+    std.sys.Net.send(fd, bytes.view_of()) catch { _ => return }
+    std.sys.Net.shutdown_write(fd) catch { _ => return }
+}
+
+/// Signs in through the browser and returns `grant` with its tokens. The caller stores it.
+/// Blocks until the browser returns, `cancelled` answers true or `timeout_ns` has passed, so
+/// call it from a worker. A refused sign-in is `.Reauth`.
+pub fn oauth_sign_in_loopback(grant: SVal, timeout_ns: u64, cancelled: () -> bool) -> Result<SVal, Error> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, win32.Kernel32Geo, win32.BCrypt, win32.Shell32,
+    win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe,
+} {
+    let spotify = grant.str_field("provider") == .Some("Spotify")
+    let id = client_id(spotify)?
+    let g = grant.set("client", SVal.Str(id)).set("offline", SVal.Bool(true))
+    let verifier = random()?
+    let nonce = random()?
+    let state = random()?
+    let listener = oauth_listen(spotify) catch { _ => return .Err(.Failed) }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { _ => return .Err(.Failed) }
+    let port = std.sys.Net.local_port(listener) catch { _ => return .Err(.Failed) }
+    let redirect = encode("http://127.0.0.1:$port/callback")
+    let url = authorize_url(g, redirect, verifier, nonce, state)?
+    if cancelled() || !open(url) || !win32.shell_open("open", url, "", "") { return .Err(.Failed) }
+
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while std.sys.Clock.now() < deadline {
+        if cancelled() { return .Err(.Failed) }
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                } else {
+                    return .Err(.Failed)
+                }
+                continue
+            }
+        }
+        let request = oauth_request(oauth_receive(fd), port, state)
+        match request {
+            .Code(code) => {
+                if cancelled() {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err(.Failed)
+                }
+                let form = "grant_type=authorization_code&code=${encode(code)}&redirect_uri=${redirect}&code_verifier=${verifier}"
+                let done = exchange(g, form, .Some(nonce.clone()), store_now())
+                // The page is sent after the exchange, so it never claims a sign-in that failed.
+                if done.is_ok() {
+                    oauth_reply(fd, "200 OK", "Signed in — you can close this tab.")
+                } else {
+                    oauth_reply(fd, "200 OK", "Sign-in failed. Return to WindowSill and try again.")
+                }
+                std.sys.Net.close_quiet(move fd)
+                return done
+            }
+            .Denied => {
+                oauth_reply(fd, "200 OK", "Sign-in was cancelled. You can close this tab.")
+                std.sys.Net.close_quiet(move fd)
+                return .Err(.Reauth)
+            }
+            .Ignored => {
+                oauth_reply(fd, "404 Not Found", "Return to WindowSill to check sign-in.")
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+    .Err(.Failed)
+}
+
 pub fn authorize_grant(g: SVal, now: u64) -> Result<SVal, Error> {
     if g.str_field("provider") != .Some("Spotify") && g.str_field("account") is .None {
         return .Err(.Reauth)
@@ -1150,6 +1324,73 @@ test "http encode decode retry and utc" {
         if ep is .Some(ts) {
             assert utc(ts) == "2026-01-30T12:53:11Z"
         }
+    }
+}
+
+test "json floats keep their type" {
+    assert sval_encode(SVal.Float(20.0)) == "20.0"
+    assert sval_encode(SVal.Float(-3.0)) == "-3.0"
+    assert sval_encode(SVal.Float(0.5)) == "0.5"
+    assert sval_encode(SVal.Int(20)) == "20"
+    let zero: f64 = 0.0
+    assert sval_encode(SVal.Float(1.0 / zero)) == "null"
+    let values: [f64; 5] = [20.0, -3.0, 0.0, 6.25, 100000000000000000000.0]
+    for f in values {
+        let back = sval_parse_str(sval_encode(SVal.Float(f))) ?? SVal.Null
+        assert SVal.eq(back, SVal.Float(f))
+    }
+    assert SVal.eq(sval_parse_str("20") ?? SVal.Null, SVal.Int(20))
+    assert SVal.eq(sval_parse_str("2e1") ?? SVal.Null, SVal.Float(20.0))
+}
+
+test "oauth client id files are tried in order" {
+    provide { std.sys.MemFs } {
+        let first = r"C:\data\oauth.json"
+        let second = r"C:\app\oauth.json"
+        std.sys.Fs.make_dir_all(r"C:\data")?
+        std.sys.Fs.make_dir_all(r"C:\app")?
+        assert client_id_from_files([first.clone(), second.clone()], true).is_none()
+        std.sys.Fs.write(second, std.bytes.of_str(r#"{"spotify_client_id":"beside-the-program"}"#))?
+        assert client_id_from_files([first.clone(), second.clone()], true) == .Some("beside-the-program")
+        // A file without this provider's id does not stop the search.
+        std.sys.Fs.write(first, std.bytes.of_str(r#"{"microsoft_client_id":"data-folder"}"#))?
+        assert client_id_from_files([first.clone(), second.clone()], true) == .Some("beside-the-program")
+        assert client_id_from_files([first.clone(), second.clone()], false) == .Some("data-folder")
+    }
+}
+
+test "oauth callback requests are checked" {
+    let tail = " HTTP/1.1\r\nhost: 127.0.0.1:4000\r\n\r\n"
+    assert oauth_request("GET /callback?state=s1&code=c1$tail", 4000, "s1") == OauthRequest.Code("c1")
+    assert oauth_request("GET /callback?error=access_denied&state=s1$tail", 4000, "s1") == OauthRequest.Denied
+    // Another sign-in, another path, another port or host, and an unfinished head.
+    assert oauth_request("GET /callback?state=s2&code=c1$tail", 4000, "s1") == OauthRequest.Ignored
+    assert oauth_request("GET /callback?error=access_denied&state=s2$tail", 4000, "s1") == OauthRequest.Ignored
+    assert oauth_request("GET /favicon.ico$tail", 4000, "s1") == OauthRequest.Ignored
+    assert oauth_request("GET /callback?state=s1&code=c1$tail", 4001, "s1") == OauthRequest.Ignored
+    assert oauth_request("GET /callback?state=s1&code=c1 HTTP/1.1\r\nHost: example.com\r\n\r\n", 4000, "s1") == OauthRequest.Ignored
+    assert oauth_request("GET /callback?state=s1&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n", 4000, "s1") == OauthRequest.Ignored
+}
+
+test "oauth loopback socket reads a request and answers it" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = oauth_listen(false)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0
+        let browser = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move browser)
+        let sent = std.bytes.of_str("GET /callback?state=s1&code=c1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+        std.sys.Net.send(browser, sent.view_of())?
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        assert oauth_request(oauth_receive(fd), port, "s1") == OauthRequest.Code("c1")
+        oauth_reply(fd, "200 OK", "Signed in")
+        let page = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(browser, mut page, 4096)?
+        let text = std.text.from_utf8_lossy(page.view_of())
+        assert text.starts_with("HTTP/1.1 200 OK\r\n") && text.contains("Signed in")
     }
 }
 

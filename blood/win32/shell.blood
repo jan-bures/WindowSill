@@ -47,6 +47,61 @@ pub const SEE_MASK_NOASYNC: u32 = 0x00000100u32
 pub const CF_UNICODETEXT: u32 = 13u32
 pub const GMEM_MOVEABLE: u32 = 0x0002u32
 
+pub const GEOCLASS_NATION: u32 = 16u32
+pub const GEO_ISO2: u32 = 4u32
+pub const TIME_ZONE_ID_INVALID: u32 = 0xFFFFFFFFu32
+
+pub const SIGDN_FILESYSPATH: u32 = 0x80058000u32
+pub const FOS_NOCHANGEDIR: u32 = 0x00000008u32
+pub const FOS_PICKFOLDERS: u32 = 0x00000020u32
+pub const FOS_FORCEFILESYSTEM: u32 = 0x00000040u32
+pub const FOS_PATHMUSTEXIST: u32 = 0x00000800u32
+pub const FOS_FILEMUSTEXIST: u32 = 0x00001000u32
+pub const FOS_NODEREFERENCELINKS: u32 = 0x00100000u32
+pub const FOS_DONTADDTORECENT: u32 = 0x02000000u32
+
+pub const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
+    data1: 0xDC1C5A9Cu32,
+    data2: 0xE88Au16,
+    data3: 0x4DDEu16,
+    data4: [0xA5u8, 0xA1u8, 0x60u8, 0xF8u8, 0x2Au8, 0x20u8, 0xAEu8, 0xF7u8],
+}
+
+pub const IID_IFILE_OPEN_DIALOG: Guid = Guid {
+    data1: 0xD57C7288u32,
+    data2: 0xD4ADu16,
+    data3: 0x4768u16,
+    data4: [0xBEu8, 0x02u8, 0x9Du8, 0x96u8, 0x95u8, 0x32u8, 0xD9u8, 0x60u8],
+}
+
+/// Win32 TIME_ZONE_INFORMATION (172 bytes).
+@repr(C) @derive(Copy)
+pub struct TimeZoneInfo {
+    pub bias: i32 = 0i32
+    pub standard_name: [u16; 32] = [0u16; 32]
+    pub standard_date: SystemTime = SystemTime {}
+    pub standard_bias: i32 = 0i32
+    pub daylight_name: [u16; 32] = [0u16; 32]
+    pub daylight_date: SystemTime = SystemTime {}
+    pub daylight_bias: i32 = 0i32
+}
+
+/// Win32 DYNAMIC_TIME_ZONE_INFORMATION (432 bytes).
+@repr(C) @derive(Copy)
+pub struct DynamicTimeZoneInfo {
+    pub zone: TimeZoneInfo = TimeZoneInfo {}
+    pub key_name: [u16; 128] = [0u16; 128]
+    pub dst_disabled: u8 = 0u8
+    pub _pad: [u8; 3] = [0u8; 3]
+}
+
+/// Win32 COMDLG_FILTERSPEC: two NUL-terminated UTF-16 pointers.
+@repr(C) @derive(Copy)
+pub struct FileDialogFilter {
+    pub name: u64 = 0u64
+    pub spec: u64 = 0u64
+}
+
 /// Win32 WIN32_FIND_DATAW (592 bytes on x86_64 Windows).
 @repr(C) @derive(Copy)
 pub struct Win32FindDataW {
@@ -179,6 +234,29 @@ pub shareable extern service Msi {
 
 pub shareable extern service Secur32 {
     fn get_user_name_ex_w(fmt: i32, @ptr mut name: [u16], mut size: u32) -> i32 = "GetUserNameExW"
+}
+
+pub shareable extern service Kernel32Geo {
+    fn get_user_geo_id(geo_class: u32) -> i32 = "GetUserGeoID"
+    fn get_geo_info_w(location: i32, geo_type: u32, @ptr mut data: [u16], data_len: i32, lang_id: u16) -> i32 = "GetGeoInfoW"
+    fn get_time_zone_information(mut info: TimeZoneInfo) -> u32 = "GetTimeZoneInformation"
+    fn get_dynamic_time_zone_information(mut info: DynamicTimeZoneInfo) -> u32 = "GetDynamicTimeZoneInformation"
+    fn get_module_file_name_w(hmodule: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+}
+
+pub shareable extern service FileDialogCall {
+    // IModalWindow::Show (slot 3)
+    @indirect fn dialog_show(fp: u64, obj: u64, owner: u64) -> i32
+    // IFileDialog::SetFileTypes (slot 4)
+    @indirect fn dialog_set_file_types(fp: u64, obj: u64, count: u32, filter: FileDialogFilter) -> i32
+    // IFileDialog::SetOptions (slot 9)
+    @indirect fn dialog_set_options(fp: u64, obj: u64, options: u32) -> i32
+    // IFileDialog::GetOptions (slot 10)
+    @indirect fn dialog_get_options(fp: u64, obj: u64, mut options: u32) -> i32
+    // IFileDialog::SetTitle (slot 17)
+    @indirect fn dialog_set_title(fp: u64, obj: u64, @ptr title: [u16]) -> i32
+    // IFileDialog::GetResult (slot 20)
+    @indirect fn dialog_get_result(fp: u64, obj: u64, mut item: u64) -> i32
 }
 
 pub shareable extern service ComShellCall {
@@ -665,6 +743,112 @@ pub fn user_display_name() -> str needs { Secur32 } {
     }
 }
 
+/// Two-letter ISO country code of the user's Windows region, such as "CZ", or "".
+pub fn user_geo_country() -> str needs { Kernel32Geo } {
+    let buf = Vec.filled(8u64, 0u16)
+    let geo = Kernel32Geo.get_user_geo_id(GEOCLASS_NATION)
+    if Kernel32Geo.get_geo_info_w(geo, GEO_ISO2, mut buf, 8i32, 0u16) <= 0i32 { return "" }
+    let code = from_utf16(buf)
+    // Regions that are not a country can have a numeric code, such as "001" for World.
+    if is_country_code(code) { code } else { "" }
+}
+
+priv fn is_country_code(code: str) -> bool {
+    code.len() == 2u64
+        && code.byte(0) >= 'A' && code.byte(0) <= 'Z'
+        && code.byte(1) >= 'A' && code.byte(1) <= 'Z'
+}
+
+/// Windows name of the local time zone, such as "Central Europe Standard Time", or "".
+/// `StandardName` is translated on a non-English Windows, so the registry key name comes first
+/// and `StandardName` is only the fallback.
+pub fn local_tz_name() -> str needs { Kernel32Geo } {
+    let full = DynamicTimeZoneInfo {}
+    if Kernel32Geo.get_dynamic_time_zone_information(mut full) != TIME_ZONE_ID_INVALID {
+        let key = from_utf16(full.key_name)
+        if !key.is_empty() { return key }
+    }
+    let info = TimeZoneInfo {}
+    if Kernel32Geo.get_time_zone_information(mut info) == TIME_ZONE_ID_INVALID { return "" }
+    from_utf16(info.standard_name)
+}
+
+/// Directory that holds the running executable, without a trailing separator except for a drive root.
+pub fn exe_dir() -> Option<str> needs { Kernel32Geo } {
+    let buf = Vec.filled(32768u64, 0u16)
+    let n = Kernel32Geo.get_module_file_name_w(0u64, mut buf, 32768u32)
+    // A full buffer means the path was cut short.
+    if n == 0u32 || n >= 32768u32 { return .None }
+    exe_parent_dir(from_utf16(buf))
+}
+
+priv fn exe_parent_dir(path: str) -> Option<str> {
+    let cut = std.text.rfind(path, "\\") catch { NotFound => return .None }
+    if cut == 0u64 { return .None }
+    let end = if cut == 2u64 && path.byte(1) == ':' { 3u64 } else { cut }
+    .Some(path[0..end].clone())
+}
+
+/// Ask for a picture file. `.None` when cancelled or when the dialog fails.
+pub fn pick_image_file(owner_hwnd: u64) -> Option<str> needs {
+    Ole32, ComCall, ComShellCall, FileDialogCall, Kernel32Mem, Kernel32Fs, std.Unsafe
+} {
+    run_open_dialog(owner_hwnd, "Choose a tile background", FOS_FILEMUSTEXIST, "Pictures", "*.png;*.jpg;*.jpeg;*.webp;*.bmp")
+}
+
+/// Ask for a local folder. `.None` when cancelled or when the dialog fails.
+pub fn pick_folder(owner_hwnd: u64) -> Option<str> needs {
+    Ole32, ComCall, ComShellCall, FileDialogCall, Kernel32Mem, Kernel32Fs, std.Unsafe
+} {
+    run_open_dialog(owner_hwnd, "Choose a local folder for the Photos tile", FOS_PICKFOLDERS, "", "")
+}
+
+/// Show an `IFileOpenDialog` and return the chosen filesystem path. Blocks until it closes.
+/// An empty `filter_spec` sets no file filter.
+priv fn run_open_dialog(owner: u64, title: str, extra: u32, filter_name: str, filter_spec: str) -> Option<str> needs {
+    Ole32, ComCall, ComShellCall, FileDialogCall, Kernel32Mem, Kernel32Fs, std.Unsafe
+} {
+    // A thread already in another apartment refuses this; its own COM setup then serves the dialog.
+    let com = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    defer {
+        if com >= 0i32 { Ole32.co_uninitialize() }
+    }
+    let dialog: u64 = 0u64
+    if Ole32.co_create_instance(CLSID_FILE_OPEN_DIALOG, 0u64, CLSCTX_INPROC_SERVER, IID_IFILE_OPEN_DIALOG, mut dialog) < 0i32 || dialog == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(dialog) }
+    let options: u32 = 0u32
+    if FileDialogCall.dialog_get_options(vtable_slot(dialog, 10u64), dialog, mut options) < 0i32 { return .None }
+    let wanted = options | extra | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR | FOS_NODEREFERENCELINKS
+    if FileDialogCall.dialog_set_options(vtable_slot(dialog, 9u64), dialog, wanted) < 0i32 { return .None }
+    // The filter struct holds raw pointers, so its strings need memory Blood does not free early.
+    let name_ptr = if filter_spec.is_empty() { 0u64 } else { mt_alloc_utf16(filter_name) }
+    let spec_ptr = if filter_spec.is_empty() { 0u64 } else { mt_alloc_utf16(filter_spec) }
+    defer {
+        if name_ptr != 0u64 { let _ = Kernel32Mem.local_free(name_ptr) }
+        if spec_ptr != 0u64 { let _ = Kernel32Mem.local_free(spec_ptr) }
+    }
+    if !filter_spec.is_empty() {
+        if name_ptr == 0u64 || spec_ptr == 0u64 { return .None }
+        let filter = FileDialogFilter { name: name_ptr, spec: spec_ptr }
+        if FileDialogCall.dialog_set_file_types(vtable_slot(dialog, 4u64), dialog, 1u32, filter) < 0i32 { return .None }
+    }
+    if FileDialogCall.dialog_set_title(vtable_slot(dialog, 17u64), dialog, to_utf16(title)) < 0i32 { return .None }
+    // Cancel is HRESULT_FROM_WIN32(ERROR_CANCELLED), a failure code like any other here.
+    if FileDialogCall.dialog_show(vtable_slot(dialog, 3u64), dialog, owner) < 0i32 { return .None }
+    let item: u64 = 0u64
+    if FileDialogCall.dialog_get_result(vtable_slot(dialog, 20u64), dialog, mut item) < 0i32 || item == 0u64 { return .None }
+    defer { let _ = com_release(item) }
+    let raw: u64 = 0u64
+    if ComShellCall.item_display_name(vtable_slot(item, 5u64), item, SIGDN_FILESYSPATH, mut raw) < 0i32 || raw == 0u64 {
+        return .None
+    }
+    let path = read_pwstr(raw)
+    Ole32.co_task_mem_free(raw)
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
 test "live catalog enumeration finds YT-DLP GUI and passive watcher opens cleanly" {
     provide { std.Unsafe } {
         provide { Kernel32, Kernel32Fs, Shell32, Ole32, Advapi32, ComCall, ComShellCall, Msi, Secur32 } {
@@ -710,6 +894,41 @@ test "catalog watcher returns from an infinite wait once its stop event is signa
             assert signal_stop_event(stop)
             close_stop_event(stop)
             assert !signal_stop_event(0u64)
+        }
+    }
+}
+
+test "time zone and file dialog layouts match the C headers" {
+    assert std.mem.size_of<TimeZoneInfo>() == 172u64
+    assert std.mem.size_of<DynamicTimeZoneInfo>() == 432u64
+    assert std.mem.size_of<FileDialogFilter>() == 16u64
+}
+
+test "user region is a country code or empty" {
+    assert is_country_code("CZ")
+    assert !is_country_code("001") && !is_country_code("cz") && !is_country_code("")
+    provide { Kernel32Geo } {
+        let country = user_geo_country()
+        assert country.is_empty() || is_country_code(country)
+    }
+}
+
+test "local time zone has a name" {
+    provide { Kernel32Geo } {
+        assert !local_tz_name().is_empty()
+    }
+}
+
+test "executable directory is an existing absolute path" {
+    assert exe_parent_dir("C:\\Apps\\Sill\\sill.exe") == .Some("C:\\Apps\\Sill")
+    assert exe_parent_dir("C:\\sill.exe") == .Some("C:\\")
+    assert exe_parent_dir("sill.exe").is_none()
+    provide { Kernel32Geo, Kernel32 } {
+        let dir = exe_dir()
+        assert dir.is_some()
+        if dir is .Some(d) {
+            let attrs = Kernel32.get_file_attributes_w(to_utf16(d))
+            assert attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32
         }
     }
 }

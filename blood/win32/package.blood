@@ -12,6 +12,7 @@ Package {
                 "gdi32"
                 "shell32"
                 "ole32"
+                "runtimeobject"
                 "oleaut32"
                 "uuid"
                 "advapi32"

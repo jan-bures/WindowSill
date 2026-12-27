@@ -6,6 +6,16 @@ namespace windowsill
 // inline rename, and drag insertion highlights.
 
 pub const TILE_RADIUS: f32 = 7.0
+// Fixed block heights, so `board_height` knows the board's size without measuring it.
+pub const BOARD_PAD: f32 = 14.0
+pub const BOARD_EMPTY_H: f32 = 120.0
+pub const BOARD_INSERT_H: f32 = 3.0
+pub const BOARD_FIELD_H: f32 = 34.0
+pub const TRAY_PAD: f32 = 12.0
+pub const TRAY_GAP: f32 = 10.0
+pub const TRAY_EMPTY_H: f32 = 20.0
+/// How far from a tile's center, as a share of its size, a drop still combines with it.
+pub const TILE_COMBINE: f32 = 0.28
 pub const BADGE_BG: u32 = 0x263E60u32
 pub const WEEKDAY_NAMES: [str; 7] = [
     "Sunday",
@@ -198,6 +208,14 @@ pub fn tile_drag_highlight(editor: EditorState, id: str) -> bool {
     }
 }
 
+/// Whether dropping now would combine the dragged tile with tile `id`.
+pub fn tile_folder_target(editor: EditorState, id: str) -> bool {
+    match editor.drag.clone() {
+        .Some(d) => d.id != id && opt_str_eq(d.hover.clone(), id)
+        .None => false
+    }
+}
+
 pub fn drag_insert_in_row(editor: EditorState, row: [u64]) -> bool {
     match editor.drag.clone() {
         .Some(d) => match d.insert {
@@ -223,6 +241,131 @@ pub fn weather_temp(app_color: u32) -> u32 {
     18u32 + (app_color % 12u32)
 }
 
+// Board geometry ------------------------------------------------------------
+
+priv fn group_renaming(editor: EditorState, g: core.TileGroup) -> bool {
+    editor.renaming && opt_str_eq(editor.editing_group, g.id)
+}
+
+priv fn group_header_height(editor: EditorState, g: core.TileGroup) -> f32 {
+    if group_renaming(editor, g) { BOARD_FIELD_H } else { GROUP_HEADER }
+}
+
+/// The open folder when it belongs to `g`.
+priv fn open_folder_in(editor: EditorState, g: core.TileGroup) -> Option<core.FolderTile> {
+    for ii in 0..g.items.len() {
+        match g.items[ii].clone() {
+            .Folder(f) => if opt_str_eq(editor.open, f.layout.instance_id) { return .Some(f) }
+            .App(_) => {}
+        }
+    }
+    .None
+}
+
+pub fn folder_tray_height(folder: core.FolderTile, cols: u16) -> f32 {
+    let h: f32 = 2.0 * TRAY_PAD + BOARD_FIELD_H
+    let rows = pack_app_rows(folder.children.clone(), cols)
+    if rows.is_empty() { return h + TRAY_GAP + TRAY_EMPTY_H }
+    for ri in 0..rows.len() {
+        let row_h: f32 = 0.0
+        for k in 0..rows[ri].len() {
+            row_h = std.f32.max(row_h, folder.children[rows[ri][k]].layout.size.pixels().1)
+        }
+        h += TRAY_GAP + row_h
+    }
+    h
+}
+
+/// Where `draw_tile_board` puts each top-level tile, in board points, and the board's height.
+pub fn tile_board_layout(board: core.BoardState, editor: EditorState) -> (Vec<EditorFocusRect>, f32) {
+    let rects: Vec<EditorFocusRect> = []
+    let y: f32 = BOARD_PAD
+    for gi in 0..board.groups.len() {
+        let g = board.groups[gi].clone()
+        if gi > 0u64 { y += GROUP_GAP }
+        let top = y
+        if show_group_header(editor, g) { y += group_header_height(editor, g) + core.GAP }
+        let rows = pack_item_rows(g.items.clone(), board.columns)
+        for ri in 0..rows.len() {
+            if drag_insert_in_row(editor, rows[ri].view_of()) { y += BOARD_INSERT_H + core.GAP }
+            let x: f32 = BOARD_PAD
+            let row_h: f32 = 0.0
+            for k in 0..rows[ri].len() {
+                let p = g.items[rows[ri][k]].layout_ref().to_owned()
+                let (w, h) = p.size.pixels()
+                rects.push(EditorFocusRect { id: p.instance_id.clone(), x: x, y: y, w: w, h: h })
+                x += w + core.GAP
+                row_h = std.f32.max(row_h, h)
+            }
+            y += row_h + core.GAP
+        }
+        if open_folder_in(editor, g) is .Some(f) { y += folder_tray_height(f, board.columns) + core.GAP }
+        // The gap follows every block but the last.
+        if y > top { y -= core.GAP }
+    }
+    if board.groups.is_empty() { y += BOARD_EMPTY_H }
+    (move rects, y + BOARD_PAD)
+}
+
+/// The full height of the tile board. A scroll view needs it: `.Fill` there has no height to fill.
+pub fn board_height(board: core.BoardState, editor: EditorState) -> f32 {
+    let (rects, h) = tile_board_layout(board, editor)
+    let _ = rects
+    h
+}
+
+// Drag onto a tile ----------------------------------------------------------
+
+/// The board's tiles while a top-level app is dragged, else nothing: only such an app can make
+/// or join a folder.
+pub fn tile_drop_targets(board: core.BoardState, editor: EditorState) -> Vec<EditorFocusRect> {
+    let .Some(d) = editor.drag.clone() else { return [] }
+    if board.root(d.id).is_none() || board.folder(d.id).is_some() { return [] }
+    let (rects, h) = tile_board_layout(board, editor)
+    let _ = h
+    rects
+}
+
+/// The tile a drop would combine with. (`dx`, `dy`) is the pointer from the corner of the
+/// dragged tile `id`; only the middle of another tile counts, and never the open folder.
+pub fn tile_hover_target(targets: [EditorFocusRect], open: Option<str>, id: str, dx: f32, dy: f32) -> Option<str> {
+    for i in 0..targets.len() {
+        if targets[i].id != id { continue }
+        let x = targets[i].x + dx
+        let y = targets[i].y + dy
+        for k in 0..targets.len() {
+            let r = targets[k].clone()
+            if r.id == id || opt_str_eq(open, r.id) { continue }
+            let fx = (x - r.x) / r.w - 0.5
+            let fy = (y - r.y) / r.h - 0.5
+            if fx.abs() < TILE_COMBINE && fy.abs() < TILE_COMBINE { return .Some(r.id.clone()) }
+        }
+    }
+    .None
+}
+
+/// The message for one step of dragging tile `id`. The pointer stays captured by that tile, so
+/// it reports the tile it is over: `HoverTile` on entering one, and its own ID on leaving.
+pub fn tile_drag_msg(editor: EditorState, targets: [EditorFocusRect], id: str, d: ui.DragEvent) -> Option<TilesMsg> {
+    match d.kind {
+        .Start => return .Some(TilesMsg.DragStart(id.clone(), d.x, d.y))
+        .End => return .Some(TilesMsg.DragEnd)
+        .Cancel => return .Some(TilesMsg.DragCancel)
+        .Move => {}
+    }
+    let held: Option<str> = match editor.drag.clone() {
+        .Some(drag) => drag.hover.clone()
+        .None => .None
+    }
+    let over = tile_hover_target(targets, editor.open, id, d.x - d.rect.x, d.y - d.rect.y)
+    if over is .Some(target) {
+        if !opt_str_eq(held, target) { return .Some(TilesMsg.HoverTile(target.clone())) }
+    } else if held.is_some() && !opt_str_eq(held, id) {
+        return .Some(TilesMsg.HoverTile(id.clone()))
+    }
+    .Some(TilesMsg.DragMove(d.x, d.y))
+}
+
 // Public entry points -------------------------------------------------------
 
 pub fn draw_tile_board(
@@ -237,16 +380,18 @@ pub fn draw_tile_board(
 ) {
     let board_st = v.style(ui.Style {
         bg: .Some(pal.bg),
-        pad: ui.Insets.all(14.0),
+        pad: ui.Insets.all(BOARD_PAD),
     })
-    v.col("tile-board", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: board_st }) { mut v =>
+    let height = board_height(board, editor)
+    let targets = tile_drop_targets(board, editor)
+    v.col("tile-board", ui.Box { w: .Fill, h: .Fixed(height), gap: GROUP_GAP, style: board_st }) { mut v =>
         for gi in 0..board.groups.len() {
             let g = board.groups[gi].clone()
-            draw_group(mut v, pal, board, g, gi, apps, images, editor, attention, now_ns)
+            draw_group(mut v, pal, board, g, gi, apps, images, editor, attention, now_ns, targets.view_of())
         }
         if board.groups.is_empty() {
             let empty_st = tile_text_style(mut v, pal.muted, 13.0, ui.FACE_REGULAR)
-            v.col("tiles-empty", ui.Box { w: .Fill, h: .Fixed(120.0), align: .Center, justify: .Center }) { mut v =>
+            v.col("tiles-empty", ui.Box { w: .Fill, h: .Fixed(BOARD_EMPTY_H), align: .Center, justify: .Center }) { mut v =>
                 v.text("empty-text", "No pinned tiles yet. Right-click an app to pin it to Start.", empty_st)
             }
         }
@@ -277,6 +422,7 @@ priv fn draw_group(
     editor: EditorState,
     attention: core.AttentionFeed,
     now_ns: u64,
+    targets: [EditorFocusRect],
 ) {
     v.col_at("tile-group", gi, ui.Box { w: .Fill, h: .Hug, gap: core.GAP }) { mut v =>
         if show_group_header(editor.clone(), g.clone()) {
@@ -287,40 +433,25 @@ priv fn draw_group(
             let row = rows[ri].clone()
             if drag_insert_in_row(editor.clone(), row.view_of()) {
                 let bar_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 1.5 })
-                v.rect("drag-insert-bar", ui.Box { w: .Fill, h: .Fixed(3.0), style: bar_st })
+                v.rect("drag-insert-bar", ui.Box { w: .Fill, h: .Fixed(BOARD_INSERT_H), style: bar_st })
             }
             v.row_at("tile-row", ri, ui.Box { w: .Fill, h: .Hug, gap: core.GAP, align: .Start }) { mut v =>
                 for k in 0..row.len() {
                     let ii = row[k]
                     let item = g.items[ii].clone()
-                    draw_board_item(mut v, pal, board, item, apps, images, editor.clone(), attention, now_ns)
+                    draw_board_item(mut v, pal, board, item, apps, images, editor.clone(), attention, now_ns, targets)
                 }
             }
         }
         // Expanded inline folder tray.
-        match editor.open.clone() {
-            .Some(open_id) => {
-                let in_group = false
-                for ii in 0..g.items.len() {
-                    match g.items[ii].clone() {
-                        .Folder(f) => if f.layout.instance_id == open_id { in_group = true }
-                        .App(_) => {}
-                    }
-                }
-                if in_group {
-                    match folder_of(board, open_id) {
-                        .Some(f) => draw_folder_tray(mut v, pal, board, f, apps, images, editor.clone(), attention, now_ns)
-                        .None => {}
-                    }
-                }
-            }
-            .None => {}
+        if open_folder_in(editor, g) is .Some(f) {
+            draw_folder_tray(mut v, pal, board, f, apps, images, editor.clone(), attention, now_ns, targets)
         }
     }
 }
 
 priv fn draw_group_header(mut v: ui.View<TilesMsg>, pal: Palette, g: core.TileGroup, gi: u64, editor: EditorState) {
-    let editing_here = opt_str_eq(editor.editing_group.clone(), g.id) && editor.renaming
+    let editing_here = group_renaming(editor, g)
     let title_st = tile_text_style(mut v, pal.muted, 12.0, ui.FACE_SEMIBOLD)
     let link_st = v.style(ui.Style {
         bg: .Some(pal.surface_alt),
@@ -331,7 +462,7 @@ priv fn draw_group_header(mut v: ui.View<TilesMsg>, pal: Palette, g: core.TileGr
         color: .Some(pal.fg),
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
     })
-    v.row_at("group-header", gi, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+    v.row_at("group-header", gi, ui.Box { w: .Fill, h: .Fixed(group_header_height(editor, g)), gap: 8.0, align: .Center }) { mut v =>
         if editing_here {
             v.field(
                 "group-rename-field",
@@ -366,10 +497,11 @@ priv fn draw_board_item(
     editor: EditorState,
     attention: core.AttentionFeed,
     now_ns: u64,
+    targets: [EditorFocusRect],
 ) {
     match item {
-        .App(tile) => draw_app_tile(mut v, pal, tile, apps, images, editor, attention, now_ns)
-        .Folder(folder) => draw_folder_tile(mut v, pal, folder, apps, images, editor, attention, now_ns)
+        .App(tile) => draw_app_tile(mut v, pal, tile, apps, images, editor, attention, now_ns, targets)
+        .Folder(folder) => draw_folder_tile(mut v, pal, folder, apps, images, editor, attention, now_ns, targets)
     }
     let _ = board
 }
@@ -401,6 +533,7 @@ priv fn draw_app_tile(
     editor: EditorState,
     attention: core.AttentionFeed,
     now_ns: u64,
+    targets: [EditorFocusRect],
 ) {
     let id = tile.layout.instance_id.clone()
     let size = tile.layout.size
@@ -491,19 +624,25 @@ priv fn draw_app_tile(
                 }
             }
         }
+        if tile_folder_target(editor, id) { draw_folder_drop_ring(mut v, pal) }
     }
     let click_msg = if editor.editing { TilesMsg.Select(id.clone()) } else { TilesMsg.Activate(id.clone()) }
     v.on_click(move click_msg)
     let drag_id = id.clone()
-    v.on_drag({ d =>
-        match d.kind {
-            .Start => .Some(TilesMsg.DragStart(drag_id.clone(), d.x, d.y))
-            .Move => .Some(TilesMsg.DragMove(d.x, d.y))
-            .End => .Some(TilesMsg.DragEnd)
-            .Cancel => .Some(TilesMsg.DragCancel)
-        }
-    })
+    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d) })
     tiles_on_menu(mut v, id)
+}
+
+/// The ring over a tile that will become, or already is, the folder a drop goes into.
+priv fn draw_folder_drop_ring(mut v: ui.View<TilesMsg>, pal: Palette) {
+    let ring_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(pal.accent, 0.22)),
+        border: .Some(pal.accent),
+        border_w: 4.0,
+        radius: TILE_RADIUS,
+    })
+    v.rect("folder-drop-ring", ui.Box { w: .Fill, h: .Fill, style: ring_st })
+    v.decorative()
 }
 
 /// Sends `ContextMenu` for a secondary press on the tile just closed, at the pointer.
@@ -741,6 +880,7 @@ priv fn draw_folder_tile(
     editor: EditorState,
     attention: core.AttentionFeed,
     now_ns: u64,
+    targets: [EditorFocusRect],
 ) {
     let id = folder.layout.instance_id.clone()
     let size = folder.layout.size
@@ -795,18 +935,12 @@ priv fn draw_folder_tile(
                 }
             }
         }
+        if tile_folder_target(editor, id) { draw_folder_drop_ring(mut v, pal) }
     }
     let click_msg = if editor.editing { TilesMsg.Select(id.clone()) } else { TilesMsg.Activate(id.clone()) }
     v.on_click(move click_msg)
     let drag_id = id.clone()
-    v.on_drag({ d =>
-        match d.kind {
-            .Start => .Some(TilesMsg.DragStart(drag_id.clone(), d.x, d.y))
-            .Move => .Some(TilesMsg.DragMove(d.x, d.y))
-            .End => .Some(TilesMsg.DragEnd)
-            .Cancel => .Some(TilesMsg.DragCancel)
-        }
-    })
+    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d) })
     tiles_on_menu(mut v, id)
     let _ = h
 }
@@ -894,6 +1028,7 @@ priv fn draw_folder_tray(
     editor: EditorState,
     attention: core.AttentionFeed,
     now_ns: u64,
+    targets: [EditorFocusRect],
 ) {
     let fid = folder.layout.instance_id.clone()
     let tray_st = v.style(ui.Style {
@@ -901,7 +1036,7 @@ priv fn draw_folder_tray(
         border: .Some(pal.border),
         border_w: 1.0,
         radius: 10.0,
-        pad: ui.Insets.all(12.0),
+        pad: ui.Insets.all(TRAY_PAD),
         shadow_blur: 8.0,
         shadow_dy: 2.0,
         shadow_alpha: 0.10,
@@ -919,8 +1054,8 @@ priv fn draw_folder_tray(
         color: .Some(pal.fg),
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
     })
-    v.col("folder-tray-$fid", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: tray_st }) { mut v =>
-        v.row("tray-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+    v.col("folder-tray-$fid", ui.Box { w: .Fill, h: .Fixed(folder_tray_height(folder, board.columns)), gap: TRAY_GAP, style: tray_st }) { mut v =>
+        v.row("tray-head", ui.Box { w: .Fill, h: .Fixed(BOARD_FIELD_H), gap: 8.0, align: .Center }) { mut v =>
             if editor.renaming && opt_str_eq(editor.open.clone(), fid.clone()) {
                 v.field(
                     "rename-field",
@@ -941,14 +1076,14 @@ priv fn draw_folder_tray(
         }
         let rows = pack_app_rows(folder.children.clone(), board.columns)
         if rows.len() == 0u64 {
-            v.text("tray-empty", "This folder is empty.", sub_st)
+            v.text_box("tray-empty", "This folder is empty.", .Fill, .Fixed(TRAY_EMPTY_H), sub_st)
         }
         for ri in 0..rows.len() {
             let row = rows[ri].clone()
             v.row_at("tray-row", ri, ui.Box { w: .Fill, h: .Hug, gap: core.GAP, align: .Start }) { mut v =>
                 for k in 0..row.len() {
                     let child = folder.children[row[k]].clone()
-                    draw_app_tile(mut v, pal, child, apps, images, editor.clone(), attention, now_ns)
+                    draw_app_tile(mut v, pal, child, apps, images, editor.clone(), attention, now_ns, targets)
                 }
             }
         }
@@ -1027,4 +1162,110 @@ test "tile geometry, packing, faces and folder mark aggregation" {
     let (tf, ti) = tile_style_fill(tile.clone(), 0x136197u32, core.TileStyle.IconColor, pal)
     assert tf == color_rgba(0x136197u32, 0.92)
     assert ti == color_rgb(0xFFFFFFu32)
+}
+
+test "the board height adds up its headers, rows, groups and open tray" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    assert board_height(b, e) == 2.0 * BOARD_PAD + BOARD_EMPTY_H
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let _ = b.pin("1111222233334444")
+    assert board_height(b, e) == 14.0 + 110.0 + 14.0
+    let (rects, h) = tile_board_layout(b, e)
+    assert h == board_height(b, e) && rects.len() == 3u64
+    assert rects[0].x == 14.0 && rects[0].y == 14.0
+    assert rects[1].x == 14.0 + 116.0 && rects[1].w == 110.0
+
+    // Edit mode shows the group header; renaming makes it as tall as its field.
+    e.set_editing(true)
+    assert board_height(b, e) == 138.0 + GROUP_HEADER + core.GAP
+    e.begin_rename_group(b, b.groups[0].id)
+    assert board_height(b, e) == 138.0 + BOARD_FIELD_H + core.GAP
+    e.cancel_rename()
+    e.set_editing(false)
+
+    // Four columns fit two Medium tiles, so the third wraps to a second row.
+    b.columns = 4u16
+    assert board_height(b, e) == 138.0 + 116.0
+    b.columns = 12u16
+
+    assert b.new_group("a-1111222233334444", 1u64).is_some()
+    assert board_height(b, e) == 138.0 + GROUP_GAP + 110.0
+
+    let fid = b.create_folder("a-0123456789abcdef", "a-fedcba9876543210") ?? ""
+    let closed = board_height(b, e)
+    e.open_folder(b, fid)
+    let tray = 2.0 * TRAY_PAD + BOARD_FIELD_H + TRAY_GAP + 110.0
+    assert board_height(b, e) == closed + core.GAP + tray
+}
+
+// A drag step of a Medium tile whose corner is at (200, 300) in the window.
+priv fn tile_test_move(x: f32, y: f32) -> ui.DragEvent {
+    ui.DragEvent {
+        kind: .Move,
+        x: x,
+        y: y,
+        start_x: 210.0,
+        start_y: 310.0,
+        dx: x - 210.0,
+        dy: y - 310.0,
+        rect: ui.Rect { x: 200.0, y: 300.0, w: 110.0, h: 110.0 },
+    }
+}
+
+test "dragging a tile onto another marks it and the drop makes a folder" {
+    let apps: Vec<core.App> = []
+    let e = EditorState {}
+    let b = core.BoardState {}
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let id = "a-0123456789abcdef"
+    let other = "a-fedcba9876543210"
+    assert tile_drop_targets(b, e).is_empty()
+    e.drag = .Some(TileDrag.new(id, true))
+    let targets = tile_drop_targets(b, e)
+    assert targets.len() == 2u64
+
+    // The neighbor's middle is one STEP pair to the right; its edge does not count.
+    let middle = tile_test_move(371.0, 355.0)
+    assert tile_drag_msg(e, targets.view_of(), id, tile_test_move(320.0, 355.0)) is .Some(.DragMove(_, _))
+    let enter = tile_drag_msg(e, targets.view_of(), id, middle)
+    assert enter is .Some(.HoverTile(t)) && t == other
+    let _ = e.execute(mut b, apps.view_of(), EditorCmd.HoverTile(other.clone()))
+    assert tile_folder_target(e, other) && !tile_folder_target(e, id)
+    assert tile_drag_msg(e, targets.view_of(), id, middle) is .Some(.DragMove(_, _))
+
+    // Leaving reports the dragged tile itself, which clears the mark.
+    let leave = tile_drag_msg(e, targets.view_of(), id, tile_test_move(320.0, 355.0))
+    assert leave is .Some(.HoverTile(t)) && t == id
+    let _ = e.execute(mut b, apps.view_of(), EditorCmd.HoverTile(id.clone()))
+    assert !tile_folder_target(e, other)
+    assert e.history.is_empty()
+
+    let _ = e.execute(mut b, apps.view_of(), EditorCmd.HoverTile(other.clone()))
+    let made = e.execute(mut b, apps.view_of(), EditorCmd.CreateFolder(id.clone(), other.clone()))
+    assert e.history.len() == 1u64
+    assert root_ids(made).len() == 1u64
+    let f = made.folder(root_ids(made)[0])
+    assert f is .Some(v) && v.children.len() == 2u64
+}
+
+test "folders and the open folder's own tile are not combined" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let _ = b.pin("1111222233334444")
+    let fid = b.create_folder("a-0123456789abcdef", "a-fedcba9876543210") ?? ""
+    e.drag = .Some(TileDrag.new(fid, true))
+    assert tile_drop_targets(b, e).is_empty()
+
+    let id = "a-1111222233334444"
+    e.drag = .Some(TileDrag.new(id, true))
+    let targets = tile_drop_targets(b, e)
+    let own: u64 = if targets[0].id == id { 0u64 } else { 1u64 }
+    let dx = targets[1u64 - own].x - targets[own].x + 55.0
+    assert opt_str_eq(tile_hover_target(targets.view_of(), .None, id, dx, 55.0), fid)
+    assert tile_hover_target(targets.view_of(), .Some(fid), id, dx, 55.0).is_none()
 }

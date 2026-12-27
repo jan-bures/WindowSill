@@ -6,10 +6,12 @@ namespace windowsill
 // Every worker is a dedicated OS thread that sleeps in the kernel until it has something to do:
 //
 //   catalog   Start Menu and AppModel change notifications, icons, disk cache
-//   system    taskbar windows, volume, network, battery, brightness, tray settings, jump lists
-//   local     To Do and Photos tiles, and the phone card
+//   system    taskbar windows, volume, network, battery, brightness, tray icons, notifications
+//             and jump lists
+//   local     media, To Do and Photos tiles, and the phone card
 //   remote    Weather, Mail and Calendar tiles
-//   usage     profile name, the command index, then AI usage every five minutes
+//   usage     profile name, the command index, then AI usage every five minutes, and account
+//             sign-ins, which wait for a browser
 //   launch    activations, so that a slow shell call never blocks a frame
 //   search    file queries (coalesced) and the Start layout export
 //
@@ -27,15 +29,21 @@ priv const WK_IDLE_NS: u64 = 3_600_000_000_000u64
 priv const WK_WINDOWS_NS: u64 = 1_000_000_000u64
 priv const WK_CONTROLS_NS: u64 = 5_000_000_000u64
 priv const WK_QUERY_NS: u64 = 180_000_000u64
-priv const WK_STOP_NS: u64 = 1_500_000_000u64
 priv const WK_ICON_BATCH: u64 = 48u64
 priv const WK_BELOW_NORMAL: i32 = -1i32
 priv const WK_CATALOG_DEBOUNCE_MS: u32 = 600u32
 priv const WK_CATALOG_MAX_MS: u32 = 2500u32
+/// A healthy source without news confirms its tile this often. Tiles expire after 40 seconds.
 priv const WK_PHOTO_BEAT_NS: u64 = 20_000_000_000u64
+priv const WK_MEDIA_NS: u64 = 1_000_000_000u64
+/// Sources that are due together share one reading of the media sessions.
+priv const WK_MEDIA_SHARE_NS: u64 = 500_000_000u64
+priv const WK_ART_SIDE: u32 = 256u32
+priv const WK_TRAY_NS: u64 = 5_000_000_000u64
+priv const WK_NOTICES_NS: u64 = 1_000_000_000u64
+priv const WK_NOTICES_RETRY_NS: u64 = 10_000_000_000u64
+priv const WK_FILE_HITS: u32 = 25u32
 
-/// `E_NOTIMPL`: the Windows Search query has no Blood port yet.
-pub const WORKER_SEARCH_MISSING: i32 = -2147467263i32
 /// `ERROR_SERVICE_NOT_ACTIVE`: Windows Search is turned off.
 pub const WORKER_SEARCH_STOPPED: i32 = -2147023834i32
 
@@ -55,13 +63,6 @@ pub struct WorkerIcon {
 pub struct WorkerFile {
     pub path: str = ""
     pub folder: bool = false
-}
-
-@derive(Copy, Eq)
-pub enum WorkerSource {
-    Media
-    Notices
-    TrayItems
 }
 
 pub enum WorkerEvent {
@@ -87,15 +88,13 @@ pub enum WorkerEvent {
     Windows(Vec<win32.LiveWindow>)
     Controls(core.BarControls)
     Brightness(Option<u8>)
-    /// Tray settings from the registry. They name and promote tray items; they do not list them.
-    Tray(Vec<core.TrayMeta>)
+    /// Every notification icon. `icons` has the pixels for each `TrayItem.icon_id` in `items`.
+    TrayItems { items: Vec<core.TrayItem>, icons: Vec<(u64, core.Icon)> }
     JumpList { key: str, items: Vec<win32.JumpItem> }
-    /// Not sent yet: `win32` has no media session (GSMTC) reader.
-    Media(Option<core.MediaSession>)
-    /// Not sent yet: `win32` has no notification listener.
+    /// The toasts in Action Center, without those the user dismissed here.
     Notices(Vec<core.Notice>)
-    /// The host asked for a source that has no Windows reader yet.
-    Unavailable(WorkerSource)
+    /// Answers `SignIn` and `SetPhotoFolder`. When `ok`, start the tile's source again.
+    SourceReady { binding: core.AdapterBinding, ok: bool, note: str }
     /// Pass to `core.LiveTiles.apply`.
     Tile { binding: core.AdapterBinding, generation: u64, update: core.TileUpdate }
     /// Pass to `core.AiUsage.apply`.
@@ -143,6 +142,9 @@ pub enum WorkerCmd {
     StartTile(WorkerTile)
     StopTile(core.AdapterBinding)
     TileAction { binding: core.AdapterBinding, action: core.TileAction, checked_ns: u64 }
+    /// Sign in to the account of a Mail, Calendar or Spotify tile in the browser.
+    SignIn(core.AdapterBinding)
+    SetPhotoFolder { binding: core.AdapterBinding, root: str }
     WatchPhone(bool)
     RefreshPhone
     WatchUsage(bool)
@@ -175,8 +177,9 @@ pub fn worker_lane(cmd: WorkerCmd) -> WorkerLane {
         .StartTile(t) => wk_tile_lane(t.binding)
         .StopTile(binding) => wk_tile_lane(binding)
         .TileAction { binding, .. } => wk_tile_lane(binding)
-        .WatchPhone(_) | .RefreshPhone => WorkerLane.Local
-        .WatchUsage(_) | .RefreshUsage => WorkerLane.Usage
+        .WatchPhone(_) | .RefreshPhone | .SetPhotoFolder { .. } => WorkerLane.Local
+        // A sign-in can wait three minutes for the browser. Only AI usage can spare that long.
+        .WatchUsage(_) | .RefreshUsage | .SignIn(_) => WorkerLane.Usage
         .Launch(_) => WorkerLane.Launch
         .Query { .. } | .ExportStart => WorkerLane.Search
         _ => WorkerLane.System
@@ -798,6 +801,7 @@ priv fn wk_same_windows(a: [win32.LiveWindow], b: [win32.LiveWindow]) -> bool {
         let y = b[i]
         if x.hwnd != y.hwnd || x.pid != y.pid || x.title != y.title || x.exe_path != y.exe_path { return false }
         if x.active != y.active || x.minimized != y.minimized || x.monitor != y.monitor || x.rect != y.rect { return false }
+        if x.aumid != y.aumid { return false }
     }
     true
 }
@@ -845,6 +849,8 @@ pub linear struct WkCatalogJob {
     iconless: Vec<str>
     priority: Vec<str>
     cache_dir: Option<str>
+    /// Ends `CatalogWatch.wait`. `Workers.stop` signals it; `main` closes it after the join.
+    pub stop_event: u64 = 0u64
 }
 
 // False when the host is gone and the worker must end.
@@ -883,8 +889,8 @@ pub fn worker_catalog_thread(move job: WkCatalogJob) -> u64 needs {
     win32.Msi,
     std.Unsafe,
 } {
-    let WkCatalogJob { events, hwnd, entries, iconless, priority, cache_dir } = job
-    wk_catalog_run(events, hwnd, move entries, iconless.view_of(), move priority, cache_dir)
+    let WkCatalogJob { events, hwnd, entries, iconless, priority, cache_dir, stop_event } = job
+    wk_catalog_run(events, hwnd, move entries, iconless.view_of(), move priority, cache_dir, stop_event)
     events.release()
     0u64
 }
@@ -893,18 +899,25 @@ pub fn worker_catalog_thread(move job: WkCatalogJob) -> u64 needs {
 pub fn worker_lane_thread(move job: WkJob) -> u64 needs {
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Net,
     std.sys.Process,
     std.sys.Clock,
+    std.tasks.Tasks,
     win32.Kernel32,
     win32.Kernel32Fs,
+    win32.Kernel32Geo,
     win32.Kernel32Mem,
     win32.Kernel32Sys,
     win32.Kernel32Time,
     win32.User32Win,
     win32.User32Clip,
+    win32.User32Icon,
+    win32.Gdi32,
     win32.Shell32,
     win32.Ole32,
     win32.Advapi32,
+    win32.Advapi32Cred,
+    win32.BCrypt,
     win32.Crypt32,
     win32.Secur32,
     win32.DwmEx,
@@ -919,13 +932,18 @@ pub fn worker_lane_thread(move job: WkJob) -> u64 needs {
     win32.MediaTrayApi,
     win32.MediaTrayComCall,
     win32.MediaTrayAdvapi,
+    win32.MediaTraySys,
+    win32.MediaTrayUia,
+    win32.MediaTrayWinRt,
+    win32.MediaTrayWinRtCall,
+    win32.MediaTrayOleDbCall,
     std.Unsafe,
 } {
     let WkJob { inbox, events, hwnd, lane, grants } = job
     match lane {
         .System => wk_system_loop(inbox, events, hwnd)
         .Local | .Remote => wk_live_loop(inbox, events, hwnd, grants, lane == WorkerLane.Remote)
-        .Usage => wk_usage_loop(inbox, events, hwnd)
+        .Usage => wk_usage_loop(inbox, events, hwnd, grants)
         .Launch => wk_launch_loop(inbox, events, hwnd)
         .Search => wk_search_loop(inbox, events, hwnd)
     }
@@ -952,13 +970,14 @@ priv fn wk_catalog_run(
     iconless: [str],
     move priority: Vec<str>,
     cache_dir: Option<str>,
+    stop: u64,
 ) needs {
     std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Fs, win32.User32Win, win32.Shell32, win32.Ole32,
     win32.Advapi32, win32.ComCall, win32.ComShellCall, win32.ComImageCall, win32.Gdi32, win32.Msi, std.Unsafe
 } {
     wk_background()
     // Watch before the first scan, so an app installed during startup is not missed.
-    let opened = win32.CatalogWatch.open()
+    let opened = win32.CatalogWatch.open_with_stop(stop)
     let cached: Map<str, WkCachedRow> = Map.new()
     let live = entries
     let alive = if live.is_empty() {
@@ -969,7 +988,8 @@ priv fn wk_catalog_run(
     if move opened is .Some(w) {
         let watch = w
         while alive {
-            // Sleeps in the kernel until a Start Menu folder or the package list changes.
+            // Sleeps in the kernel until a Start Menu folder or the package list changes, or until
+            // the stop event is set.
             if !watch.wait(WK_CATALOG_DEBOUNCE_MS, WK_CATALOG_MAX_MS) { break }
             alive = wk_catalog_rescan(events, hwnd, cache_dir, mut cached, mut live)
         }
@@ -1127,13 +1147,27 @@ priv struct WkSystem {
     windows_ns: u64 = 0u64
     controls_ns: u64 = 0u64
     foreground: win32.SystemInputForeground = win32.SystemInputForeground {}
+    /// The icons of the last tray event, for clicks.
+    tray: Vec<win32.WinTrayIcon> = []
+    tray_mark: str = ""
+    sent_tray: bool = false
+    tray_ns: u64 = 0u64
+    notices: Vec<core.Notice> = []
+    sent_notices: bool = false
+    notices_ns: u64 = 0u64
+    notices_db: str = ""
+    notices_stamp: Option<WkStamp> = .None
+    notices_wal: Option<WkStamp> = .None
+    /// Toasts dismissed here. Windows gives no way to remove another app's toast.
+    dismissed: Vec<u32> = []
 }
 
 priv fn wk_system_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<WorkerEvent>, hwnd: u64) needs {
-    std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.User32Win, win32.Shell32, win32.Ole32,
-    win32.Advapi32, win32.DwmEx, win32.ComCall, win32.ComShellCall, win32.SystemControlsCom, win32.SystemControlsApi,
-    win32.SystemControlsNet, win32.SystemControlsBt, win32.SystemControlsMonitor, win32.MediaTrayApi,
-    win32.MediaTrayComCall, win32.MediaTrayAdvapi, std.Unsafe
+    std.sys.Clock, std.sys.Env, std.sys.Fs, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time,
+    win32.User32Win, win32.User32Icon, win32.Gdi32, win32.Shell32, win32.Ole32, win32.Advapi32, win32.DwmEx,
+    win32.ComCall, win32.ComShellCall, win32.SystemControlsCom, win32.SystemControlsApi, win32.SystemControlsNet,
+    win32.SystemControlsBt, win32.SystemControlsMonitor, win32.MediaTrayApi, win32.MediaTrayComCall,
+    win32.MediaTrayAdvapi, win32.MediaTraySys, win32.MediaTrayUia, std.Unsafe
 } {
     let st = WkSystem {}
     loop () {
@@ -1151,7 +1185,14 @@ priv fn wk_system_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink
             if std.sys.Clock.now() >= st.controls_ns {
                 if !wk_read_controls(events, hwnd, mut st, -1i32, -1i32, .None, false) { return }
             }
-            wait = std.u64.saturating_sub(std.num.min(st.windows_ns, st.controls_ns), std.sys.Clock.now())
+            if std.sys.Clock.now() >= st.notices_ns {
+                if !wk_read_notices(events, hwnd, mut st, false) { return }
+            }
+            if std.sys.Clock.now() >= st.tray_ns {
+                if !wk_read_tray(events, hwnd, mut st) { return }
+            }
+            let first = std.num.min(std.num.min(st.windows_ns, st.controls_ns), std.num.min(st.notices_ns, st.tray_ns))
+            wait = std.u64.saturating_sub(first, std.sys.Clock.now())
         }
         let burst: Vec<WorkerCmd> = []
         let rec = inbox.recv_timeout(wait)
@@ -1192,19 +1233,131 @@ priv fn wk_read_controls(
     wk_emit(events, hwnd, WorkerEvent.Controls(move next))
 }
 
+// The notification database changed, or `force` asks for an answer without a change.
+priv fn wk_read_notices(events: std.sync.Sink<WorkerEvent>, hwnd: u64, mut st: WkSystem, force: bool) -> bool needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, win32.Kernel32Time, win32.User32Win, win32.Shell32, win32.Ole32, std.Unsafe
+} {
+    st.notices_ns = std.sys.Clock.now() + WK_NOTICES_NS
+    if st.notices_db.is_empty() { st.notices_db = win32.notifications_db_path() ?? "" }
+    let db = st.notices_db.clone()
+    // Windows writes to the log first and moves the rows into the database later.
+    let stamp = wk_file_stamp(db)
+    let wal = wk_file_stamp("${db}-wal")
+    let fresh = stamp != st.notices_stamp || wal != st.notices_wal
+    let next = st.notices.clone()
+    if stamp.is_some() && (fresh || force) {
+        if core.windows_notifications_load(db, std.sys.temp_dir(), core.store_now()) is .Some(rows) {
+            st.notices_stamp = stamp
+            st.notices_wal = wal
+            next = wk_live_notices(rows.view_of(), mut st.dismissed)
+        } else {
+            // Unreadable right now: keep the last list and try again later.
+            st.notices_ns = std.sys.Clock.now() + WK_NOTICES_RETRY_NS
+        }
+    }
+    if st.sent_notices && !force && next == st.notices { return true }
+    st.sent_notices = true
+    st.notices = next.clone()
+    wk_emit(events, hwnd, WorkerEvent.Notices(move next))
+}
+
+/// `rows` without the dismissed toasts. Forgets IDs that Windows has dropped as well.
+pub fn wk_live_notices(rows: [core.Notice], mut dismissed: Vec<u32>) -> Vec<core.Notice> {
+    let out: Vec<core.Notice> = []
+    let kept: Vec<u32> = []
+    for n in rows {
+        let hidden = false
+        if n.id is .Toast(id) {
+            if dismissed.contains(id) {
+                hidden = true
+                kept.push(id)
+            }
+        }
+        if !hidden { out.push(n.clone()) }
+    }
+    dismissed = kept
+    out
+}
+
+/// A tray icon as the bar shows it. The ID stands for the pixels, so equal art is uploaded once.
+pub fn wk_tray_item(w: win32.WinTrayIcon) -> core.TrayItem {
+    let item = core.TrayItem.new(w.tooltip, !w.overflow)
+    if w.promoted { item.os_promoted = true }
+    if !w.process_path.is_empty() { item.exe_path = .Some(w.process_path.clone()) }
+    item.runtime = if w.id.is_empty() { "${w.hwnd}:${w.uid}" } else { w.id.clone() }
+    if w.w != 0u32 && w.h != 0u32 && w.rgba.len() == w.w.to_u64() * w.h.to_u64() * 4u64 {
+        item.icon_id = std.num.max(std.hash.fnv1a(w.rgba.view_of()), 1u64)
+    }
+    item
+}
+
+/// Read Explorer's notification icons and send them when something visible changed.
+priv fn wk_read_tray(events: std.sync.Sink<WorkerEvent>, hwnd: u64, mut st: WkSystem) -> bool needs {
+    std.sys.Clock, win32.Kernel32, win32.Kernel32Sys, win32.User32Win, win32.User32Icon, win32.Gdi32, win32.Shell32,
+    win32.Ole32, win32.Advapi32, win32.ComCall, win32.SystemControlsCom, win32.SystemControlsApi,
+    win32.MediaTrayAdvapi, win32.MediaTraySys, win32.MediaTrayUia, std.Unsafe
+} {
+    let found = win32.enumerate_tray_icons()
+    let metas: Vec<core.TrayMeta> = []
+    for m in win32.read_tray_metadata() { metas.push(core.TrayMeta.new(m.path, m.tip, m.promoted)) }
+    let items: Vec<core.TrayItem> = []
+    let icons: Vec<(u64, core.Icon)> = []
+    let shown: Vec<u64> = []
+    let mark = ""
+    for w in found {
+        if w.tooltip.trim().is_empty() { continue }
+        let item = wk_tray_item(w)
+        if item.exe_path.is_none() { item.match_metadata(metas) }
+        // The input module shows the keyboard layout, so Explorer's own button would repeat it.
+        if item.is_language_button() { continue }
+        if item.icon_id != 0u64 && !shown.contains(item.icon_id) {
+            shown.push(item.icon_id)
+            icons.push((item.icon_id, core.Icon { w: w.w, h: w.h, rgba: w.rgba.clone() }))
+        }
+        mark.push("${item.runtime}|${item.label}|${item.icon_id}|${item.os_promoted}\n")
+        items.push(item)
+    }
+    st.tray = found
+    st.tray_ns = std.sys.Clock.now() + WK_TRAY_NS
+    if st.sent_tray && mark == st.tray_mark { return true }
+    st.sent_tray = true
+    st.tray_mark = mark
+    wk_emit(events, hwnd, WorkerEvent.TrayItems { items: move items, icons: move icons })
+}
+
+// Click the first icon with this key. False when it is gone or Explorer refused the click.
+priv fn wk_click_tray(tray: [win32.WinTrayIcon], key: str) -> bool needs {
+    win32.Kernel32, win32.User32Win, win32.Shell32, win32.Ole32, win32.Advapi32, win32.ComCall,
+    win32.SystemControlsCom, win32.SystemControlsApi, win32.MediaTrayAdvapi, win32.MediaTrayUia, std.Unsafe
+} {
+    for w in tray {
+        if core.TrayItem.new(w.tooltip, !w.overflow).key != key { continue }
+        if !w.id.is_empty() { return win32.tray_click_uia(w.id, w.tooltip, false) }
+        let at = win32.Point {}
+        let _ = win32.User32Win.get_cursor_pos(mut at)
+        return win32.tray_click_icon(w.hwnd, w.uid, w.callback_msg, w.version, false, false, at.x, at.y)
+    }
+    false
+}
+
 priv fn wk_system_command(events: std.sync.Sink<WorkerEvent>, hwnd: u64, mut st: WkSystem, cmd: WorkerCmd) -> bool needs {
-    std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.User32Win, win32.Shell32, win32.Ole32,
-    win32.Advapi32, win32.ComCall, win32.ComShellCall, win32.SystemControlsCom, win32.SystemControlsApi,
-    win32.SystemControlsNet, win32.SystemControlsBt, win32.SystemControlsMonitor, win32.MediaTrayApi,
-    win32.MediaTrayComCall, win32.MediaTrayAdvapi, std.Unsafe
+    std.sys.Clock, std.sys.Env, std.sys.Fs, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time,
+    win32.User32Win, win32.User32Icon, win32.Gdi32, win32.Shell32, win32.Ole32, win32.Advapi32, win32.ComCall,
+    win32.ComShellCall, win32.SystemControlsCom, win32.SystemControlsApi, win32.SystemControlsNet,
+    win32.SystemControlsBt, win32.SystemControlsMonitor, win32.MediaTrayApi, win32.MediaTrayComCall,
+    win32.MediaTrayAdvapi, win32.MediaTraySys, win32.MediaTrayUia, std.Unsafe
 } {
     match cmd {
         .WatchTaskbar(on) => {
             st.watching = on
             st.windows_ns = 0u64
             st.controls_ns = 0u64
+            st.notices_ns = 0u64
+            st.tray_ns = 0u64
             st.sent_windows = false
             st.sent_controls = false
+            st.sent_notices = false
+            st.sent_tray = false
             true
         }
         .RefreshControls => {
@@ -1225,9 +1378,8 @@ priv fn wk_system_command(events: std.sync.Sink<WorkerEvent>, hwnd: u64, mut st:
             wk_emit(events, hwnd, WorkerEvent.Activated { key: .None, ok })
         }
         .RefreshTray => {
-            let rows: Vec<core.TrayMeta> = []
-            for m in win32.read_tray_metadata() { rows.push(core.TrayMeta.new(m.path, m.tip, m.promoted)) }
-            wk_emit(events, hwnd, WorkerEvent.Tray(move rows))
+            st.sent_tray = false
+            wk_read_tray(events, hwnd, mut st)
         }
         .JumpList { key, aumid, exe } => {
             if !wk_apartment() { return true }
@@ -1235,8 +1387,25 @@ priv fn wk_system_command(events: std.sync.Sink<WorkerEvent>, hwnd: u64, mut st:
             win32.Ole32.co_uninitialize()
             wk_emit(events, hwnd, WorkerEvent.JumpList { key: key.clone(), items })
         }
-        .RefreshNotices | .RemoveToasts(_) => wk_emit(events, hwnd, WorkerEvent.Unavailable(WorkerSource.Notices))
-        .ActivateTray(_) => wk_emit(events, hwnd, WorkerEvent.Unavailable(WorkerSource.TrayItems))
+        .RefreshNotices => wk_read_notices(events, hwnd, mut st, true)
+        .RemoveToasts(ids) => {
+            for id in ids { if !st.dismissed.contains(id) { st.dismissed.push(id) } }
+            // The host has already taken them off the list.
+            st.notices.retain { n =>
+                match n.id {
+                    .Toast(id) => !ids.contains(id)
+                    _ => true
+                }
+            }
+            true
+        }
+        .ActivateTray(key) => {
+            if wk_click_tray(st.tray.view_of(), key) { return true }
+            // A tooltip that changed since the last reading makes Explorer's check fail. Read again.
+            if !wk_read_tray(events, hwnd, mut st) { return false }
+            if wk_click_tray(st.tray.view_of(), key) { return true }
+            wk_emit(events, hwnd, WorkerEvent.Activated { key: .None, ok: false })
+        }
         _ => true
     }
 }
@@ -1263,6 +1432,19 @@ priv struct WkSource {
     multiple: bool = false
     turn_ns: u64 = 0u64
     beat_ns: u64 = 0u64
+    /// The song as last sent, without its art.
+    media: Option<core.MediaSession> = .None
+    media_app: str = ""
+    media_art: u64 = 0u64
+}
+
+/// One reading of the media sessions, for every source that is due.
+priv struct WkMedia {
+    read_ns: u64 = 0u64
+    sessions: Vec<win32.WinMediaSession> = []
+    /// Window titles, read only when a browser plays. They tell YouTube Music from YouTube.
+    titles: Vec<str> = []
+    front: str = ""
 }
 
 priv fn wk_find_source(sources: [WkSource], binding: core.AdapterBinding) -> Option<u64> {
@@ -1288,8 +1470,9 @@ priv fn wk_live_loop(
     grants: Option<str>,
     remote: bool,
 ) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Time, win32.User32Win,
-    win32.Shell32, win32.Ole32, win32.Crypt32, win32.WinHttp, std.Unsafe
+    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Sys,
+    win32.Kernel32Time, win32.User32Win, win32.DwmEx, win32.Shell32, win32.Ole32, win32.Crypt32, win32.WinHttp,
+    win32.ComCall, win32.MediaTraySys, win32.MediaTrayWinRt, win32.MediaTrayWinRtCall, std.Unsafe
 } {
     wk_background()
     let store = core.Store.new(grants)
@@ -1302,6 +1485,7 @@ priv fn wk_live_loop(
     let zone = core.offset(core.store_now())
     let wall = core.store_now()
     let mono = std.sys.Clock.now()
+    let media = WkMedia {}
     loop () {
         if remote {
             // Shown event times are wrong after a time zone or clock change, or after sleep.
@@ -1319,7 +1503,7 @@ priv fn wk_live_loop(
         }
         for i in 0..sources.len() {
             if sources[i].done || sources[i].due_ns > std.sys.Clock.now() { continue }
-            let updates = wk_run_source(store, mut sources[i])
+            let updates = wk_run_source(store, mut sources[i], mut media)
             for u in move updates {
                 let binding = sources[i].binding.clone()
                 let generation = sources[i].generation
@@ -1354,6 +1538,8 @@ priv fn wk_live_loop(
             .StopTile(binding) => wk_drop_source(mut sources, mut gates, binding)
             .TileAction { binding, action, checked_ns } => {
                 if wk_find_source(sources.view_of(), binding) is .Some(i) {
+                    // A playback command changes what the last reading said.
+                    media.read_ns = 0u64
                     if !wk_tile_action(mut sources[i], action, checked_ns) {
                         let ev = WorkerEvent.Tile {
                             binding: binding.clone(),
@@ -1363,6 +1549,11 @@ priv fn wk_live_loop(
                         if !wk_emit(events, hwnd, move ev) { return }
                     }
                 }
+            }
+            .SetPhotoFolder { binding, root } => {
+                let ok = wk_set_photo_folder(store, binding, root)
+                let note = if ok { "Photo folder changed" } else { "Couldn’t use this folder" }
+                if !wk_emit(events, hwnd, WorkerEvent.SourceReady { binding: binding.clone(), ok, note }) { return }
             }
             .WatchPhone(on) => {
                 phone_on = on
@@ -1387,8 +1578,23 @@ priv fn wk_drop_source(
     sources.retain { s => s.binding != binding }
 }
 
+/// Save the folder a Photos tile shows and keep its other options.
+priv fn wk_set_photo_folder(store: core.Store, binding: core.AdapterBinding, root: str) -> bool needs {
+    std.sys.Fs, win32.Kernel32, win32.Kernel32Geo, win32.Kernel32Mem, win32.Crypt32, std.Unsafe
+} {
+    let .Some((provider, id)) = binding.parts() else { return false }
+    if provider != "Photos" { return false }
+    let .Some(found) = core.photo_grant(root) else { return false }
+    let next = found.clone()
+    if core.tile_options(store, binding) is .Some(old) {
+        next = old.set("root", found.get("root") ?? core.SVal.Null).set("stamp", found.get("stamp") ?? core.SVal.Null)
+    }
+    store.put(id, next).is_some()
+}
+
 priv fn wk_new_source(store: core.Store, tile: WorkerTile, gate: core.RemoteGate) -> WkSource needs {
-    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Shell32, win32.Ole32, win32.Crypt32, std.Unsafe
+    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Geo, win32.Kernel32Mem, win32.Shell32, win32.Ole32,
+    win32.Crypt32, std.Unsafe
 } {
     let s = WkSource {
         binding: tile.binding.clone(),
@@ -1409,22 +1615,177 @@ priv fn wk_new_source(store: core.Store, tile: WorkerTile, gate: core.RemoteGate
 }
 
 /// Run one source once and set when it is due again.
-priv fn wk_run_source(store: core.Store, mut s: WkSource) -> Vec<core.TileUpdate> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Time, win32.Crypt32,
-    win32.WinHttp, std.Unsafe
+priv fn wk_run_source(store: core.Store, mut s: WkSource, mut media: WkMedia) -> Vec<core.TileUpdate> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time,
+    win32.User32Win, win32.DwmEx, win32.Crypt32, win32.WinHttp, win32.ComCall, win32.MediaTraySys,
+    win32.MediaTrayWinRt, win32.MediaTrayWinRtCall, std.Unsafe
 } {
     let kind = s.binding.clone()
     match kind {
         .Weather(_) | .Mail(_) | .Calendar(_) => wk_run_remote(store, mut s)
         .ToDo(_) => wk_run_todo(mut s)
         .Photos(_) => wk_run_photo(mut s)
-        // Spotify, YouTube Music and Now Playing follow a Windows media session, which `win32`
-        // cannot read yet.
-        _ => {
-            s.done = true
-            [core.TileUpdate.Failed(false)]
+        // Spotify, YouTube Music and Now Playing follow a Windows media session.
+        _ => wk_run_media(mut s, mut media)
+    }
+}
+
+priv fn wk_read_media(mut media: WkMedia) needs {
+    std.sys.Clock, win32.Kernel32, win32.Kernel32Sys, win32.User32Win, win32.DwmEx, win32.ComCall, win32.MediaTraySys,
+    win32.MediaTrayWinRt, win32.MediaTrayWinRtCall, std.Unsafe
+} {
+    let now_ns = std.sys.Clock.now()
+    if media.read_ns != 0u64 && now_ns < media.read_ns + WK_MEDIA_SHARE_NS { return }
+    let sessions = win32.read_media_sessions()
+    let browser = false
+    for w in sessions { if win32.media_is_browser_aumid(w.app_id) { browser = true } }
+    let titles: Vec<str> = []
+    let front = ""
+    if browser {
+        for w in win32.enumerate_taskbar_windows() {
+            titles.push(w.title.clone())
+            if w.active { front = w.title.clone() }
         }
     }
+    media.sessions = sessions
+    media.titles = titles
+    media.front = front
+    media.read_ns = std.sys.Clock.now()
+}
+
+/// The source of a session, or `.None` for a player this app does not show. `before` is the
+/// source this song had, or `.None` for a new song.
+pub fn wk_media_source(
+    app_id: str,
+    title: str,
+    has_album: bool,
+    before: Option<core.MediaSource>,
+    titles: [str],
+    front: str,
+) -> Option<core.MediaSource> {
+    if win32.media_is_spotify_aumid(app_id) { return .Some(core.MediaSource.Spotify) }
+    if win32.media_is_ytm_app_aumid(app_id) { return .Some(core.MediaSource.YouTubeMusic) }
+    if win32.media_is_youtube_app_aumid(app_id) { return .Some(core.MediaSource.YouTube) }
+    if !win32.media_is_browser_aumid(app_id) { return .None }
+    let hint = 0i32
+    if before is .Some(old) {
+        if old == core.MediaSource.YouTubeMusic { hint = 2i32 }
+        if old == core.MediaSource.YouTube { hint = 3i32 }
+    }
+    match win32.media_classify_fallback(title, has_album, hint, titles, front) {
+        2i32 => .Some(core.MediaSource.YouTubeMusic)
+        3i32 => .Some(core.MediaSource.YouTube)
+        _ => .Some(core.MediaSource.Browser)
+    }
+}
+
+/// A Windows media session as the tiles know it. Windows reports no timeline here, so the
+/// position and the length stay 0.
+pub fn wk_media_session(w: win32.WinMediaSession, source: core.MediaSource) -> core.MediaSession {
+    let flags = 0i32
+    if w.can_play { flags = flags | 1i32 }
+    if w.can_pause { flags = flags | 2i32 }
+    if w.can_prev { flags = flags | 4i32 }
+    if w.can_next { flags = flags | 8i32 }
+    core.MediaSession {
+        source,
+        source_app: core.tile_clean(w.app_id, 256u64),
+        identity: match source {
+            .Spotify => core.AUMID_SPOTIFY.clone()
+            .YouTubeMusic => "YouTubeMusic"
+            .YouTube => "YouTube"
+            .Browser => "Browser"
+        },
+        playing: w.playing,
+        flags,
+        title: core.tile_clean(w.title, 256u64),
+        artist: core.tile_clean(w.artist, 256u64),
+        album: core.tile_clean(w.album, 256u64),
+    }
+}
+
+priv fn wk_same_song(a: core.MediaSession, b: core.MediaSession) -> bool {
+    a.source == b.source && a.source_app == b.source_app && a.title == b.title && a.artist == b.artist && a.album == b.album
+}
+
+/// Command for `win32.media_session_command`, or -1 when `action` is not playback.
+pub fn wk_media_command(action: core.TileAction) -> i32 {
+    match core.media_operation(action) {
+        1i32 => 1i32
+        2i32 => 2i32
+        4i32 => 4i32
+        8i32 => 3i32
+        _ => -1i32
+    }
+}
+
+priv fn wk_run_media(mut s: WkSource, mut media: WkMedia) -> Vec<core.TileUpdate> needs {
+    std.sys.Clock, win32.Kernel32, win32.Kernel32Sys, win32.User32Win, win32.DwmEx, win32.ComCall, win32.MediaTraySys,
+    win32.MediaTrayWinRt, win32.MediaTrayWinRtCall, std.Unsafe
+} {
+    let .Some(filter) = core.MediaFilter.of(s.binding) else {
+        s.done = true
+        return [core.TileUpdate.Failed(false)]
+    }
+    wk_read_media(mut media)
+    let now_ns = std.sys.Clock.now()
+    s.due_ns = now_ns + WK_MEDIA_NS
+    // The sessions come best match first.
+    let last = s.media.clone()
+    let pick: Option<u64> = .None
+    let song = core.MediaSession {}
+    for i in 0..media.sessions.len() {
+        let w = media.sessions[i]
+        let before: Option<core.MediaSource> = .None
+        if last is .Some(old) {
+            if old.title == core.tile_clean(w.title, 256u64) { before = .Some(old.source) }
+        }
+        let source = wk_media_source(w.app_id, w.title, !w.album.is_empty(), before, media.titles.view_of(), media.front)
+        let .Some(known) = source else { continue }
+        if !filter.accepts(known) { continue }
+        song = wk_media_session(w, known)
+        pick = .Some(i)
+        break
+    }
+    let blank = core.TileSnapshot.empty(s.binding, s.generation, core.TileStatus.Inactive, now_ns)
+    let .Some(at) = pick else {
+        let quiet = last.is_none() && !s.force
+        s.force = false
+        s.media = .None
+        s.media_app = ""
+        s.media_art = 0u64
+        if quiet { return [] }
+        s.view = blank.clone()
+        return [core.TileUpdate.Replace(blank)]
+    }
+    s.media_app = media.sessions[at].app_id.clone()
+    // A Small tile shows no song, only that something plays.
+    let detail = if s.demand.detail == core.TileDetail.Still { 0u64 } else { 2u64 }
+    // The cover often arrives after the title, so new art alone sends the song again.
+    let art = 0u64
+    if detail != 0u64 && !media.sessions[at].art_bytes.is_empty() {
+        art = std.hash.fnv1a(media.sessions[at].art_bytes.view_of())
+    }
+    if !s.force && last is .Some(old) {
+        if wk_same_song(old, song) && (art == s.media_art || art == 0u64) {
+            let moved = old.playing != song.playing || old.flags != song.flags
+            if moved {
+                s.media = .Some(song.clone())
+                s.beat_ns = now_ns + WK_PHOTO_BEAT_NS
+                let shown = if detail == 0u64 { 0u64 } else { 1u64 }
+                return [core.TileUpdate.Playback(core.media_show(.Some(song), shown, move blank))]
+            }
+            if now_ns < s.beat_ns { return [] }
+            s.beat_ns = now_ns + WK_PHOTO_BEAT_NS
+            return [core.TileUpdate.Validated]
+        }
+    }
+    s.force = false
+    s.media = .Some(song.clone())
+    s.media_art = art
+    s.beat_ns = now_ns + WK_PHOTO_BEAT_NS
+    if art != 0u64 { song.art = core.photo_decode_bytes(media.sessions[at].art_bytes.view_of(), WK_ART_SIDE) }
+    [core.TileUpdate.Replace(core.media_show(.Some(song), detail, move blank))]
 }
 
 priv fn wk_run_remote(store: core.Store, mut s: WkSource) -> Vec<core.TileUpdate> needs {
@@ -1432,7 +1793,11 @@ priv fn wk_run_remote(store: core.Store, mut s: WkSource) -> Vec<core.TileUpdate
 } {
     let .Some(g) = s.grant.clone() else {
         s.done = true
-        return [core.TileUpdate.Failed(false)]
+        if s.binding is .Weather(_) { return [core.TileUpdate.Failed(false)] }
+        // Mail and Calendar have no default account. The host offers a sign-in for this message.
+        let status = core.TileStatus.Error { message: "Sign in again", retry_eligible: false }
+        s.view = core.TileSnapshot.empty(s.binding, s.generation, move status, std.sys.Clock.now())
+        return [core.TileUpdate.Replace(s.view.clone())]
     }
     let gate = s.gate
     let step = core.remote_step(store, s.view, s.demand, mut g, mut gate, core.store_now(), std.sys.Clock.now())
@@ -1515,11 +1880,17 @@ priv fn wk_run_photo(mut s: WkSource) -> Vec<core.TileUpdate> needs { std.sys.Fs
 }
 
 /// Run a tile command. False when it did nothing. `OpenApp` belongs to the host, which knows
-/// the app, and playback needs a media session.
+/// the app.
 priv fn wk_tile_action(mut s: WkSource, action: core.TileAction, checked_ns: u64) -> bool needs {
-    std.sys.Fs, win32.Kernel32, win32.Shell32, win32.Ole32, std.Unsafe
+    std.sys.Fs, win32.Kernel32, win32.Shell32, win32.Ole32, win32.ComCall, win32.MediaTraySys, win32.MediaTrayWinRt,
+    win32.MediaTrayWinRtCall, std.Unsafe
 } {
     match action {
+        .SpotifyPlay | .SpotifyPause | .SpotifyPrevious | .SpotifyNext => {
+            if s.media_app.is_empty() { return false }
+            s.due_ns = 0u64
+            win32.media_session_command(s.media_app, wk_media_command(action))
+        }
         .RefreshTile => {
             s.force = true
             s.due_ns = 0u64
@@ -1556,11 +1927,55 @@ priv fn wk_bar_clock() -> core.BarClock needs { std.sys.Clock, win32.Kernel32Tim
     core.BarClock { hour: t.hour, minute: t.minute, day: t.day, month: t.month, year: t.year }
 }
 
-priv fn wk_usage_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<WorkerEvent>, hwnd: u64) needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.Kernel32, win32.Kernel32Time, win32.User32Win,
-    win32.Advapi32, win32.Secur32, win32.WinHttp, std.Unsafe
+/// The options a sign-in starts from: those of the stored grant, or the defaults of a new one.
+pub fn wk_sign_in_options(provider: str, stored: Option<core.SVal>) -> core.SVal {
+    let g = stored.clone() ?? core.SVal.Obj([])
+    g = g.set("provider", core.sval_str(provider))
+    if provider == "Spotify" { return g }
+    if g.str_field("category").is_none() { g = g.set("category", core.sval_str("Personal")) }
+    if g.bool_field("titles").is_none() { g = g.set("titles", core.sval_bool(true)) }
+    g
+}
+
+/// Sign in to a tile's account in the browser and save the grant. Ends early when the host stops.
+/// Returns whether it worked and what to tell the user.
+priv fn wk_sign_in(store: core.Store, binding: core.AdapterBinding, inbox: std.sync.Channel<WorkerCmd>) -> (bool, str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, win32.Kernel32, win32.Kernel32Geo, win32.Kernel32Mem,
+    win32.Kernel32Time, win32.Shell32, win32.BCrypt, win32.Crypt32, win32.WinHttp, std.Unsafe
+} {
+    let .Some((provider, id)) = binding.parts() else { return (false, "This tile has no account") }
+    if provider != "Mail" && provider != "Calendar" && provider != "Spotify" {
+        return (false, "This tile has no account")
+    }
+    let options = wk_sign_in_options(provider, store.get(id))
+    let done = core.oauth_sign_in_loopback(options, core.OAUTH_SIGN_IN_NS, { => inbox.is_closed() })
+    match done {
+        .Ok(grant) => {
+            // Another worker may hold the store for a moment.
+            for _i in 0..20u64 {
+                if store.put(id, grant).is_some() { return (true, "Signed in") }
+                std.sys.Clock.sleep(std.time.millis(100i64))
+            }
+            (false, "Couldn’t save the sign-in")
+        }
+        .Err(.Unconfigured) => (false, "Sign-in isn’t set up in this build")
+        .Err(.Reauth) => (false, "Sign-in was cancelled")
+        .Err(_) => (false, "Couldn’t sign in. Try again.")
+    }
+}
+
+priv fn wk_usage_loop(
+    inbox: std.sync.Channel<WorkerCmd>,
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    grants: Option<str>,
+) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, win32.Kernel32,
+    win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Time, win32.User32Win, win32.Shell32, win32.Advapi32,
+    win32.Advapi32Cred, win32.BCrypt, win32.Crypt32, win32.Secur32, win32.WinHttp, std.Unsafe
 } {
     wk_background()
+    let store = core.Store.new(grants)
     if !wk_emit(events, hwnd, WorkerEvent.Profile(win32.user_display_name())) { return }
     if !wk_emit(events, hwnd, WorkerEvent.Commands(wk_scan_commands())) { return }
     let pace = core.PaceTracker.new()
@@ -1582,6 +1997,10 @@ priv fn wk_usage_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<
                     watching = on
                 }
                 .RefreshUsage => due = 0u64
+                .SignIn(binding) => {
+                    let (ok, note) = wk_sign_in(store, binding, inbox)
+                    if !wk_emit(events, hwnd, WorkerEvent.SourceReady { binding: binding.clone(), ok, note }) { return }
+                }
                 _ => {}
             }
             .Err(.Timeout) => {}
@@ -1690,15 +2109,41 @@ priv fn wk_launch(target: WorkerTarget) -> bool needs {
 // Search worker
 // ---------------------------------------------------------------------------
 
-/// The status of a file search. The query itself runs through OLE DB, which has no port yet, so
-/// a valid query on a running service still answers `WORKER_SEARCH_MISSING`.
+/// The status of a file search: 0 when Windows Search can answer `text`.
 priv fn wk_search_status(text: str) -> i32 needs { win32.MediaTrayAdvapi } {
     if wk_has_nul(text) || std.text.char_count(text) > 256u64 { return -1i32 }
-    if win32.search_service_running() { WORKER_SEARCH_MISSING } else { WORKER_SEARCH_STOPPED }
+    if win32.search_service_running() { 0i32 } else { WORKER_SEARCH_STOPPED }
+}
+
+/// The user's own folders. A folder moved out of the profile is a root of its own.
+priv fn wk_search_roots() -> Vec<str> needs { win32.Kernel32, win32.Shell32, win32.Ole32, std.Unsafe } {
+    let out: Vec<str> = []
+    for id in [win32.FOLDERID_PROFILE, win32.FOLDERID_DESKTOP, win32.FOLDERID_DOCUMENTS, win32.FOLDERID_DOWNLOADS] {
+        let dir = win32.known_folder(id)
+        if dir.is_empty() || wk_has_str(out.view_of(), dir) { continue }
+        if win32.local_attrs(dir) == win32.INVALID_FILE_ATTRIBUTES { continue }
+        out.push(dir)
+    }
+    out
+}
+
+priv fn wk_search_files(text: str) -> (Vec<WorkerFile>, i32) needs {
+    win32.Kernel32, win32.Kernel32Mem, win32.Shell32, win32.Ole32, win32.ComCall, win32.MediaTrayAdvapi,
+    win32.MediaTrayOleDbCall, std.Unsafe
+} {
+    let hits: Vec<WorkerFile> = []
+    let status = wk_search_status(text)
+    if status != 0i32 { return (hits, status) }
+    let roots = wk_search_roots()
+    for f in win32.query_system_index(text, roots.view_of(), WK_FILE_HITS) {
+        hits.push(WorkerFile { path: f.path.clone(), folder: f.is_folder })
+    }
+    (hits, 0i32)
 }
 
 priv fn wk_search_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<WorkerEvent>, hwnd: u64) needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, win32.User32Win, win32.Ole32, win32.MediaTrayAdvapi
+    std.sys.Env, std.sys.Fs, std.sys.Process, win32.Kernel32, win32.Kernel32Mem, win32.User32Win, win32.Shell32,
+    win32.Ole32, win32.ComCall, win32.MediaTrayAdvapi, win32.MediaTrayOleDbCall, std.Unsafe
 } {
     let query: Option<(u64, str)> = .None
     loop () {
@@ -1717,8 +2162,8 @@ priv fn wk_search_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink
                 if query is .Some(q) {
                     // Clearing the box only cancels what was waiting.
                     if !q.1.is_empty() {
-                        let ev = WorkerEvent.Files { generation: q.0, hits: [], status: wk_search_status(q.1) }
-                        if !wk_emit(events, hwnd, move ev) { return }
+                        let (hits, status) = wk_search_files(q.1)
+                        if !wk_emit(events, hwnd, WorkerEvent.Files { generation: q.0, hits, status }) { return }
                     }
                 }
                 query = .None
@@ -1776,6 +2221,9 @@ pub linear struct Workers {
     usage: std.sync.Sink<WorkerCmd>
     launch: std.sync.Sink<WorkerCmd>
     search: std.sync.Sink<WorkerCmd>
+    /// Wakes the catalog worker for the end. `main` closes it with `win32.close_stop_event`, but
+    /// only after that thread has been joined.
+    pub stop_event: u64 = 0u64
 }
 
 pub linear struct WorkerJobs {
@@ -1800,17 +2248,19 @@ priv fn wk_make_lane(
     (sink, job)
 }
 
-pub fn Workers.prepare(move setup: WorkerSetup) -> (Workers, WorkerJobs) {
+pub fn Workers.prepare(move setup: WorkerSetup) -> (Workers, WorkerJobs) needs { win32.Kernel32 } {
     let WorkerSetup { hwnd, entries, iconless, priority, cache_dir, grants } = setup
     let events = std.sync.Channel.new<WorkerEvent>(0u64)
     let (system, sys_job) = wk_make_lane(events, hwnd, WorkerLane.System, .None)
     let (local, loc_job) = wk_make_lane(events, hwnd, WorkerLane.Local, grants.clone())
-    let (remote, rem_job) = wk_make_lane(events, hwnd, WorkerLane.Remote, grants)
-    let (usage, use_job) = wk_make_lane(events, hwnd, WorkerLane.Usage, .None)
+    let (remote, rem_job) = wk_make_lane(events, hwnd, WorkerLane.Remote, grants.clone())
+    let (usage, use_job) = wk_make_lane(events, hwnd, WorkerLane.Usage, grants)
     let (launch, run_job) = wk_make_lane(events, hwnd, WorkerLane.Launch, .None)
     let (search, sch_job) = wk_make_lane(events, hwnd, WorkerLane.Search, .None)
-    let catalog = WkCatalogJob { events: events.sink(), hwnd, entries, iconless, priority, cache_dir }
-    let w = Workers { events, system, local, remote, usage, launch, search }
+    // 0 when Windows refuses the event. The catalog is then scanned once and not watched.
+    let stop_event = win32.create_stop_event()
+    let catalog = WkCatalogJob { events: events.sink(), hwnd, entries, iconless, priority, cache_dir, stop_event }
+    let w = Workers { events, system, local, remote, usage, launch, search, stop_event }
     let jobs = WorkerJobs {
         catalog,
         system: sys_job,
@@ -1839,9 +2289,11 @@ pub fn Workers.send(w: Workers, move cmd: WorkerCmd) -> bool {
     sent.is_ok()
 }
 
-/// Close all worker channels and release handles.
-pub fn Workers.stop(move w: Workers) {
-    let Workers { events, system, local, remote, usage, launch, search } = w
+/// Tell every worker to end: closes the channels and wakes the catalog watcher. Join the threads
+/// next, and then close the stop event.
+pub fn Workers.stop(move w: Workers) needs { win32.Kernel32 } {
+    let Workers { events, system, local, remote, usage, launch, search, stop_event } = w
+    let _ = win32.signal_stop_event(stop_event)
     system.close()
     local.close()
     remote.close()
@@ -2166,4 +2618,54 @@ test "worker setup finds its files next to the preferences" {
     assert s.cache_dir == .Some("C:\\Data\\WindowSill\\cache")
     assert s.grants == .Some("C:\\Data\\WindowSill\\grants.bin")
     assert worker_setup(9u64, [], [], .None).cache_dir.is_none()
+}
+
+test "worker media sessions map to tile sources, flags and commands" {
+    let w = win32.WinMediaSession {
+        app_id: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+        title: "Song",
+        artist: "Band",
+        album: "Record",
+        playing: true,
+        can_play: false,
+        can_pause: true,
+        can_next: true,
+        can_prev: false,
+        art_bytes: [],
+    }
+    let source = wk_media_source(w.app_id, w.title, true, .None, [], "")
+    assert source == .Some(core.MediaSource.Spotify)
+    let m = wk_media_session(w, core.MediaSource.Spotify)
+    assert m.valid_identity() && m.playing && m.flags == 10i32
+    assert m.allows(core.TileAction.SpotifyPause) && !m.allows(core.TileAction.SpotifyPrevious)
+    assert wk_media_source("VideoLAN.VLC", "Song", false, .None, [], "").is_none()
+    assert wk_media_source("Chrome", "Song", false, .Some(core.MediaSource.YouTube), [], "") == .Some(core.MediaSource.YouTube)
+
+    assert wk_media_command(core.TileAction.SpotifyPlay) == 1i32
+    assert wk_media_command(core.TileAction.SpotifyPause) == 2i32
+    assert wk_media_command(core.TileAction.SpotifyNext) == 3i32
+    assert wk_media_command(core.TileAction.SpotifyPrevious) == 4i32
+    assert wk_media_command(core.TileAction.OpenApp) == -1i32
+}
+
+test "worker hides dismissed toasts until Windows drops them" {
+    let rows: Vec<core.Notice> = [
+        core.Notice { id: core.NoticeSource.Toast(4u32), title: "A" },
+        core.Notice { id: core.NoticeSource.Toast(5u32), title: "B" },
+    ]
+    let gone: Vec<u32> = [5u32, 9u32]
+    let shown = wk_live_notices(rows.view_of(), mut gone)
+    assert shown.len() == 1u64 && shown[0].title == "A"
+    assert gone == [5u32]
+}
+
+test "worker sign-in keeps the stored options" {
+    let fresh = wk_sign_in_options("Mail", .None)
+    assert fresh.str_field("provider") == .Some("Mail") && fresh.str_field("category") == .Some("Personal")
+    assert fresh.bool_field("titles") == .Some(true)
+    let work = fresh.set("category", core.sval_str("Work")).set("titles", core.sval_bool(false))
+    let again = wk_sign_in_options("Mail", .Some(work))
+    assert again.str_field("category") == .Some("Work") && again.bool_field("titles") == .Some(false)
+    assert wk_sign_in_options("Spotify", .None).str_field("category").is_none()
+    assert worker_lane(WorkerCmd.SignIn(core.AdapterBinding.Mail("m"))) == WorkerLane.Usage
 }

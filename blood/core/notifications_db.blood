@@ -1,0 +1,539 @@
+namespace core
+
+// Toast notifications from the Windows push database (`wpndatabase.db`).
+//
+// `native/notifications.cpp` asks the WinRT listener. This reads the same toasts from the
+// service's own SQLite file, with the same title, body and order. The live files are only
+// read: every query runs on a private copy, so the Windows service is never locked.
+
+/// Larger databases are refused. A normal one has a few megabytes.
+priv const NDB_MAX_BYTES: u64 = 134217728
+
+priv const NDB_TITLE_UNITS: u64 = 160
+priv const NDB_BODY_UNITS: u64 = 500
+
+/// Seconds between 1601, where FILETIME starts, and 1970.
+priv const NDB_FILETIME_EPOCH: i64 = 11644473600
+
+priv const NDB_TOASTS: str = r#"SELECT n."Id", n."Payload", n."ArrivalTime", n."ExpiryTime", n."Tag", n."Group", h."PrimaryId", h."RecordId" FROM Notification n JOIN NotificationHandler h ON h."RecordId" = n."HandlerId" WHERE n."Type" = 'toast' ORDER BY n."ArrivalTime" DESC, n."Order" DESC LIMIT 1000"#
+
+priv const NDB_NAMES: str = r#"SELECT "HandlerId", "AssetValue" FROM HandlerAssets WHERE "AssetKey" = 'DisplayName'"#
+
+/// The visible text of one toast.
+@derive(Eq)
+pub struct ToastText {
+    pub title: str = ""
+    pub body: str = ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Toast XML
+// ---------------------------------------------------------------------------------------------
+
+/// The character of a numeric reference such as `#39` or `#x27`.
+priv fn ndb_numeric_entity(name: str) -> Option<str> {
+    let hex = name.starts_with("#x") || name.starts_with("#X")
+    let from: u64 = if hex { 2 } else { 1 }
+    if name.len() <= from || name.len() > from + 8 { return .None }
+    let base: u64 = if hex { 16 } else { 10 }
+    let cp: u64 = 0
+    for i in from..name.len() {
+        let digit = hex_digit(name.byte(i))
+        if digit < 0 || (!hex && digit > 9) { return .None }
+        cp = cp * base + digit.to_u64()
+    }
+    let control = cp < 32 && cp != 9 && cp != 10 && cp != 13
+    let surrogate = cp >= 0xD800 && cp <= 0xDFFF
+    if control || surrogate || cp > 0x10FFFF { return .None }
+    .Some(std.text.from_scalar(cp.to_u32()))
+}
+
+priv fn ndb_entity(name: str) -> Option<str> {
+    match name {
+        "amp" => .Some("&")
+        "lt" => .Some("<")
+        "gt" => .Some(">")
+        "quot" => .Some("\"")
+        "apos" => .Some("'")
+        _ => if name.starts_with("#") { ndb_numeric_entity(name) } else { .None }
+    }
+}
+
+/// Decodes the five named XML entities and numeric references. Anything else stays as written.
+pub fn decode_xml_entities(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let next = i + 1
+        let found: Option<str> = .None
+        if s.byte(i) == '&' {
+            // The longest reference is `#x` with eight digits.
+            let from = i + 1
+            let stop = from
+            while stop < n && stop - i <= 11 && s.byte(stop) != ';' { stop += 1 }
+            if stop < n && s.byte(stop) == ';' {
+                let name = std.bytes.Bytes.new()
+                for k in from..stop { name.push_byte(s.byte(k)) }
+                let word = name.to_str() catch { _ => "" }
+                found = ndb_entity(word)
+                if found.is_some() { next = stop + 1 }
+            }
+        }
+        if found is .Some(text) { out.push_str(text) } else { out.push_byte(s.byte(i)) }
+        i = next
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// True when `mark` starts at byte `at`.
+priv fn ndb_at(s: str, at: u64, mark: str) -> bool {
+    if s.len() - at < mark.len() { return false }
+    for k in 0..mark.len() {
+        if s.byte(at + k) != mark.byte(k) { return false }
+    }
+    true
+}
+
+/// Where `mark` starts at or after `from`, or the end of the text.
+priv fn ndb_index(s: str, mark: str, from: u64) -> u64 {
+    std.text.find_from(s, mark, from) catch { _ => s.len() }
+}
+
+/// The `>` that ends the tag at `from`. One inside a quoted attribute does not count.
+priv fn ndb_tag_end(s: str, from: u64) -> u64 {
+    let quote: u8 = 0
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i
+        }
+    }
+    s.len()
+}
+
+/// `text` for `text id="1"`, `/text` for a closing tag.
+priv fn ndb_tag_name(tag: str) -> str {
+    let end: u64 = 0
+    while end < tag.len() {
+        let b = tag.byte(end)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || (b == '/' && end > 0) { break }
+        end += 1
+    }
+    tag[0..end].clone()
+}
+
+/// The text elements of the `ToastGeneric` binding, or of the first binding in an older toast.
+/// `.None` when the document has no complete binding.
+priv fn ndb_toast_lines(xml: str) -> Option<Vec<str>> {
+    let first: Option<Vec<str>> = .None
+    let lines: Vec<str> = []
+    let run = ""
+    let in_binding = false
+    let generic = false
+    let in_text = false
+    let n = xml.len()
+    let i: u64 = 0
+    while i < n {
+        if xml.byte(i) != '<' {
+            let stop = ndb_index(xml, "<", i)
+            if in_text {
+                let raw = xml[i..stop].clone()
+                run.push(decode_xml_entities(raw))
+            }
+            i = stop
+        } else if ndb_at(xml, i, "<!--") {
+            i = std.num.min(ndb_index(xml, "-->", i + 4) + 3, n)
+        } else if ndb_at(xml, i, "<![CDATA[") {
+            let stop = ndb_index(xml, "]]>", i + 9)
+            if in_text {
+                let raw = xml[i + 9..stop].clone()
+                run.push(raw)
+            }
+            i = std.num.min(stop + 3, n)
+        } else {
+            let stop = ndb_tag_end(xml, i + 1)
+            let tag = xml[i + 1..stop].clone()
+            let name = ndb_tag_name(tag)
+            let empty = tag.ends_with("/")
+            if name == "binding" && !empty {
+                in_binding = true
+                generic = tag.contains("ToastGeneric")
+                lines = []
+            } else if name == "/binding" && in_binding {
+                if generic { return .Some(lines) }
+                if first.is_none() { first = .Some(lines.clone()) }
+                in_binding = false
+                in_text = false
+            } else if name == "text" && in_binding && !empty {
+                in_text = true
+                run = ""
+            } else if name == "/text" && in_text {
+                lines.push(run.trim())
+                in_text = false
+            }
+            i = std.num.min(stop + 1, n)
+        }
+    }
+    first
+}
+
+/// The first `limit` UTF-16 units, without splitting a character.
+priv fn ndb_take(s: str, limit: u64) -> str {
+    let out = ""
+    let used: u64 = 0
+    for ch in s.chars() {
+        let cp = ch.to_u64().to_u32()
+        let width: u64 = if cp >= 0x10000 { 2 } else { 1 }
+        used += width
+        if used > limit { break }
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+priv fn ndb_units(s: str) -> u64 {
+    let used: u64 = 0
+    for ch in s.chars() {
+        let width: u64 = if ch.to_u64() >= 0x10000 { 2 } else { 1 }
+        used += width
+    }
+    used
+}
+
+/// Reads a toast's XML. The first line with text is the title and the rest is the body.
+pub fn parse_toast_xml(xml: str) -> Option<ToastText> {
+    let .Some(lines) = ndb_toast_lines(xml) else { return .None }
+    let title = ""
+    let body = ""
+    for line in lines {
+        if line.is_empty() { continue }
+        if title.is_empty() {
+            title = ndb_take(line, NDB_TITLE_UNITS)
+            continue
+        }
+        let used = ndb_units(body)
+        if used >= NDB_BODY_UNITS { break }
+        if used > 0 {
+            body.push(" ")
+            used += 1
+        }
+        body.push(ndb_take(line, NDB_BODY_UNITS - used))
+    }
+    .Some(ToastText { title: title, body: body })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------------------------
+
+/// Unix seconds from a FILETIME, or from Unix seconds or milliseconds. 0 when there is no time.
+pub fn windows_time_to_epoch(raw: i64) -> u64 {
+    if raw <= 0 { return 0 }
+    let seconds = if raw >= NDB_FILETIME_EPOCH * 10000000 {
+        raw / 10000000 - NDB_FILETIME_EPOCH
+    } else if raw >= 100000000000 {
+        raw / 1000
+    } else {
+        raw
+    }
+    seconds.to_u64()
+}
+
+/// The registered name, or a readable part of the app id when it has none.
+priv fn ndb_app_name(display: str, aumid: str) -> str {
+    let shown = display.trim()
+    if !shown.is_empty() && !shown.starts_with("ms-resource") && !shown.starts_with("@") { return shown }
+    let tail = aumid.clone()
+    let slash = std.text.rfind(tail, "\\") catch { _ => std.u64.MAX }
+    if slash != std.u64.MAX {
+        tail = tail[slash + 1..tail.len()].clone()
+        if std.text.ascii_lower_str(tail).ends_with(".exe") { tail = tail[0..tail.len() - 4].clone() }
+    } else {
+        // `Publisher.App_hash!Entry` for packaged apps.
+        tail = tail[0..ndb_index(tail, "!", 0)].clone()
+        tail = tail[0..ndb_index(tail, "_", 0)].clone()
+        let dot = std.text.rfind(tail, ".") catch { _ => std.u64.MAX }
+        if dot != std.u64.MAX { tail = tail[dot + 1..tail.len()].clone() }
+    }
+    if tail.is_empty() { aumid.clone() } else { tail }
+}
+
+priv fn ndb_payload(rows: bsqlite.RowSet, row: u64) -> str {
+    let .Some(cell) = rows.cell(row, 1) else { return "" }
+    match cell {
+        .Blob(b) => std.text.from_utf8_lossy(b.view_of())
+        .Text(b) => std.text.from_utf8_lossy(b.view_of())
+        _ => ""
+    }
+}
+
+priv fn ndb_names(mut db: bsqlite.Database) -> Map<i64, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Map<i64, str> = Map.new()
+    let rows = db.query(NDB_NAMES)?
+    for i in 0..rows.len() {
+        let .Some(handler) = todo_cell_int(rows, i, 0) else { continue }
+        names.insert(handler, todo_cell_text(rows, i, 1) ?? "")
+    }
+    names
+}
+
+priv fn ndb_notices(mut db: bsqlite.Database, now: u64) -> Vec<Notice> needs { std.sys.Fs, win32.Kernel32Time } fails { bsqlite.Error } {
+    let rows = db.query(NDB_TOASTS)?
+    // Names only improve the label, so a database without them still works.
+    let names: Map<i64, str> = ndb_names(mut db) catch { _ => Map.new() }
+    let replaced: Vec<str> = []
+    let out: Vec<Notice> = []
+    for i in 0..rows.len() {
+        let .Some(id) = todo_cell_int(rows, i, 0) else { continue }
+        if id < 0 || id > 4294967295 { continue }
+        let expiry = windows_time_to_epoch(todo_cell_int(rows, i, 3) ?? 0i64)
+        if expiry != 0 && expiry <= now { continue }
+        let aumid = todo_cell_text(rows, i, 6) ?? ""
+        // A toast replaces the older one with its tag and group.
+        let tag = todo_cell_text(rows, i, 4) ?? ""
+        if !tag.is_empty() {
+            let group = todo_cell_text(rows, i, 5) ?? ""
+            let key = "${aumid}\n${group}\n${tag}"
+            if replaced.contains(key) { continue }
+            replaced.push(key)
+        }
+        let .Some(text) = parse_toast_xml(ndb_payload(rows, i)) else { continue }
+        let epoch = windows_time_to_epoch(todo_cell_int(rows, i, 2) ?? 0i64)
+        let handler = todo_cell_int(rows, i, 7) ?? -1i64
+        let display = names.lookup(handler) ?? ""
+        out.push(Notice {
+            id: NoticeSource.Toast(id.to_u32()),
+            app: ndb_app_name(display, aumid),
+            aumid: aumid,
+            title: text.title.clone(),
+            body: text.body.clone(),
+            epoch: epoch,
+            time: if epoch > 0 { graph_local_clock(epoch) } else { "" },
+        })
+    }
+    out
+}
+
+/// Reads the toasts from an open database, newest first. `.None` when it cannot be read.
+pub fn windows_notifications_read(mut db: bsqlite.Database, now: u64) -> Option<Vec<Notice>> needs { std.sys.Fs, win32.Kernel32Time } {
+    let found = ndb_notices(mut db, now) catch { _ => return .None }
+    .Some(found)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshot of the live files
+// ---------------------------------------------------------------------------------------------
+
+priv struct NdbImage {
+    db: Vec<u8> = []
+    wal: Vec<u8> = []
+}
+
+priv fn ndb_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return .None }
+    if st.len > NDB_MAX_BYTES { return .None }
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    .Some(bytes)
+}
+
+/// A database and its write-ahead log that belong together. The database only changes when the
+/// service merges its log, so it is read again after the log and must be the same.
+priv fn ndb_capture(path: str) -> Option<NdbImage> needs { std.sys.Fs } {
+    for _ in 0..4u64 {
+        let .Some(db) = ndb_read(path) else { return .None }
+        let wal: Vec<u8> = []
+        let log = "${path}-wal"
+        let has_log = std.sys.Fs.exists(log) catch { _ => return .None }
+        if has_log {
+            let .Some(bytes) = ndb_read(log) else { continue }
+            wal = bytes
+        }
+        let .Some(again) = ndb_read(path) else { return .None }
+        if std.slice.eq(db.view_of(), again.view_of()) { return .Some(NdbImage { db: db, wal: wal }) }
+    }
+    .None
+}
+
+priv fn ndb_discard(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) catch { _ => return }
+}
+
+/// Copies the database into its own folder under `scratch`, reads the copy and deletes it.
+/// `.None` means the database could not be read, which is not the same as no notifications.
+/// The `-shm` file is left out on purpose: it is an index of the log at another moment, and it
+/// is rebuilt from the log.
+pub fn windows_notifications_load(db_path: str, scratch: str, now: u64) -> Option<Vec<Notice>> needs { std.sys.Fs, win32.Kernel32Time } {
+    let .Some(image) = ndb_capture(db_path) else { return .None }
+    let (pid, seed) = std.sys.Fs.temp_seed("windowsill-toasts")
+    let dir = au_win_join(scratch, "windowsill-toasts-${pid}-${seed}")
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
+    defer ndb_discard(dir)
+    let file = "${dir}\\wpndatabase.db"
+    std.sys.Fs.write(file, image.db) catch { _ => return .None }
+    if !image.wal.is_empty() {
+        std.sys.Fs.write("${file}-wal", image.wal) catch { _ => return .None }
+    }
+    let db = bsqlite.Database.open(file) catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+    windows_notifications_read(mut db, now)
+}
+
+/// The toasts in the database at `db_path`, newest first, or none when it cannot be read.
+pub fn read_windows_notifications(db_path: str) -> Vec<Notice> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32Time } {
+    windows_notifications_load(db_path, std.sys.temp_dir(), store_now()) ?? []
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests. All apps and messages below are made up.
+// ---------------------------------------------------------------------------------------------
+
+// The tables as Windows 11 creates them.
+priv const NDB_T_HANDLERS: str = "CREATE TABLE [NotificationHandler] ( [RecordId] INTEGER PRIMARY KEY, [PrimaryId] TEXT NOT NULL COLLATE NOCASE, [WNSId] TEXT COLLATE NOCASE, [HandlerType] TEXT, [WNFEventName] INT64, [SystemDataPropertySet] BLOB, [CreatedTime] DATETIME, [ModifiedTime] DATETIME, [ParentId] TEXT COLLATE NOCASE, [ContainerSid] TEXT COLLATE NOCASE)"
+priv const NDB_T_TOASTS: str = "CREATE TABLE [Notification]( [Order] INTEGER NOT NULL PRIMARY KEY, [Id] INTEGER NOT NULL, [HandlerId] INTEGER REFERENCES [NotificationHandler]([RecordId]) ON DELETE CASCADE ON UPDATE CASCADE, [ActivityId] GUID,[Type] TEXT NOT NULL, [Payload] BLOB, [Tag] TEXT, [Group] TEXT, [ExpiryTime] INT64, [ArrivalTime] INT64, [DataVersion] INT64 DEFAULT '0', [PayloadType] TEXT NOT NULL, [BootId] INT64 DEFAULT '0', [ExpiresOnReboot] BOOLEAN DEFAULT 'FALSE', UNIQUE([Id]))"
+priv const NDB_T_ASSETS: str = "CREATE TABLE [HandlerAssets]( [HandlerId] INTEGER REFERENCES [NotificationHandler]([RecordId]) ON DELETE CASCADE ON UPDATE CASCADE, [AssetKey] TEXT NOT NULL, [AssetValue] TEXT, PRIMARY KEY([AssetKey], [HandlerId]))"
+priv const NDB_T_INSERT: str = r#"INSERT INTO Notification ("Order", "Id", "HandlerId", "Type", "Payload", "Tag", "Group", "ExpiryTime", "ArrivalTime", "PayloadType") VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'g', ?7, ?8, 'Xml')"#
+
+priv const NDB_T_NOW: u64 = 1800000000
+
+/// `seconds` before the test clock, as a FILETIME.
+priv fn ndb_t_ago(seconds: i64) -> i64 {
+    (NDB_T_NOW.to_i64() - seconds + NDB_FILETIME_EPOCH) * 10000000
+}
+
+priv fn ndb_t_xml(title: str, body: str) -> str {
+    "<toast><visual><binding template=\"ToastGeneric\"><text>${title}</text><text>${body}</text></binding></visual></toast>"
+}
+
+priv fn ndb_t_add(mut db: bsqlite.Database, id: i64, handler: i64, kind: str, xml: str, tag: str, expiry: i64, arrival: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let payload = std.bytes.of_str(xml)
+    let _ = db.exec_params(NDB_T_INSERT, [
+        bsqlite.OwnedVal.Int(id),
+        bsqlite.OwnedVal.Int(id),
+        bsqlite.OwnedVal.Int(handler),
+        bsqlite.OwnedVal.text(kind),
+        bsqlite.OwnedVal.blob(payload.view_of()),
+        bsqlite.OwnedVal.text(tag),
+        bsqlite.OwnedVal.Int(expiry),
+        bsqlite.OwnedVal.Int(arrival),
+    ])?
+}
+
+test "toast XML entities" {
+    assert decode_xml_entities("a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;") == "a & b <c> \"d\" 'e'"
+    assert decode_xml_entities("&#39;&#x27;&#X41;&#10;") == "''A\n"
+    assert decode_xml_entities("&#x1F600; Dvořák") == "😀 Dvořák"
+    // Decoded once only.
+    assert decode_xml_entities("&amp;lt;") == "&lt;"
+    for raw in ["&", "a & b", "&nbsp;", "&#;", "&#x;", "&#0;", "&#xD800;", "&#x110000;", "&#12a;", "&#99999999999;", "&amp", "&ř;"] {
+        assert decode_xml_entities(raw) == raw
+    }
+}
+
+test "toast XML gives a title and a body" {
+    let xml = r#"<?xml version="1.0"?><toast launch="a>b"><visual><binding template="ToastText02"><text id="1">Old</text></binding>
+        <binding template="ToastGeneric"><text/><image src="x"/><text hint-maxLines="1"> Q&amp;A </text><!-- <text>no</text> -->
+        <text>First <![CDATA[<raw> &amp;]]></text><text placement="attribution">via Mail</text></binding></visual>
+        <actions><action content="Reply"/><text>Outside</text></actions></toast>"#
+    assert parse_toast_xml(xml) == .Some(ToastText { title: "Q&A", body: "First <raw> &amp; via Mail" })
+    let old = "<toast><visual><binding template='ToastText02'><text id='1'>Title</text><text id='2'>Body</text></binding></visual></toast>"
+    assert parse_toast_xml(old) == .Some(ToastText { title: "Title", body: "Body" })
+    assert parse_toast_xml(ndb_t_xml("", "")) == .Some(ToastText {})
+    for bad in ["", "<", "plain", "<toast/>", "<toast><visual><binding template=\"ToastGeneric\"><text>Cut", "<![CDATA[", "<!--", "<a b=\"c>"] {
+        assert parse_toast_xml(bad) is .None
+    }
+}
+
+test "toast text is cut at the listener's limits" {
+    let long = ""
+    for _ in 0..600u64 { long.push("x") }
+    let xml = "<binding template=\"ToastGeneric\"><text>${long}</text><text>ab</text><text>${long}</text><text>more</text></binding>"
+    let text = parse_toast_xml(xml) ?? ToastText {}
+    assert text.title.len() == 160 && text.body.len() == 500 && text.body.starts_with("ab x")
+    // A character of two UTF-16 units is kept or dropped as a whole.
+    assert ndb_take("a😀b", 2) == "a" && ndb_take("a😀b", 3) == "a😀" && ndb_units("a😀b") == 4
+}
+
+test "Windows and Unix times become Unix seconds" {
+    assert windows_time_to_epoch(134428762737794676) == 1798402673
+    assert windows_time_to_epoch(116444736000000000) == 0
+    assert windows_time_to_epoch(1798402673) == 1798402673
+    assert windows_time_to_epoch(1798402673123) == 1798402673
+    assert windows_time_to_epoch(0) == 0 && windows_time_to_epoch(-5) == 0
+}
+
+test "notification app names" {
+    assert ndb_app_name("Mail", "x!y") == "Mail"
+    assert ndb_app_name("", "Example.SampleMail_abc123!App") == "SampleMail"
+    assert ndb_app_name("ms-resource:Name", "com.example.Chat") == "Chat"
+    assert ndb_app_name("", r"{0000}\Sample\Tool.EXE") == "Tool"
+    assert ndb_app_name("", "Plain") == "Plain"
+}
+
+test "notification rows from the Windows tables" {
+    provide { std.sys.MemFs, win32.Kernel32Time } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        assert windows_notifications_read(mut db, NDB_T_NOW) is .None
+        let _ = db.exec(NDB_T_HANDLERS)?
+        let _ = db.exec(NDB_T_TOASTS)?
+        let _ = db.exec(NDB_T_ASSETS)?
+        let empty = windows_notifications_read(mut db, NDB_T_NOW) ?? [Notice { id: NoticeSource.Toast(0) }]
+        assert empty.is_empty()
+        let _ = db.exec("INSERT INTO NotificationHandler (RecordId, PrimaryId) VALUES (1, 'Example.Mail_abc!App')")?
+        let _ = db.exec("INSERT INTO NotificationHandler (RecordId, PrimaryId) VALUES (2, 'Example.Chat')")?
+        let _ = db.exec("INSERT INTO HandlerAssets VALUES (1, 'DisplayName', 'Sample Mail')")?
+        ndb_t_add(mut db, 10, 1, "toast", ndb_t_xml("Older", "a &amp; b"), "", 0, ndb_t_ago(600))?
+        ndb_t_add(mut db, 11, 2, "toast", ndb_t_xml("Newer", "Hi"), "", ndb_t_ago(-60), ndb_t_ago(60))?
+        ndb_t_add(mut db, 12, 2, "toast", ndb_t_xml("Expired", ""), "", ndb_t_ago(1), ndb_t_ago(30))?
+        ndb_t_add(mut db, 13, 2, "badge", "<badge value=\"3\"/>", "", 0, ndb_t_ago(20))?
+        ndb_t_add(mut db, 14, 2, "toast", "<toast/>", "", 0, ndb_t_ago(10))?
+        ndb_t_add(mut db, 15, 1, "toast", ndb_t_xml("Draft 1", ""), "sync", 0, ndb_t_ago(900))?
+        ndb_t_add(mut db, 16, 1, "toast", ndb_t_xml("Draft 2", ""), "sync", 0, ndb_t_ago(800))?
+
+        let list = windows_notifications_read(mut db, NDB_T_NOW) ?? []
+        assert list.len() == 3
+        assert list[0].id == NoticeSource.Toast(11) && list[0].title == "Newer" && list[0].body == "Hi"
+        assert list[0].app == "Chat" && list[0].aumid == "Example.Chat" && list[0].epoch == NDB_T_NOW - 60
+        assert list[1].id == NoticeSource.Toast(10) && list[1].body == "a & b"
+        assert list[1].app == "Sample Mail" && list[1].aumid == "Example.Mail_abc!App"
+        assert list[1].time.len() == 5
+        assert list[2].id == NoticeSource.Toast(16) && list[2].title == "Draft 2"
+    }
+}
+
+test "notification database is copied with its log and never changed" {
+    provide { std.sys.MemFs, win32.Kernel32Time } {
+        let path = r"C:\data\wpndatabase.db"
+        assert ndb_capture(path) is .None
+        assert windows_notifications_load(path, r"C:\temp", NDB_T_NOW) is .None
+        std.sys.Fs.make_dir_all(r"C:\data")?
+        std.sys.Fs.write(path, std.bytes.of_str("not a database"))?
+        let alone = ndb_capture(path) ?? NdbImage {}
+        assert alone.db.len() == 14 && alone.wal.is_empty()
+        std.sys.Fs.write("${path}-wal", std.bytes.of_str("log"))?
+        let both = ndb_capture(path) ?? NdbImage {}
+        assert both.wal.len() == 3
+        // Unreadable is reported as such, and the source stays as it was.
+        assert windows_notifications_load(path, r"C:\temp", NDB_T_NOW) is .None
+        assert std.sys.Fs.read(path)?.len() == 14
+    }
+}
+
+test "live Windows notifications database opens when present" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, win32.Shell32, win32.Ole32, win32.Kernel32Time } {
+            if win32.notifications_db_path() is .Some(path) {
+                let exists = std.sys.Fs.exists(path) catch { _ => false }
+                if exists {
+                    let loaded = windows_notifications_load(path, std.sys.temp_dir(), store_now())
+                    assert loaded.is_some()
+                }
+            }
+        }
+    }
+}

@@ -420,8 +420,10 @@ pub fn forecast(g: SVal, now: u64) -> Result<Forecast, Error> needs { win32.WinH
     forecast_from(raw, g, now)
 }
 
-pub fn default_grant() -> SVal {
-    default_for("", "", false)
+/// The capital of the user's region, or the closest match for the Windows time zone.
+pub fn default_grant() -> SVal needs { win32.Kernel32Geo } {
+    let country = win32.user_geo_country()
+    default_for(country, win32.local_tz_name(), country == "US")
 }
 
 pub fn default_for(country: str, zone: str, fahrenheit: bool) -> SVal {

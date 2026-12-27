@@ -2227,6 +2227,2154 @@ pub fn notification_watch_close(mut watch: NotificationWatch) needs { Kernel32 }
 }
 
 // ---------------------------------------------------------------------------
+// Live readers: SMTC sessions, tray icons, SystemIndex, notification folder.
+// Vtable slots, IIDs and struct offsets below match Windows SDK 10.0.26100.0.
+// ---------------------------------------------------------------------------
+
+pub shareable extern service MediaTraySys {
+    fn sleep(ms: u32) = "Sleep"
+    fn virtual_alloc_ex(process: u64, addr: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAllocEx"
+    fn virtual_free_ex(process: u64, addr: u64, bytes: u64, kind: u32) -> i32 = "VirtualFreeEx"
+    fn read_process_memory(process: u64, addr: u64, @ptr mut buf: [u8], bytes: u64, mut got: u64) -> i32 = "ReadProcessMemory"
+    fn send_message_timeout_w(
+        hwnd: u64,
+        msg: u32,
+        wp: u64,
+        lp: u64,
+        flags: u32,
+        timeout_ms: u32,
+        mut result: u64,
+    ) -> i64 = "SendMessageTimeoutW"
+    fn copy_image(handle: u64, kind: u32, cx: i32, cy: i32, flags: u32) -> u64 = "CopyImage"
+}
+
+pub shareable extern service MediaTrayWinRt {
+    fn ro_initialize(kind: u32) -> i32 = "RoInitialize"
+    fn ro_uninitialize() = "RoUninitialize"
+    fn ro_get_activation_factory(class_name: u64, iid: Guid, mut out: u64) -> i32 = "RoGetActivationFactory"
+    fn windows_create_string(@ptr text: [u16], len: u32, mut out: u64) -> i32 = "WindowsCreateString"
+    fn windows_delete_string(text: u64) -> i32 = "WindowsDeleteString"
+    fn windows_get_string_raw_buffer(text: u64, mut len: u32) -> u64 = "WindowsGetStringRawBuffer"
+}
+
+pub shareable extern service MediaTrayWinRtCall {
+    // Every getter or method that takes no input and returns one pointer-sized value.
+    @indirect fn get_u64(fp: u64, obj: u64, mut out: u64) -> i32
+    @indirect fn get_u32(fp: u64, obj: u64, mut out: u32) -> i32
+    @indirect fn get_i32(fp: u64, obj: u64, mut out: i32) -> i32
+    @indirect fn get_bool(fp: u64, obj: u64, mut out: u8) -> i32
+    // IVectorView<T>::GetAt (slot 6)
+    @indirect fn vector_get_at(fp: u64, obj: u64, index: u32, mut out: u64) -> i32
+    // IAsyncInfo::Cancel (slot 9)
+    @indirect fn async_cancel(fp: u64, obj: u64) -> i32
+    // IBufferFactory::Create (slot 6)
+    @indirect fn buffer_create(fp: u64, obj: u64, capacity: u32, mut out: u64) -> i32
+    // IInputStream::ReadAsync (slot 6)
+    @indirect fn stream_read_async(fp: u64, obj: u64, buffer: u64, count: u32, options: u32, mut out: u64) -> i32
+}
+
+pub shareable extern service MediaTrayOleDbCall {
+    // IDBInitialize::Initialize (slot 3)
+    @indirect fn db_initialize(fp: u64, obj: u64) -> i32
+    // IDBCreateSession::CreateSession and IDBCreateCommand::CreateCommand (slot 3)
+    @indirect fn db_create(fp: u64, obj: u64, outer: u64, iid: Guid, mut out: u64) -> i32
+    // ICommandProperties::SetProperties (slot 4)
+    @indirect fn command_set_properties(fp: u64, obj: u64, count: u32, mut sets: MtDbPropSet) -> i32
+    // ICommandText::SetCommandText (slot 7)
+    @indirect fn command_set_text(fp: u64, obj: u64, dialect: Guid, @ptr text: [u16]) -> i32
+    // ICommand::Execute (slot 4)
+    @indirect fn command_execute(fp: u64, obj: u64, outer: u64, iid: Guid, params: u64, affected: u64, mut rows: u64) -> i32
+    // IAccessor::CreateAccessor (slot 4)
+    @indirect fn accessor_create(
+        fp: u64,
+        obj: u64,
+        flags: u32,
+        count: u64,
+        @ptr bindings: [MtDbBinding],
+        row_size: u64,
+        mut accessor: u64,
+        status: u64,
+    ) -> i32
+    // IAccessor::ReleaseAccessor (slot 6)
+    @indirect fn accessor_release(fp: u64, obj: u64, accessor: u64, refs: u64) -> i32
+    // IRowset::GetData (slot 4)
+    @indirect fn rowset_get_data(fp: u64, obj: u64, row: u64, accessor: u64, @ptr mut data: [u8]) -> i32
+    // IRowset::GetNextRows (slot 5)
+    @indirect fn rowset_get_next_rows(
+        fp: u64,
+        obj: u64,
+        chapter: u64,
+        offset: i64,
+        count: i64,
+        mut obtained: u64,
+        mut rows: u64,
+    ) -> i32
+    // IRowset::ReleaseRows (slot 6)
+    @indirect fn rowset_release_rows(fp: u64, obj: u64, count: u64, rows: u64, options: u64, refs: u64, status: u64) -> i32
+}
+
+priv fn mt_rd_u64(data: [u8], off: u64) -> Option<(u64, u64)> {
+    let lo = mt_rd_u32(data, off)?
+    let hi = mt_rd_u32(data, lo.1)?
+    return .Some((lo.0.to_u64() | (hi.0.to_u64() << 32u64), hi.1))
+}
+
+/// Decode little-endian UTF-16 bytes from `off` up to a NUL or the end of `data`.
+priv fn mt_utf16_from_bytes(data: [u8], off: u64) -> str {
+    let units: Vec<u16> = []
+    let at = off
+    loop () {
+        let .Some(unit) = mt_rd_u16(data, at) else { break }
+        if unit.0 == 0u16 {
+            break
+        }
+        units.push(unit.0)
+        at = unit.1
+        continue()
+    }
+    from_utf16(units)
+}
+
+// --- SMTC media sessions ---------------------------------------------------
+
+priv const MT_RO_INIT_MULTITHREADED: u32 = 1u32
+priv const MT_ASYNC_TIMEOUT_MS: u64 = 5000u64
+priv const MT_MEDIA_PLAYING: i32 = 4i32
+priv const MT_MEDIA_PAUSED: i32 = 5i32
+priv const MT_MEDIA_SESSION_LIMIT: u32 = 64u32
+priv const MT_MEDIA_ART_LIMIT: u64 = 16_777_216u64
+
+// Session vtable slots.
+priv const MT_SLOT_TRY_PLAY: u64 = 10u64
+priv const MT_SLOT_TRY_PAUSE: u64 = 11u64
+priv const MT_SLOT_TRY_NEXT: u64 = 16u64
+priv const MT_SLOT_TRY_PREVIOUS: u64 = 17u64
+priv const MT_SLOT_TRY_TOGGLE: u64 = 20u64
+
+priv const MT_IID_IUNKNOWN: Guid = Guid {
+    data1: 0x00000000u32,
+    data2: 0x0000u16,
+    data3: 0x0000u16,
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+}
+
+priv const MT_IID_IASYNC_INFO: Guid = Guid {
+    data1: 0x00000036u32,
+    data2: 0x0000u16,
+    data3: 0x0000u16,
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+}
+
+priv const MT_IID_MEDIA_MANAGER_STATICS: Guid = Guid {
+    data1: 0x2050C4EEu32,
+    data2: 0x11A0u16,
+    data3: 0x57DEu16,
+    data4: [0xAEu8, 0xD7u8, 0xC9u8, 0x7Cu8, 0x70u8, 0x33u8, 0x82u8, 0x45u8],
+}
+
+priv const MT_IID_IRANDOM_ACCESS_STREAM: Guid = Guid {
+    data1: 0x905A0FE1u32,
+    data2: 0xBC53u16,
+    data3: 0x11DFu16,
+    data4: [0x8Cu8, 0x49u8, 0x00u8, 0x1Eu8, 0x4Fu8, 0xC6u8, 0x86u8, 0xDAu8],
+}
+
+priv const MT_IID_IINPUT_STREAM: Guid = Guid {
+    data1: 0x905A0FE2u32,
+    data2: 0xBC53u16,
+    data3: 0x11DFu16,
+    data4: [0x8Cu8, 0x49u8, 0x00u8, 0x1Eu8, 0x4Fu8, 0xC6u8, 0x86u8, 0xDAu8],
+}
+
+priv const MT_IID_IBUFFER_BYTE_ACCESS: Guid = Guid {
+    data1: 0x905A0FEFu32,
+    data2: 0xBC53u16,
+    data3: 0x11DFu16,
+    data4: [0x8Cu8, 0x49u8, 0x00u8, 0x1Eu8, 0x4Fu8, 0xC6u8, 0x86u8, 0xDAu8],
+}
+
+priv const MT_IID_IBUFFER_FACTORY: Guid = Guid {
+    data1: 0x71AF914Du32,
+    data2: 0xC10Fu16,
+    data3: 0x484Bu16,
+    data4: [0xBCu8, 0x50u8, 0x14u8, 0xBCu8, 0x62u8, 0x3Bu8, 0x3Au8, 0x27u8],
+}
+
+/// One playing or paused system media session.
+pub struct WinMediaSession {
+    pub app_id: str
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub playing: bool
+    pub can_play: bool
+    pub can_pause: bool
+    pub can_next: bool
+    pub can_prev: bool
+    /// The encoded cover image (PNG, JPEG, ...), empty when there is none.
+    pub art_bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct MtMediaCandidate {
+    session: u64
+    rank: i32
+    order: u64
+}
+
+@derive(Copy)
+priv struct MtMediaControls {
+    status: i32 = 0i32
+    play: bool = false
+    pause: bool = false
+    next: bool = false
+    prev: bool = false
+    toggle: bool = false
+}
+
+/// Session order of `Feed::match`: playing first, then the current session, then real apps
+/// before browsers.
+pub fn media_session_rank(playing: bool, current: bool, browser: bool) -> i32 {
+    let state = if playing { 10i32 } else { 2i32 }
+    let focus = if current { 4i32 } else { 0i32 }
+    let app = if browser { 0i32 } else { 1i32 }
+    state + focus + app
+}
+
+/// The session method to call for `action`, or 0 when the session does not allow it now.
+priv fn mt_media_command_slot(action: i32, controls: MtMediaControls) -> u64 {
+    let playing = controls.status == MT_MEDIA_PLAYING
+    let paused = controls.status == MT_MEDIA_PAUSED
+    if action == 0i32 {
+        if controls.toggle {
+            return MT_SLOT_TRY_TOGGLE
+        }
+        if playing && controls.pause {
+            return MT_SLOT_TRY_PAUSE
+        }
+        if paused && controls.play {
+            return MT_SLOT_TRY_PLAY
+        }
+        return 0u64
+    }
+    if action == 1i32 && paused {
+        if controls.play {
+            return MT_SLOT_TRY_PLAY
+        }
+        return if controls.toggle { MT_SLOT_TRY_TOGGLE } else { 0u64 }
+    }
+    if action == 2i32 && playing {
+        if controls.pause {
+            return MT_SLOT_TRY_PAUSE
+        }
+        return if controls.toggle { MT_SLOT_TRY_TOGGLE } else { 0u64 }
+    }
+    if action == 3i32 && controls.next {
+        return MT_SLOT_TRY_NEXT
+    }
+    if action == 4i32 && controls.prev {
+        return MT_SLOT_TRY_PREVIOUS
+    }
+    0u64
+}
+
+/// Activation factory of a WinRT class. The caller releases it. 0 on failure.
+priv fn mt_activation_factory(class_name: str, iid: Guid) -> u64 needs { MediaTrayWinRt } {
+    let name_w = to_utf16(class_name)
+    let name: u64 = 0u64
+    // WindowsCreateString copies the text, so nothing here has to keep a fixed address.
+    if MediaTrayWinRt.windows_create_string(name_w, (name_w.len() - 1u64).to_u32(), mut name) < 0i32 {
+        return 0u64
+    }
+    let factory: u64 = 0u64
+    let hr = MediaTrayWinRt.ro_get_activation_factory(name, iid, mut factory)
+    let _ = MediaTrayWinRt.windows_delete_string(name)
+    if hr < 0i32 { 0u64 } else { factory }
+}
+
+/// Call a getter that returns an interface pointer or HSTRING. 0 on failure.
+priv fn mt_rt_get(obj: u64, slot: u64) -> u64 needs { MediaTrayWinRtCall, std.Unsafe } {
+    if obj == 0u64 {
+        return 0u64
+    }
+    let out: u64 = 0u64
+    if MediaTrayWinRtCall.get_u64(vtable_slot(obj, slot), obj, mut out) < 0i32 { 0u64 } else { out }
+}
+
+priv fn mt_rt_flag(obj: u64, slot: u64) -> bool needs { MediaTrayWinRtCall, std.Unsafe } {
+    if obj == 0u64 {
+        return false
+    }
+    let out: u8 = 0u8
+    MediaTrayWinRtCall.get_bool(vtable_slot(obj, slot), obj, mut out) >= 0i32 && out != 0u8
+}
+
+priv fn mt_rt_text(obj: u64, slot: u64) -> str needs { MediaTrayWinRt, MediaTrayWinRtCall, std.Unsafe } {
+    let text = mt_rt_get(obj, slot)
+    // An empty HSTRING is a null handle.
+    if text == 0u64 {
+        return ""
+    }
+    let len: u32 = 0u32
+    let raw = MediaTrayWinRt.windows_get_string_raw_buffer(text, mut len)
+    let out = read_pwstr(raw, len.to_u64())
+    let _ = MediaTrayWinRt.windows_delete_string(text)
+    out
+}
+
+/// Wait at most five seconds for a WinRT async operation. False on error, cancel or timeout.
+priv fn mt_rt_wait(op: u64) -> bool needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRtCall, std.Unsafe
+} {
+    let .Some(info) = com_query_interface(op, MT_IID_IASYNC_INFO) else { return false }
+    defer { let _ = com_release(info) }
+    let start = Kernel32.get_tick_count64()
+    loop () {
+        let status: i32 = 0i32
+        if MediaTrayWinRtCall.get_i32(vtable_slot(info, 7u64), info, mut status) < 0i32 {
+            return false
+        }
+        // AsyncStatus: Started 0, Completed 1, Canceled 2, Error 3.
+        if status == 1i32 {
+            return true
+        }
+        if status != 0i32 {
+            return false
+        }
+        if Kernel32.get_tick_count64() - start >= MT_ASYNC_TIMEOUT_MS {
+            let _ = MediaTrayWinRtCall.async_cancel(vtable_slot(info, 9u64), info)
+            return false
+        }
+        MediaTraySys.sleep(4u32)
+        continue()
+    }
+}
+
+/// Finish and release `op`, and return the interface from its `GetResults` slot (0 on failure).
+priv fn mt_rt_await(op: u64, results_slot: u64) -> u64 needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRtCall, std.Unsafe
+} {
+    if op == 0u64 {
+        return 0u64
+    }
+    defer { let _ = com_release(op) }
+    if mt_rt_wait(op) { mt_rt_get(op, results_slot) } else { 0u64 }
+}
+
+/// Finish and release an `IAsyncOperation<bool>`.
+priv fn mt_rt_await_flag(op: u64) -> bool needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRtCall, std.Unsafe
+} {
+    if op == 0u64 {
+        return false
+    }
+    defer { let _ = com_release(op) }
+    mt_rt_wait(op) && mt_rt_flag(op, 8u64)
+}
+
+priv fn mt_media_manager() -> u64 needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRt, MediaTrayWinRtCall, std.Unsafe
+} {
+    let factory = mt_activation_factory(
+        "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager",
+        MT_IID_MEDIA_MANAGER_STATICS,
+    )
+    if factory == 0u64 {
+        return 0u64
+    }
+    defer { let _ = com_release(factory) }
+    // RequestAsync (slot 6)
+    mt_rt_await(mt_rt_get(factory, 6u64), 8u64)
+}
+
+/// Every session of `manager`. The caller releases them.
+priv fn mt_media_sessions(manager: u64) -> Vec<u64> needs { ComCall, MediaTrayWinRtCall, std.Unsafe } {
+    let out: Vec<u64> = []
+    // GetSessions (slot 7) returns an IVectorView.
+    let list = mt_rt_get(manager, 7u64)
+    if list == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(list) }
+    let count: u32 = 0u32
+    if MediaTrayWinRtCall.get_u32(vtable_slot(list, 7u64), list, mut count) < 0i32 {
+        return out
+    }
+    for i in 0u32..std.num.min(count, MT_MEDIA_SESSION_LIMIT) {
+        let session: u64 = 0u64
+        if MediaTrayWinRtCall.vector_get_at(vtable_slot(list, 6u64), list, i, mut session) >= 0i32 && session != 0u64 {
+            out.push(session)
+        }
+    }
+    out
+}
+
+priv fn mt_release_all(objects: [u64]) needs { ComCall, std.Unsafe } {
+    for obj in objects {
+        let _ = com_release(obj)
+    }
+}
+
+/// COM identity of an object, valid while the object is alive.
+priv fn mt_com_identity(obj: u64) -> u64 needs { ComCall, std.Unsafe } {
+    let .Some(unknown) = com_query_interface(obj, MT_IID_IUNKNOWN) else { return 0u64 }
+    let _ = com_release(unknown)
+    unknown
+}
+
+/// Playback status and enabled controls. Status 0 when the session has no playback info.
+priv fn mt_media_controls(session: u64) -> MtMediaControls needs {
+    ComCall, MediaTrayWinRtCall, std.Unsafe
+} {
+    let info = mt_rt_get(session, 9u64)
+    if info == 0u64 {
+        return MtMediaControls {}
+    }
+    defer { let _ = com_release(info) }
+    let status: i32 = 0i32
+    if MediaTrayWinRtCall.get_i32(vtable_slot(info, 7u64), info, mut status) < 0i32 {
+        return MtMediaControls {}
+    }
+    let controls = mt_rt_get(info, 6u64)
+    if controls == 0u64 {
+        return MtMediaControls { status }
+    }
+    defer { let _ = com_release(controls) }
+    MtMediaControls {
+        status,
+        play: mt_rt_flag(controls, 6u64),
+        pause: mt_rt_flag(controls, 7u64),
+        next: mt_rt_flag(controls, 12u64),
+        prev: mt_rt_flag(controls, 13u64),
+        toggle: mt_rt_flag(controls, 16u64),
+    }
+}
+
+/// Read an `IRandomAccessStreamReference` completely, up to 16 MiB. Empty on any failure.
+priv fn mt_stream_reference_bytes(reference: u64) -> Vec<u8> needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRt, MediaTrayWinRtCall, std.Unsafe
+} {
+    let out: Vec<u8> = []
+    // OpenReadAsync (slot 6) yields an IRandomAccessStreamWithContentType.
+    let content = mt_rt_await(mt_rt_get(reference, 6u64), 8u64)
+    if content == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(content) }
+    let .Some(random) = com_query_interface(content, MT_IID_IRANDOM_ACCESS_STREAM) else { return out }
+    defer { let _ = com_release(random) }
+    let size = mt_rt_get(random, 6u64)
+    if size == 0u64 || size > MT_MEDIA_ART_LIMIT {
+        return out
+    }
+    let .Some(input) = com_query_interface(content, MT_IID_IINPUT_STREAM) else { return out }
+    defer { let _ = com_release(input) }
+    let factory = mt_activation_factory("Windows.Storage.Streams.Buffer", MT_IID_IBUFFER_FACTORY)
+    if factory == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(factory) }
+    let buffer: u64 = 0u64
+    if MediaTrayWinRtCall.buffer_create(vtable_slot(factory, 6u64), factory, size.to_u32(), mut buffer) < 0i32
+        || buffer == 0u64
+    {
+        return out
+    }
+    defer { let _ = com_release(buffer) }
+    let op: u64 = 0u64
+    if MediaTrayWinRtCall.stream_read_async(vtable_slot(input, 6u64), input, buffer, size.to_u32(), 0u32, mut op) < 0i32 {
+        return out
+    }
+    // IAsyncOperationWithProgress keeps GetResults in slot 10. The stream may return its own buffer.
+    let filled = mt_rt_await(op, 10u64)
+    if filled == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(filled) }
+    let len: u32 = 0u32
+    if MediaTrayWinRtCall.get_u32(vtable_slot(filled, 7u64), filled, mut len) < 0i32 || len.to_u64() != size {
+        return out
+    }
+    let .Some(access) = com_query_interface(filled, MT_IID_IBUFFER_BYTE_ACCESS) else { return out }
+    defer { let _ = com_release(access) }
+    let raw = mt_rt_get(access, 3u64)
+    if raw == 0u64 {
+        return out
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(size)
+    let p = std.ffi.Ptr.from_raw<u8>(raw)
+    for i in 0..size {
+        bytes.push(p.add(i).read())
+    }
+    bytes
+}
+
+priv fn mt_read_media_session(session: u64) -> Option<WinMediaSession> needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRt, MediaTrayWinRtCall, std.Unsafe
+} {
+    let controls = mt_media_controls(session)
+    if controls.status != MT_MEDIA_PLAYING && controls.status != MT_MEDIA_PAUSED {
+        return .None
+    }
+    let title = ""
+    let artist = ""
+    let album = ""
+    let art_bytes: Vec<u8> = []
+    // TryGetMediaPropertiesAsync (slot 7). A session without properties is still controllable.
+    let props = mt_rt_await(mt_rt_get(session, 7u64), 8u64)
+    if props != 0u64 {
+        defer { let _ = com_release(props) }
+        title = mt_rt_text(props, 6u64)
+        artist = mt_rt_text(props, 9u64)
+        album = mt_rt_text(props, 10u64)
+        let thumbnail = mt_rt_get(props, 15u64)
+        if thumbnail != 0u64 {
+            defer { let _ = com_release(thumbnail) }
+            art_bytes = mt_stream_reference_bytes(thumbnail)
+        }
+    }
+    return .Some(WinMediaSession {
+        app_id: mt_rt_text(session, 6u64),
+        title,
+        artist,
+        album,
+        playing: controls.status == MT_MEDIA_PLAYING,
+        can_play: controls.play || controls.toggle,
+        can_pause: controls.pause || controls.toggle,
+        can_next: controls.next,
+        can_prev: controls.prev,
+        art_bytes,
+    })
+}
+
+/// Read every playing or paused system media session, best match first (`fm_media_read`).
+///
+/// Blocks for up to five seconds per WinRT operation, so call it from a worker thread. A thread
+/// that calls this often should keep its own COM apartment open.
+pub fn read_media_sessions() -> Vec<WinMediaSession> needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRt, MediaTrayWinRtCall, std.Unsafe
+} {
+    let out: Vec<WinMediaSession> = []
+    let hr = MediaTrayWinRt.ro_initialize(MT_RO_INIT_MULTITHREADED)
+    if hr < 0i32 && hr != SC_RPC_E_CHANGED_MODE {
+        return out
+    }
+    defer { if hr >= 0i32 { MediaTrayWinRt.ro_uninitialize() } }
+    let manager = mt_media_manager()
+    if manager == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(manager) }
+    // GetCurrentSession (slot 6)
+    let current = mt_rt_get(manager, 6u64)
+    defer { let _ = com_release(current) }
+    let current_id = mt_com_identity(current)
+    let sessions = mt_media_sessions(manager)
+    defer { mt_release_all(sessions) }
+    let ranked: Vec<MtMediaCandidate> = []
+    for i in 0..sessions.len() {
+        let session = sessions[i]
+        let playing = mt_media_controls(session).status == MT_MEDIA_PLAYING
+        let is_current = current_id != 0u64 && mt_com_identity(session) == current_id
+        let browser = media_is_browser_aumid(media_lower(mt_rt_text(session, 6u64)))
+        ranked.push(MtMediaCandidate {
+            session,
+            rank: media_session_rank(playing, is_current, browser),
+            order: i,
+        })
+    }
+    ranked.sort_by { x, y =>
+        if x.rank > y.rank {
+            Ordering.Less
+        } else if x.rank < y.rank {
+            Ordering.Greater
+        } else if x.order < y.order {
+            Ordering.Less
+        } else if x.order > y.order {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    for c in ranked {
+        if mt_read_media_session(c.session) is .Some(item) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// Control the media session of `app_id`: 0 play/pause, 1 play, 2 pause, 3 next, 4 previous.
+///
+/// False when no session matches, when two sessions match equally well, or when the session does
+/// not allow the action in its present state.
+pub fn media_session_command(app_id: str, action: i32) -> bool needs {
+    ComCall, Kernel32, MediaTraySys, MediaTrayWinRt, MediaTrayWinRtCall, std.Unsafe
+} {
+    if app_id.is_empty() || action < 0i32 || action > 4i32 {
+        return false
+    }
+    let hr = MediaTrayWinRt.ro_initialize(MT_RO_INIT_MULTITHREADED)
+    if hr < 0i32 && hr != SC_RPC_E_CHANGED_MODE {
+        return false
+    }
+    defer { if hr >= 0i32 { MediaTrayWinRt.ro_uninitialize() } }
+    let manager = mt_media_manager()
+    if manager == 0u64 {
+        return false
+    }
+    defer { let _ = com_release(manager) }
+    let sessions = mt_media_sessions(manager)
+    defer { mt_release_all(sessions) }
+    let key = media_key(app_id)
+    let best = 0i32
+    let selected: u64 = 0u64
+    let ambiguous = false
+    for i in 0..sessions.len() {
+        let session = sessions[i]
+        let score = media_affinity(mt_rt_text(session, 6u64), app_id, key)
+        if score == 0i32 {
+            continue
+        }
+        let status = mt_media_controls(session).status
+        if status == MT_MEDIA_PLAYING {
+            score += 1i32
+        } else if status != MT_MEDIA_PAUSED {
+            continue
+        }
+        if score > best {
+            best = score
+            selected = session
+            ambiguous = false
+        } else if score == best {
+            ambiguous = true
+        }
+    }
+    if selected == 0u64 || ambiguous {
+        return false
+    }
+    let slot = mt_media_command_slot(action, mt_media_controls(selected))
+    slot != 0u64 && mt_rt_await_flag(mt_rt_get(selected, slot))
+}
+
+// --- Notification area toolbars --------------------------------------------
+
+priv const MT_PROCESS_VM_OPERATION: u32 = 0x8u32
+priv const MT_PROCESS_VM_READ: u32 = 0x10u32
+priv const MT_MEM_COMMIT_RESERVE: u32 = 0x3000u32
+priv const MT_MEM_RELEASE: u32 = 0x8000u32
+priv const MT_PAGE_READWRITE: u32 = 0x4u32
+priv const MT_SMTO_ABORTIFHUNG: u32 = 0x2u32
+priv const MT_TRAY_SEND_TIMEOUT_MS: u32 = 500u32
+priv const MT_TRAY_REMOTE_BYTES: u64 = 8192u64
+priv const MT_TRAY_TIP_LIMIT: u64 = 1024u64
+priv const MT_TRAY_ICON_LIMIT: u64 = 256u64
+priv const MT_TB_GETBUTTON: u32 = 0x417u32
+priv const MT_TB_BUTTONCOUNT: u32 = 0x418u32
+priv const MT_TB_GETBUTTONTEXTW: u32 = 0x44Bu32
+priv const MT_TBSTATE_HIDDEN: u8 = 0x8u8
+/// 64-bit TBBUTTON: iBitmap 0, idCommand 4, fsState 8, fsStyle 9, dwData 16, iString 24.
+priv const MT_TBBUTTON_SIZE: u64 = 32u64
+/// 64-bit TRAYDATA: hwnd 0, uID 8, uCallbackMessage 12, reserved 16, hIcon 24.
+priv const MT_TRAYDATA_SIZE: u64 = 32u64
+priv const MT_IMAGE_ICON: u32 = 1u32
+priv const MT_TRAY_ICON_EDGE: i32 = 32i32
+
+priv const MT_WM_CONTEXTMENU: u32 = 0x7Bu32
+priv const MT_WM_LBUTTONDOWN: u32 = 0x201u32
+priv const MT_WM_LBUTTONUP: u32 = 0x202u32
+priv const MT_WM_LBUTTONDBLCLK: u32 = 0x203u32
+priv const MT_WM_RBUTTONDOWN: u32 = 0x204u32
+priv const MT_WM_RBUTTONUP: u32 = 0x205u32
+/// WM_USER, which is also NIN_SELECT.
+priv const MT_NIN_SELECT: u32 = 0x400u32
+
+/// One notification icon. Icons read through UI Automation have an `id` and are clicked with
+/// `tray_click_uia`. Icons of the classic toolbars have a `hwnd` and are clicked with
+/// `tray_click_icon`.
+pub struct WinTrayIcon {
+    /// Window that receives the callback. 0 for UI Automation icons, like `uid` and `callback_msg`.
+    pub hwnd: u64
+    pub uid: u32
+    pub callback_msg: u32
+    /// NOTIFYICON_VERSION of the icon. 0 here: the toolbar data does not hold it.
+    pub version: u32
+    pub tooltip: str
+    /// Icon GUID as hex. Empty here: the toolbar data does not hold it.
+    pub guid_hex: str
+    /// Executable of the icon. For UI Automation icons it comes from `NotifyIconSettings` and is
+    /// empty when no record matches clearly.
+    pub process_path: str
+    pub overflow: bool
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+    /// UI Automation runtime id, valid while Explorer keeps the button. Empty for toolbar icons.
+    pub id: str = ""
+    /// Screen rectangle reported by UI Automation.
+    pub uia_bounds: Rect = Rect {}
+    /// `NotifyIconSettings` says the user moved this icon out of the overflow.
+    pub promoted: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct MtTrayButton {
+    command: u32
+    hidden: bool
+    data: u64
+}
+
+@derive(Copy, Eq)
+priv struct MtTrayData {
+    hwnd: u64
+    uid: u32
+    callback_msg: u32
+    hicon: u64
+}
+
+priv fn mt_parse_tray_button(bytes: [u8]) -> Option<MtTrayButton> {
+    if bytes.len() < MT_TBBUTTON_SIZE {
+        return .None
+    }
+    let command = mt_rd_u32(bytes, 4u64)?
+    let data = mt_rd_u64(bytes, 16u64)?
+    return .Some(MtTrayButton {
+        command: command.0,
+        hidden: (bytes[8] & MT_TBSTATE_HIDDEN) != 0u8,
+        data: data.0,
+    })
+}
+
+priv fn mt_parse_tray_data(bytes: [u8]) -> Option<MtTrayData> {
+    if bytes.len() < MT_TRAYDATA_SIZE {
+        return .None
+    }
+    let hwnd = mt_rd_u64(bytes, 0u64)?
+    let uid = mt_rd_u32(bytes, 8u64)?
+    let callback = mt_rd_u32(bytes, 12u64)?
+    let hicon = mt_rd_u64(bytes, 24u64)?
+    return .Some(MtTrayData {
+        hwnd: hwnd.0,
+        uid: uid.0,
+        callback_msg: callback.0,
+        hicon: hicon.0,
+    })
+}
+
+/// Combine 32-bit BGRA colour and mask pixels into straight RGBA. Icons without an alpha channel
+/// take their transparency from the mask, where white means transparent.
+priv fn mt_tray_icon_pixels(color: [u8], mask: [u8]) -> Vec<u8> {
+    let pixels = color.len() / 4u64
+    let has_alpha = false
+    for p in 0..pixels {
+        if color[p * 4u64 + 3u64] != 0u8 {
+            has_alpha = true
+            break
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(pixels * 4u64)
+    for p in 0..pixels {
+        let i = p * 4u64
+        let alpha = if has_alpha {
+            color[i + 3u64]
+        } else if i < mask.len() && mask[i] != 0u8 {
+            0u8
+        } else {
+            255u8
+        }
+        out.push(color[i + 2u64])
+        out.push(color[i + 1u64])
+        out.push(color[i])
+        out.push(alpha)
+    }
+    out
+}
+
+priv fn mt_bitmap_bgra(hbm: u64, w: i32, h: i32) -> Option<Vec<u8>> needs { Gdi32 } {
+    let bits = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let dc = Gdi32.create_compatible_dc(0u64)
+    if dc == 0u64 {
+        return .None
+    }
+    let bmi = BitmapInfoHeader { bi_width: w, bi_height: -h }
+    let lines = Gdi32.get_di_bits(dc, hbm, 0u32, h.to_u32(), mut bits, mut bmi, DIB_RGB_COLORS)
+    let _ = Gdi32.delete_dc(dc)
+    if lines != h {
+        return .None
+    }
+    return .Some(bits)
+}
+
+/// Copy another process's icon to straight RGBA at 32x32, or at its own size if scaling fails.
+priv fn mt_tray_icon_bitmap(hicon: u64) -> Option<RawBitmap> needs { Gdi32, User32Icon, MediaTraySys } {
+    if hicon == 0u64 {
+        return .None
+    }
+    let scaled = MediaTraySys.copy_image(hicon, MT_IMAGE_ICON, MT_TRAY_ICON_EDGE, MT_TRAY_ICON_EDGE, 0u32)
+    // Destroy only the copy. The original belongs to the application.
+    defer { if scaled != 0u64 { let _ = User32Icon.destroy_icon(scaled) } }
+    let info = IconInfo {}
+    let source = if scaled != 0u64 { scaled } else { hicon }
+    if User32Icon.get_icon_info(source, mut info) == 0i32 {
+        return .None
+    }
+    let color_bm = info.hbm_color
+    let mask_bm = info.hbm_mask
+    defer {
+        if color_bm != 0u64 { let _ = Gdi32.delete_object(color_bm) }
+        if mask_bm != 0u64 { let _ = Gdi32.delete_object(mask_bm) }
+    }
+    let monochrome = color_bm == 0u64
+    let bm = BitmapStruct {}
+    let shape_bm = if monochrome { mask_bm } else { color_bm }
+    if Gdi32.get_object_bitmap(shape_bm, 32i32, mut bm) == 0i32 {
+        return .None
+    }
+    let w = bm.bm_width
+    // A monochrome icon stores its AND mask above its XOR image in one bitmap.
+    let h = if monochrome { bm.bm_height / 2i32 } else { bm.bm_height }
+    if w <= 0i32 || h <= 0i32 || w > 256i32 || h > 256i32 {
+        return .None
+    }
+    let rgba: Vec<u8> = []
+    if monochrome {
+        let both = mt_bitmap_bgra(mask_bm, w, h * 2i32)?
+        let half = both.len() / 2u64
+        rgba = mt_tray_icon_pixels(both[half..], both[0..half])
+    } else {
+        let color = mt_bitmap_bgra(color_bm, w, h)?
+        let mask = mt_bitmap_bgra(mask_bm, w, h) ?? []
+        rgba = mt_tray_icon_pixels(color, mask)
+    }
+    return .Some(RawBitmap { w: w.to_u32(), h: h.to_u32(), rgba })
+}
+
+/// Send to an Explorer window without waiting for a hung one. `.None` on timeout or failure.
+priv fn mt_tray_send(hwnd: u64, msg: u32, wp: u64, lp: u64) -> Option<u64> needs { MediaTraySys } {
+    let result: u64 = 0u64
+    if MediaTraySys.send_message_timeout_w(
+        hwnd,
+        msg,
+        wp,
+        lp,
+        MT_SMTO_ABORTIFHUNG,
+        MT_TRAY_SEND_TIMEOUT_MS,
+        mut result,
+    ) == 0i64 {
+        return .None
+    }
+    return .Some(result)
+}
+
+priv fn mt_read_remote(process: u64, addr: u64, bytes: u64) -> Option<Vec<u8>> needs { MediaTraySys } {
+    if addr == 0u64 || bytes == 0u64 {
+        return .None
+    }
+    let buf = Vec.filled(bytes, 0u8)
+    let got: u64 = 0u64
+    if MediaTraySys.read_process_memory(process, addr, mut buf, bytes, mut got) == 0i32 || got != bytes {
+        return .None
+    }
+    return .Some(buf)
+}
+
+priv fn mt_find_child(parent: u64, class_name: str) -> u64 needs { SystemControlsApi } {
+    // A null parent would search the desktop instead.
+    if parent == 0u64 {
+        return 0u64
+    }
+    let cls = to_utf16(class_name)
+    SystemControlsApi.find_window_ex_w(parent, 0u64, cls, 0u64)
+}
+
+priv fn mt_window_pid(hwnd: u64) -> u32 needs { User32Win } {
+    let pid: u32 = 0u32
+    if hwnd == 0u64 || User32Win.get_window_thread_process_id(hwnd, mut pid) == 0u32 { 0u32 } else { pid }
+}
+
+priv fn mt_read_tray_toolbar(toolbar: u64, shell_pid: u32, overflow: bool, mut out: Vec<WinTrayIcon>) needs {
+    User32Win, User32Icon, Gdi32, Kernel32, Kernel32Sys, MediaTraySys
+} {
+    // Only ever open the process that owns the shell window.
+    if mt_window_pid(toolbar) != shell_pid {
+        return
+    }
+    let count = mt_tray_send(toolbar, MT_TB_BUTTONCOUNT, 0u64, 0u64) ?? 0u64
+    if count == 0u64 {
+        return
+    }
+    let process = Kernel32Sys.open_process(MT_PROCESS_VM_OPERATION | MT_PROCESS_VM_READ, 0i32, shell_pid)
+    if process == 0u64 {
+        return
+    }
+    defer { let _ = Kernel32.close_handle(process) }
+    let remote = MediaTraySys.virtual_alloc_ex(
+        process,
+        0u64,
+        MT_TRAY_REMOTE_BYTES,
+        MT_MEM_COMMIT_RESERVE,
+        MT_PAGE_READWRITE,
+    )
+    if remote == 0u64 {
+        return
+    }
+    // After a timeout Explorer may still write to this block. Freeing it then would crash
+    // Explorer, so that one case leaves 8 KiB behind.
+    let in_use = false
+    defer { if !in_use { let _ = MediaTraySys.virtual_free_ex(process, remote, 0u64, MT_MEM_RELEASE) } }
+    let path_buf = Vec.filled(1024u64, 0u16)
+    for i in 0..std.num.min(count, MT_TRAY_ICON_LIMIT) {
+        let .Some(found) = mt_tray_send(toolbar, MT_TB_GETBUTTON, i, remote) else {
+            in_use = true
+            return
+        }
+        if found == 0u64 {
+            continue
+        }
+        let .Some(button_bytes) = mt_read_remote(process, remote, MT_TBBUTTON_SIZE) else { continue }
+        let .Some(button) = mt_parse_tray_button(button_bytes) else { continue }
+        if button.hidden {
+            continue
+        }
+        let .Some(data_bytes) = mt_read_remote(process, button.data, MT_TRAYDATA_SIZE) else { continue }
+        let .Some(data) = mt_parse_tray_data(data_bytes) else { continue }
+        // Explorer keeps icons of dead processes until the pointer moves over them.
+        let owner = mt_window_pid(data.hwnd)
+        if owner == 0u32 {
+            continue
+        }
+        // Ask for the length first: the message itself has no buffer size.
+        let tooltip = ""
+        let tip_len = mt_tray_send(toolbar, MT_TB_GETBUTTONTEXTW, button.command.to_u64(), 0u64) ?? 0u64
+        if tip_len > 0u64 && tip_len <= MT_TRAY_TIP_LIMIT {
+            if mt_tray_send(toolbar, MT_TB_GETBUTTONTEXTW, button.command.to_u64(), remote).is_none() {
+                in_use = true
+                return
+            }
+            if mt_read_remote(process, remote, tip_len * 2u64) is .Some(tip_bytes) {
+                tooltip = mt_utf16_from_bytes(tip_bytes, 0u64)
+            }
+        }
+        let bitmap = mt_tray_icon_bitmap(data.hicon) ?? RawBitmap { w: 0u32, h: 0u32, rgba: [] }
+        out.push(WinTrayIcon {
+            hwnd: data.hwnd,
+            uid: data.uid,
+            callback_msg: data.callback_msg,
+            version: 0u32,
+            tooltip,
+            guid_hex: "",
+            process_path: query_process_exe(owner, mut path_buf),
+            overflow,
+            w: bitmap.w,
+            h: bitmap.h,
+            rgba: bitmap.rgba,
+        })
+    }
+}
+
+// --- Notification area through UI Automation -------------------------------
+// Port of `visit`, `activate` and `tb_tray` from `native/systray.cpp`. Vtable slots and ids are
+// from UIAutomationClient.h in Windows SDK 10.0.26100.0.
+
+priv const MT_IID_INVOKE_PATTERN: Guid = Guid {
+    data1: 0xFB377FBEu32,
+    data2: 0x8EA6u16,
+    data3: 0x46D5u16,
+    data4: [0x9Cu8, 0x73u8, 0x64u8, 0x99u8, 0x64u8, 0x2Du8, 0x30u8, 0x59u8],
+}
+
+priv const MT_IID_UIA_ELEMENT3: Guid = Guid {
+    data1: 0x8471DF34u32,
+    data2: 0xAEE0u16,
+    data3: 0x4A01u16,
+    data4: [0xA7u8, 0xDEu8, 0x7Du8, 0xB9u8, 0xAFu8, 0x12u8, 0xC2u8, 0x96u8],
+}
+
+priv const MT_UIA_INVOKE_PATTERN_ID: i32 = 10000i32
+priv const MT_UIA_CONTROL_TYPE_PROPERTY_ID: i32 = 30003i32
+priv const MT_UIA_NAME_PROPERTY_ID: i32 = 30005i32
+priv const MT_UIA_CLASS_NAME_PROPERTY_ID: i32 = 30012i32
+priv const MT_UIA_BUTTON_CONTROL_TYPE_ID: u64 = 50000u64
+priv const MT_GA_ROOT: u32 = 2u32
+priv const MT_GW_CHILD: u32 = 5u32
+priv const MT_ASFW_ANY: u32 = 0xFFFFFFFFu32
+priv const MT_MK_LBUTTON: u64 = 1u64
+priv const MT_MK_RBUTTON: u64 = 2u64
+priv const MT_TRAY_WINDOW_LIMIT: u64 = 4096u64
+priv const MT_XAML_BRIDGE_CLASS: str = "Windows.UI.Composition.DesktopWindowContentBridge"
+
+pub shareable extern service MediaTrayUia {
+    // POINT is passed by value, which on x64 is one register: x in the low half, y in the high.
+    fn window_from_point(point: u64) -> u64 = "WindowFromPoint"
+    fn get_ancestor(hwnd: u64, flags: u32) -> u64 = "GetAncestor"
+    fn screen_to_client(hwnd: u64, mut point: Point) -> i32 = "ScreenToClient"
+    fn extract_icon_ex_w(@ptr path: [u16], index: i32, mut large: u64, small: u64, count: u32) -> u32 = "ExtractIconExW"
+    fn safe_array_get_lbound(array: u64, dim: u32, mut bound: i32) -> i32 = "SafeArrayGetLBound"
+    fn safe_array_get_ubound(array: u64, dim: u32, mut bound: i32) -> i32 = "SafeArrayGetUBound"
+    fn safe_array_get_i32(array: u64, mut index: i32, mut out: i32) -> i32 = "SafeArrayGetElement"
+    fn safe_array_destroy(array: u64) -> i32 = "SafeArrayDestroy"
+    // IUIAutomation::CompareElements (slot 3)
+    @indirect fn uia_compare_elements(fp: u64, obj: u64, a: u64, b: u64, mut same: i32) -> i32
+    // IUIAutomation::ElementFromPoint (slot 7)
+    @indirect fn uia_element_from_point(fp: u64, obj: u64, point: u64, mut out: u64) -> i32
+    // IUIAutomationElement::GetRuntimeId (slot 4)
+    @indirect fn element_runtime_id(fp: u64, obj: u64, mut array: u64) -> i32
+    // IUIAutomationElement::FindAll (slot 6)
+    @indirect fn element_find_all(fp: u64, obj: u64, scope: i32, cond: u64, mut out: u64) -> i32
+    // IUIAutomationElement::GetCurrentPropertyValue (slot 10)
+    @indirect fn element_property(fp: u64, obj: u64, prop: i32, mut value: UiVariant) -> i32
+    // IUIAutomationElement::GetCurrentPatternAs (slot 14)
+    @indirect fn element_pattern_as(fp: u64, obj: u64, pattern: i32, iid: Guid, mut out: u64) -> i32
+    // IUIAutomationElement3::ShowContextMenu (slot 91)
+    @indirect fn element_show_context_menu(fp: u64, obj: u64) -> i32
+    // IUIAutomationElementArray::get_Length (slot 3)
+    @indirect fn array_length(fp: u64, obj: u64, mut count: i32) -> i32
+    // IUIAutomationElementArray::GetElement (slot 4)
+    @indirect fn array_element(fp: u64, obj: u64, index: i32, mut out: u64) -> i32
+    // IUIAutomationInvokePattern::Invoke (slot 3)
+    @indirect fn pattern_invoke(fp: u64, obj: u64) -> i32
+}
+
+/// A `NotifyIconSettings` record prepared for matching.
+priv struct MtTrayApp {
+    path: str
+    tip: str
+    stem: str
+    promoted: bool
+}
+
+priv struct MtTrayMatch {
+    path: str
+    promoted: bool
+}
+
+/// Where a button of this class counts as a notification icon.
+@derive(Copy, Eq)
+priv enum MtTrayPlace {
+    Nowhere
+    Anywhere
+    InsideTray
+}
+
+/// One UI Automation subtree to search. `root` is the top-level window that must own a click.
+@derive(Copy)
+priv struct MtTrayArea {
+    root: u64
+    target: u64
+    main: bool
+}
+
+/// The button to activate. An empty `id` lists every button instead.
+priv struct MtTrayRequest {
+    id: str = ""
+    name: str = ""
+    right_click: bool = false
+}
+
+priv struct MtUiaButton {
+    id: str
+    name: str
+    path: str
+    promoted: bool
+    main: bool
+    bounds: Rect
+}
+
+/// `identity` of `right/systray.rs`: the stable part of a changing tooltip, in lower case.
+priv fn mt_tray_identity(label: str) -> str {
+    let lines = label.trim().lines()
+    let line = if lines.is_empty() { "" } else { lines[0].clone() }
+    for sep in [" - ", " – ", " — ", ": "] {
+        let at = line.find(sep) catch { NotFound => line.len() }
+        if at < line.len() {
+            line = line[0..at].clone()
+        }
+    }
+    mt_fold_ci(std.text.join(line.split_whitespace(), " "))
+}
+
+/// `local_exe`: a plain `X:\...\name.exe` path. Registry text must not reach a network share.
+priv fn mt_local_exe(path: str) -> bool {
+    if path.len() < 8u64 || !std.text.lower(path).ends_with(".exe") {
+        return false
+    }
+    let drive = path.byte(0)
+    let letter = (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
+    if !letter || path.byte(1) != ':' || path.byte(2) != '\\' {
+        return false
+    }
+    for i in 3u64..path.len() {
+        let b = path.byte(i)
+        if b == ':' || b == '"' || b == '/' || b == 0u8 {
+            return false
+        }
+    }
+    for part in path.split("\\") {
+        if part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mt_tray_app(meta: TrayMetadata) -> Option<MtTrayApp> {
+    if !mt_local_exe(meta.path) {
+        return .None
+    }
+    let base = mt_last_path_component(meta.path)
+    let stem = mt_fold_ci(base[0..base.len() - 4u64])
+    return .Some(MtTrayApp {
+        path: meta.path.clone(),
+        tip: mt_tray_identity(meta.tip),
+        stem,
+        promoted: meta.promoted,
+    })
+}
+
+priv fn mt_tray_apps(rows: [TrayMetadata]) -> Vec<MtTrayApp> {
+    let out: Vec<MtTrayApp> = []
+    for row in rows {
+        if mt_tray_app(row) is .Some(app) {
+            out.push(app.clone())
+        }
+    }
+    out
+}
+
+/// `match_metadata`: a tooltip match beats a file name match, and two different executables with
+/// equally good matches give no answer.
+priv fn mt_tray_match(label: str, apps: [MtTrayApp]) -> Option<MtTrayMatch> {
+    let name = mt_tray_identity(label)
+    let best = 0i32
+    let path = ""
+    let promoted = false
+    for app in apps {
+        let score = if !app.tip.is_empty() && app.tip == name {
+            2i32
+        } else if app.stem.len() >= 3u64 && (app.stem == name || name.starts_with("${app.stem} ")) {
+            1i32
+        } else {
+            0i32
+        }
+        if score == 0i32 || score < best {
+            continue
+        }
+        if score > best {
+            best = score
+            path = app.path.clone()
+            promoted = app.promoted
+            continue
+        }
+        if !path.is_empty() && !std.text.eq_ignore_ascii_case(path, app.path) {
+            path = ""
+        }
+        promoted = promoted || app.promoted
+    }
+    if path.is_empty() {
+        return .None
+    }
+    return .Some(MtTrayMatch { path, promoted })
+}
+
+/// `language_button`: Explorer's own `CES` or `EN` button, which is not a notification icon.
+priv fn mt_tray_language_button(label: str, path: str) -> bool {
+    let name = label.trim()
+    if name.len() < 2u64 || name.len() > 3u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 'A' || b > 'Z' {
+            return false
+        }
+    }
+    path.is_empty() || std.text.eq_ignore_ascii_case(mt_last_path_component(path), "explorer.exe")
+}
+
+/// The class filter of `visit`. A classic toolbar on the main bar also holds task buttons, so
+/// there only buttons inside `TrayNotifyWnd` count.
+priv fn mt_tray_place(aid: str, cls: str, main: bool) -> MtTrayPlace {
+    if cls == "SystemTray.NormalButton"
+        || cls == "SystemTray.NotifyIconView"
+        || cls == "SystemTray.AccentText"
+        || aid == "SystemTray.NotifyIconView"
+    {
+        return MtTrayPlace.Anywhere
+    }
+    if cls != "ToolbarWindow32" {
+        return MtTrayPlace.Nowhere
+    }
+    if main { MtTrayPlace.InsideTray } else { MtTrayPlace.Anywhere }
+}
+
+/// Decide whether a UI Automation button is a notification icon, and join its metadata.
+/// `.None` for shell chrome, the language button and unrelated buttons.
+priv fn mt_tray_accept(
+    aid: str,
+    cls: str,
+    name: str,
+    main: bool,
+    in_tray: bool,
+    apps: [MtTrayApp],
+) -> Option<MtTrayMatch> {
+    let place = mt_tray_place(aid, cls, main)
+    if name.is_empty() || place == MtTrayPlace.Nowhere || (place == MtTrayPlace.InsideTray && !in_tray) {
+        return .None
+    }
+    let found = mt_tray_match(name, apps) ?? MtTrayMatch { path: "", promoted: false }
+    let language = mt_tray_language_button(name, found.path)
+    let has_exe = !found.path.is_empty() && !language
+    if language || tray_kind(aid, cls, name, main, has_exe) != 0i32 {
+        return .None
+    }
+    return .Some(found)
+}
+
+priv fn mt_pack_point(p: Point) -> u64 {
+    p.x.to_u32().to_u64() | (p.y.to_u32().to_u64() << 32u64)
+}
+
+/// MAKELPARAM of a client point.
+priv fn mt_point_lparam(p: Point) -> i64 {
+    ((p.x.to_u32() & 0xFFFFu32) | ((p.y.to_u32() & 0xFFFFu32) << 16u32)).to_i64()
+}
+
+/// PtInRect: the right and bottom edges are outside.
+priv fn mt_rect_holds(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+priv fn mt_uia_text(el: u64, prop: i32) -> str needs { MediaTrayUia, SystemControlsApi, std.Unsafe } {
+    let value = UiVariant {}
+    let hr = MediaTrayUia.element_property(vtable_slot(el, 10u64), el, prop, mut value)
+    let text = if hr >= 0i32 && value.vt == SC_VT_BSTR { read_pwstr(value.val_lo) } else { "" }
+    let _ = SystemControlsApi.variant_clear(mut value)
+    text
+}
+
+/// The runtime id as `42.7.`, the same text as `runtime` in C++. Empty on failure.
+priv fn mt_uia_runtime_id(el: u64) -> str needs { MediaTrayUia, std.Unsafe } {
+    let array: u64 = 0u64
+    if MediaTrayUia.element_runtime_id(vtable_slot(el, 4u64), el, mut array) < 0i32 || array == 0u64 {
+        return ""
+    }
+    defer { let _ = MediaTrayUia.safe_array_destroy(array) }
+    let low: i32 = 0i32
+    let high: i32 = -1i32
+    if MediaTrayUia.safe_array_get_lbound(array, 1u32, mut low) < 0i32
+        || MediaTrayUia.safe_array_get_ubound(array, 1u32, mut high) < 0i32
+    {
+        return ""
+    }
+    let key = ""
+    for n in 0..64u64 {
+        let at = low + n.to_i32()
+        if at > high {
+            break
+        }
+        let part: i32 = 0i32
+        if MediaTrayUia.safe_array_get_i32(array, mut at, mut part) < 0i32 {
+            return ""
+        }
+        key.push("${part}.")
+    }
+    key
+}
+
+/// Every XAML bridge below `root`, in EnumChildWindows order.
+priv fn mt_xaml_bridges(root: u64) -> Vec<u64> needs { User32Win } {
+    let out: Vec<u64> = []
+    let cls_buf = Vec.filled(96u64, 0u16)
+    let pending: Vec<u64> = []
+    let first = User32Win.get_window(root, MT_GW_CHILD)
+    if first != 0u64 {
+        pending.push(first)
+    }
+    let steps = 0u64
+    while (try pending.pop()).ok() is .Some(h) {
+        if steps >= MT_TRAY_WINDOW_LIMIT {
+            break
+        }
+        steps += 1u64
+        let len = User32Win.get_class_name_w(h, mut cls_buf, 96i32)
+        if len > 0i32 && from_utf16(cls_buf[0..len.to_u64()]) == MT_XAML_BRIDGE_CLASS {
+            out.push(h)
+        }
+        let next = User32Win.get_window(h, GW_HWNDNEXT)
+        if next != 0u64 {
+            pending.push(next)
+        }
+        // Pushed last, so children come before the next sibling.
+        let child = User32Win.get_window(h, MT_GW_CHILD)
+        if child != 0u64 {
+            pending.push(child)
+        }
+    }
+    out
+}
+
+/// Add a shell window and its bridges. Since 24H2 the buttons live in the bridges, which
+/// ElementFromHandle on the parent skips while the taskbar is hidden.
+priv fn mt_tray_add_areas(root: u64, main: bool, shell_pid: u32, mut areas: Vec<MtTrayArea>) needs { User32Win } {
+    if root == 0u64 || mt_window_pid(root) != shell_pid {
+        return
+    }
+    for bridge in mt_xaml_bridges(root) {
+        areas.push(MtTrayArea { root, target: bridge, main })
+    }
+    areas.push(MtTrayArea { root, target: root, main })
+}
+
+priv fn mt_uia_read_button(item: u64, main: bool, tray: Option<Rect>, apps: [MtTrayApp]) -> Option<MtUiaButton> needs {
+    MediaTrayUia, SystemControlsCom, SystemControlsApi, std.Unsafe
+} {
+    let bounds = Rect {}
+    if SystemControlsCom.uia_element_bounds(vtable_slot(item, 43u64), item, mut bounds) < 0i32 {
+        return .None
+    }
+    let in_tray = if tray is .Some(r) { mt_rect_holds(r, bounds.left, bounds.top) } else { false }
+    let cls = mt_uia_text(item, MT_UIA_CLASS_NAME_PROPERTY_ID)
+    let aid = mt_uia_text(item, SC_UIA_AUTOMATION_ID_PROPERTY_ID)
+    let name = mt_uia_text(item, MT_UIA_NAME_PROPERTY_ID)
+    let .Some(found) = mt_tray_accept(aid, cls, name, main, in_tray, apps) else { return .None }
+    let id = mt_uia_runtime_id(item)
+    if id.is_empty() {
+        return .None
+    }
+    return .Some(MtUiaButton {
+        id,
+        name,
+        path: found.path.clone(),
+        promoted: found.promoted,
+        main,
+        bounds,
+    })
+}
+
+/// Post a click to the tray child under the button's centre. The cursor does not move, and
+/// nothing is sent when another window covers the button.
+priv fn mt_uia_post_click(uia: u64, item: u64, root: u64, bounds: Rect, right_click: bool) -> bool needs {
+    User32Win, ComCall, MediaTrayUia, std.Unsafe
+} {
+    let p = Point {
+        x: bounds.left + (bounds.right - bounds.left) / 2i32,
+        y: bounds.top + (bounds.bottom - bounds.top) / 2i32,
+    }
+    let packed = mt_pack_point(p)
+    let child = MediaTrayUia.window_from_point(packed)
+    if child == 0u64 || MediaTrayUia.get_ancestor(child, MT_GA_ROOT) != root {
+        return false
+    }
+    let hit: u64 = 0u64
+    if MediaTrayUia.uia_element_from_point(vtable_slot(uia, 7u64), uia, packed, mut hit) < 0i32 || hit == 0u64 {
+        return false
+    }
+    let same: i32 = 0i32
+    let hr = MediaTrayUia.uia_compare_elements(vtable_slot(uia, 3u64), uia, hit, item, mut same)
+    let _ = com_release(hit)
+    if hr < 0i32 || same == 0i32 || MediaTrayUia.screen_to_client(child, mut p) == 0i32 {
+        return false
+    }
+    let down = if right_click { MT_WM_RBUTTONDOWN } else { MT_WM_LBUTTONDOWN }
+    let up = if right_click { MT_WM_RBUTTONUP } else { MT_WM_LBUTTONUP }
+    let held = if right_click { MT_MK_RBUTTON } else { MT_MK_LBUTTON }
+    let at = mt_point_lparam(p)
+    User32Win.post_message_w(child, down, held, at) != 0i32 && User32Win.post_message_w(child, up, 0u64, at) != 0i32
+}
+
+/// `activate`: the accessible action first, then a posted click. C++ only ever left-clicks tray
+/// icons; the right click uses ShowContextMenu like its `tb_native_menu`.
+priv fn mt_uia_activate(uia: u64, item: u64, root: u64, bounds: Rect, right_click: bool) -> bool needs {
+    User32Win, ComCall, SystemControlsApi, MediaTrayUia, std.Unsafe
+} {
+    // Explorer passes this on to the application, whose menu could not take focus otherwise.
+    let _ = SystemControlsApi.allow_set_foreground_window(MT_ASFW_ANY)
+    let done = false
+    if right_click {
+        if com_query_interface(item, MT_IID_UIA_ELEMENT3) is .Some(element) {
+            done = MediaTrayUia.element_show_context_menu(vtable_slot(element, 91u64), element) >= 0i32
+            let _ = com_release(element)
+        }
+    } else {
+        let invoke: u64 = 0u64
+        let hr = MediaTrayUia.element_pattern_as(
+            vtable_slot(item, 14u64),
+            item,
+            MT_UIA_INVOKE_PATTERN_ID,
+            MT_IID_INVOKE_PATTERN,
+            mut invoke,
+        )
+        if hr >= 0i32 && invoke != 0u64 {
+            done = MediaTrayUia.pattern_invoke(vtable_slot(invoke, 3u64), invoke) >= 0i32
+            let _ = com_release(invoke)
+        }
+    }
+    done || mt_uia_post_click(uia, item, root, bounds, right_click)
+}
+
+/// Search one area. `.Some` once the requested button was found, holding whether the click was
+/// delivered.
+priv fn mt_uia_visit_area(
+    uia: u64,
+    condition: u64,
+    area: MtTrayArea,
+    tray: Option<Rect>,
+    request: MtTrayRequest,
+    apps: [MtTrayApp],
+    mut out: Vec<MtUiaButton>,
+) -> Option<bool> needs {
+    User32Win, ComCall, SystemControlsCom, SystemControlsApi, MediaTrayUia, std.Unsafe
+} {
+    let base: u64 = 0u64
+    if SystemControlsCom.uia_element_from_handle(vtable_slot(uia, 6u64), uia, area.target, mut base) < 0i32
+        || base == 0u64
+    {
+        return .None
+    }
+    let items: u64 = 0u64
+    let hr = MediaTrayUia.element_find_all(
+        vtable_slot(base, 6u64),
+        base,
+        SC_TREE_SCOPE_DESCENDANTS,
+        condition,
+        mut items,
+    )
+    let _ = com_release(base)
+    if hr < 0i32 || items == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(items) }
+    let count: i32 = 0i32
+    if MediaTrayUia.array_length(vtable_slot(items, 3u64), items, mut count) < 0i32 || count <= 0i32 {
+        return .None
+    }
+    for i in 0..std.num.min(count.to_u64(), MT_TRAY_ICON_LIMIT) {
+        let item: u64 = 0u64
+        if MediaTrayUia.array_element(vtable_slot(items, 4u64), items, i.to_i32(), mut item) < 0i32 || item == 0u64 {
+            continue
+        }
+        let result: Option<bool> = .None
+        if mt_uia_read_button(item, area.main, tray, apps) is .Some(button) {
+            if request.id.is_empty() {
+                // The bridge and its parent can both report the same button.
+                let known = false
+                for other in out {
+                    if other.id == button.id {
+                        known = true
+                        break
+                    }
+                }
+                if !known {
+                    out.push(button.clone())
+                }
+            } else if button.id == request.id && button.name == request.name {
+                result = .Some(mt_uia_activate(uia, item, area.root, button.bounds, request.right_click))
+            }
+        }
+        let _ = com_release(item)
+        if result.is_some() {
+            return result
+        }
+    }
+    return .None
+}
+
+/// `visit` without the apartment. False unless a requested button received its click.
+priv fn mt_uia_visit(request: MtTrayRequest, apps: [MtTrayApp], mut out: Vec<MtUiaButton>) -> bool needs {
+    User32Win, Ole32, ComCall, SystemControlsCom, SystemControlsApi, MediaTrayUia, std.Unsafe
+} {
+    let bar_cls = to_utf16("Shell_TrayWnd")
+    let bar = User32Win.find_window_w(bar_cls, 0u64)
+    let shell_pid = sc_shell_process_id()
+    if bar == 0u64 || shell_pid == 0u32 || mt_window_pid(bar) != shell_pid {
+        return false
+    }
+    let uia: u64 = 0u64
+    if Ole32.co_create_instance(
+        SC_CLSID_CUIAUTOMATION,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        SC_IID_IUIAUTOMATION,
+        mut uia,
+    ) < 0i32 || uia == 0u64 {
+        return false
+    }
+    defer { let _ = com_release(uia) }
+    let button_type = UiVariant { vt: MT_VT_I4, val_lo: MT_UIA_BUTTON_CONTROL_TYPE_ID }
+    let condition: u64 = 0u64
+    if SystemControlsCom.uia_create_property_condition(
+        vtable_slot(uia, 23u64),
+        uia,
+        MT_UIA_CONTROL_TYPE_PROPERTY_ID,
+        button_type,
+        mut condition,
+    ) < 0i32 || condition == 0u64 {
+        return false
+    }
+    defer { let _ = com_release(condition) }
+    let notify = mt_find_child(bar, "TrayNotifyWnd")
+    let notify_rect = Rect {}
+    let tray: Option<Rect> = .None
+    if notify != 0u64 && User32Win.get_window_rect(notify, mut notify_rect) != 0i32 {
+        tray = .Some(notify_rect)
+    }
+    let areas: Vec<MtTrayArea> = []
+    mt_tray_add_areas(bar, true, shell_pid, mut areas)
+    for overflow in ["TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"] {
+        let overflow_cls = to_utf16(overflow)
+        mt_tray_add_areas(User32Win.find_window_w(overflow_cls, 0u64), false, shell_pid, mut areas)
+    }
+    for area in areas {
+        if mt_uia_visit_area(uia, condition, area, tray, request, apps, mut out) is .Some(delivered) {
+            return delivered
+        }
+    }
+    false
+}
+
+priv fn mt_uia_run(request: MtTrayRequest, apps: [MtTrayApp], mut out: Vec<MtUiaButton>) -> bool needs {
+    User32Win, Ole32, ComCall, SystemControlsCom, SystemControlsApi, MediaTrayUia, std.Unsafe
+} {
+    // UI Automation also works on a thread that already has a single-threaded apartment.
+    let init = Ole32.co_initialize_ex(0u64, COINIT_MULTITHREADED)
+    if init < 0i32 && init != SC_RPC_E_CHANGED_MODE {
+        return false
+    }
+    // Every interface is released inside, before the apartment closes.
+    let done = mt_uia_visit(request, apps, mut out)
+    if init >= 0i32 {
+        Ole32.co_uninitialize()
+    }
+    done
+}
+
+/// The first icon of an executable, as straight RGBA. Explorer does not expose the live tray
+/// image, so C++ also shows the executable's icon.
+priv fn mt_exe_icon(path: str) -> Option<RawBitmap> needs { Gdi32, User32Icon, MediaTraySys, MediaTrayUia } {
+    if path.is_empty() {
+        return .None
+    }
+    let path_w = to_utf16(path)
+    let icon: u64 = 0u64
+    let _ = MediaTrayUia.extract_icon_ex_w(path_w, 0i32, mut icon, 0u64, 1u32)
+    if icon == 0u64 {
+        return .None
+    }
+    let bitmap = mt_tray_icon_bitmap(icon)
+    let _ = User32Icon.destroy_icon(icon)
+    bitmap
+}
+
+priv fn mt_uia_tray_icons() -> Vec<WinTrayIcon> needs {
+    User32Win, User32Icon, Gdi32, Kernel32, Shell32, Advapi32, Ole32, ComCall, SystemControlsCom,
+    SystemControlsApi, MediaTraySys, MediaTrayAdvapi, MediaTrayUia, std.Unsafe
+} {
+    let rows = read_tray_metadata()
+    let apps = mt_tray_apps(rows)
+    let buttons: Vec<MtUiaButton> = []
+    let _ = mt_uia_run(MtTrayRequest {}, apps, mut buttons)
+    let out: Vec<WinTrayIcon> = []
+    for button in buttons {
+        let bitmap = mt_exe_icon(button.path) ?? RawBitmap { w: 0u32, h: 0u32, rgba: [] }
+        out.push(WinTrayIcon {
+            hwnd: 0u64,
+            uid: 0u32,
+            callback_msg: 0u32,
+            version: 0u32,
+            tooltip: button.name.clone(),
+            guid_hex: "",
+            process_path: button.path.clone(),
+            overflow: !button.main,
+            w: bitmap.w,
+            h: bitmap.h,
+            rgba: bitmap.rgba,
+            id: button.id.clone(),
+            uia_bounds: button.bounds,
+            promoted: button.promoted,
+        })
+    }
+    out
+}
+
+/// Click a tray icon that has an `id`. `id` and `tooltip` must be exactly what
+/// `enumerate_tray_icons` returned: both are checked against Explorer again, so a stale icon is
+/// never replaced by its neighbour.
+///
+/// A left click invokes the button and a right click opens the application's menu. If Explorer
+/// refuses, the click is posted to the button, which needs it to be visible on screen. False when
+/// the icon is gone or nothing was delivered. Explorer can take a while to answer, so call this
+/// from a worker thread.
+pub fn tray_click_uia(id: str, tooltip: str, right_click: bool) -> bool needs {
+    User32Win, Kernel32, Shell32, Advapi32, Ole32, ComCall, SystemControlsCom, SystemControlsApi,
+    MediaTrayAdvapi, MediaTrayUia, std.Unsafe
+} {
+    if id.is_empty() || tooltip.is_empty() {
+        return false
+    }
+    let rows = read_tray_metadata()
+    let apps = mt_tray_apps(rows)
+    let unused: Vec<MtUiaButton> = []
+    mt_uia_run(MtTrayRequest { id: id.clone(), name: tooltip.clone(), right_click }, apps, mut unused)
+}
+
+/// Read the notification icons, main bar first.
+///
+/// Windows 11 draws the tray in a XAML island, which only UI Automation can read. The classic
+/// `ToolbarWindow32` toolbars are read when that finds nothing. Explorer can take a while to
+/// answer, so call this from a worker thread.
+pub fn enumerate_tray_icons() -> Vec<WinTrayIcon> needs {
+    User32Win, User32Icon, SystemControlsApi, SystemControlsCom, Gdi32, Kernel32, Kernel32Sys, Shell32, Advapi32,
+    Ole32, ComCall, MediaTraySys, MediaTrayAdvapi, MediaTrayUia, std.Unsafe
+} {
+    let live = mt_uia_tray_icons()
+    if !live.is_empty() {
+        return live
+    }
+    let out: Vec<WinTrayIcon> = []
+    let bar_cls = to_utf16("Shell_TrayWnd")
+    let bar = User32Win.find_window_w(bar_cls, 0u64)
+    let shell_pid = sc_shell_process_id()
+    if bar == 0u64 || shell_pid == 0u32 || mt_window_pid(bar) != shell_pid {
+        return out
+    }
+    let notify = mt_find_child(bar, "TrayNotifyWnd")
+    let paged = mt_find_child(mt_find_child(notify, "SysPager"), "ToolbarWindow32")
+    let visible = if paged != 0u64 { paged } else { mt_find_child(notify, "ToolbarWindow32") }
+    mt_read_tray_toolbar(visible, shell_pid, false, mut out)
+    let overflow_cls = to_utf16("NotifyIconOverflowWindow")
+    let hidden = mt_find_child(User32Win.find_window_w(overflow_cls, 0u64), "ToolbarWindow32")
+    mt_read_tray_toolbar(hidden, shell_pid, true, mut out)
+    out
+}
+
+/// Mouse messages Explorer sends for one click. A double click is only its second half: the
+/// caller has already forwarded the first click.
+pub fn tray_click_messages(version: u32, right_click: bool, double_click: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if right_click {
+        out.push(MT_WM_RBUTTONDOWN)
+        out.push(MT_WM_RBUTTONUP)
+        if version >= 3u32 {
+            out.push(MT_WM_CONTEXTMENU)
+        }
+    } else if double_click {
+        out.push(MT_WM_LBUTTONDBLCLK)
+        out.push(MT_WM_LBUTTONUP)
+    } else {
+        out.push(MT_WM_LBUTTONDOWN)
+        out.push(MT_WM_LBUTTONUP)
+        if version >= 3u32 {
+            out.push(MT_NIN_SELECT)
+        }
+    }
+    out
+}
+
+/// WPARAM and LPARAM of a tray callback. Version 4 packs the anchor point and the icon id.
+pub fn tray_callback_params(version: u32, uid: u32, msg: u32, x: i32, y: i32) -> (u64, i64) {
+    if version < 4u32 {
+        return (uid.to_u64(), msg.to_i64())
+    }
+    let point = (x.to_u32() & 0xFFFFu32) | ((y.to_u32() & 0xFFFFu32) << 16u32)
+    let event = (msg & 0xFFFFu32) | ((uid & 0xFFFFu32) << 16u32)
+    (point.to_u64(), event.to_i64())
+}
+
+/// Forward a click at screen point `x`, `y` to the window that owns a tray icon.
+///
+/// The messages are posted, so a hung application cannot block the caller. False when the window
+/// is gone or `callback_msg` is not an application message.
+pub fn tray_click_icon(
+    hwnd: u64,
+    uid: u32,
+    callback_msg: u32,
+    version: u32,
+    right_click: bool,
+    double_click: bool,
+    x: i32,
+    y: i32,
+) -> bool needs { User32Win, SystemControlsApi } {
+    // System messages such as WM_CLOSE are below WM_USER and never a tray callback.
+    if callback_msg < 0x400u32 || callback_msg > 0xFFFFu32 {
+        return false
+    }
+    let pid = mt_window_pid(hwnd)
+    if pid == 0u32 {
+        return false
+    }
+    // Without this the application's menu cannot take focus and would not close.
+    let _ = SystemControlsApi.allow_set_foreground_window(pid)
+    for msg in tray_click_messages(version, right_click, double_click) {
+        let params = tray_callback_params(version, uid, msg, x, y)
+        if User32Win.post_message_w(hwnd, callback_msg, params.0, params.1) == 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+// --- SystemIndex query -----------------------------------------------------
+
+priv const MT_INDEX_LIMIT: u32 = 256u32
+priv const MT_INDEX_TIMEOUT_SECONDS: i32 = 5i32
+priv const MT_DBPROP_COMMANDTIMEOUT: u32 = 34u32
+priv const MT_DBPROPOPTIONS_OPTIONAL: u32 = 1u32
+priv const MT_VT_I4: u16 = 3u16
+priv const MT_DBACCESSOR_ROWDATA: u32 = 2u32
+priv const MT_DBPART_VALUE: u32 = 1u32
+priv const MT_DBPART_LENGTH: u32 = 2u32
+priv const MT_DBPART_STATUS: u32 = 4u32
+priv const MT_DBTYPE_FILETIME: u16 = 64u16
+priv const MT_DBTYPE_WSTR: u16 = 130u16
+
+// Row buffer: path status, date status, path length, date, path.
+priv const MT_ROW_PATH_STATUS: u64 = 0u64
+priv const MT_ROW_DATE_STATUS: u64 = 4u64
+priv const MT_ROW_PATH_LENGTH: u64 = 8u64
+priv const MT_ROW_DATE: u64 = 16u64
+priv const MT_ROW_PATH: u64 = 24u64
+priv const MT_ROW_PATH_BYTES: u64 = 8192u64
+priv const MT_ROW_SIZE: u64 = 8216u64
+
+/// CLSID of Windows Search's OLE DB provider (`Search.CollatorDSO`).
+priv const MT_CLSID_COLLATOR_DSO: Guid = Guid {
+    data1: 0x9E175B8Bu32,
+    data2: 0xF52Au16,
+    data3: 0x11D8u16,
+    data4: [0xB9u8, 0xA5u8, 0x50u8, 0x50u8, 0x54u8, 0x50u8, 0x30u8, 0x30u8],
+}
+
+/// `DBGUID_DEFAULT`
+priv const MT_DBGUID_DEFAULT: Guid = Guid {
+    data1: 0xC8B521FBu32,
+    data2: 0x5CF3u16,
+    data3: 0x11CEu16,
+    data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8],
+}
+
+/// `DBPROPSET_ROWSET`
+priv const MT_DBPROPSET_ROWSET: Guid = Guid {
+    data1: 0xC8B522BEu32,
+    data2: 0x5CF3u16,
+    data3: 0x11CEu16,
+    data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8],
+}
+
+/// OLE DB DBBINDING (88 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct MtDbBinding {
+    pub ordinal: u64 = 0u64
+    pub ob_value: u64 = 0u64
+    pub ob_length: u64 = 0u64
+    pub ob_status: u64 = 0u64
+    pub type_info: u64 = 0u64
+    pub object: u64 = 0u64
+    pub bind_ext: u64 = 0u64
+    pub part: u32 = 0u32
+    pub mem_owner: u32 = 0u32
+    pub param_io: u32 = 0u32
+    pub _pad0: u32 = 0u32
+    pub max_len: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub w_type: u16 = 0u16
+    pub precision: u8 = 0u8
+    pub scale: u8 = 0u8
+}
+
+/// OLE DB DBPROPSET (32 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct MtDbPropSet {
+    pub properties: u64
+    pub count: u32
+    pub guid: Guid
+    pub _pad0: u32 = 0u32
+}
+
+/// One passive document or folder found by Windows Search.
+pub struct IndexedFile {
+    pub path: str
+    pub name: str
+    /// `"document"` or `"folder"`.
+    pub kind: str
+    /// Last write time as a FILETIME, 0 when the index has none.
+    pub modified_ft: u64
+    pub is_folder: bool
+}
+
+/// OLE DB interface ids differ only in their first field.
+priv fn mt_oledb_iid(data1: u32) -> Guid {
+    Guid {
+        data1,
+        data2: 0x2A1Cu16,
+        data3: 0x11CEu16,
+        data4: [0xADu8, 0xE5u8, 0x00u8, 0xAAu8, 0x00u8, 0x44u8, 0x77u8, 0x3Du8],
+    }
+}
+
+/// Split user text into search words. Quotes and `*` have a meaning in CONTAINS, so they only
+/// separate words, and words without a letter or digit are dropped because they fail the query.
+pub fn index_search_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if std.text.char_count(query) > 256u64 {
+        return out
+    }
+    let plain = std.bytes.Bytes.with_capacity(query.len())
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if b == 0u8 {
+            return out
+        }
+        plain.push_byte(if b < 0x20u8 || b == '"' || b == '*' { 0x20u8 } else { b })
+    }
+    let text = plain.to_str() ?? ""
+    for word in text.split(" ") {
+        let searchable = false
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            if b >= 0x80u8
+                || (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+            {
+                searchable = true
+                break
+            }
+        }
+        if searchable {
+            out.push(word.clone())
+        }
+    }
+    out
+}
+
+/// The SQL that Windows' query helper generates for `fm_search`: every word is a prefix of the
+/// file name or contents. `restriction` comes from `build_scope_clause`.
+pub fn build_index_sql(query: str, restriction: str, limit: u32) -> Option<str> {
+    if limit == 0u32 || restriction.is_empty() {
+        return .None
+    }
+    let words = index_search_terms(query)
+    if words.is_empty() {
+        return .None
+    }
+    let clause = ""
+    for word in words {
+        if !clause.is_empty() {
+            clause.push(" AND ")
+        }
+        let escaped = word.replace("'", "''")
+        clause.push("\"${escaped}*\"")
+    }
+    let top = std.num.min(limit, MT_INDEX_LIMIT)
+    let head = "SELECT TOP ${top} System.ItemPathDisplay, System.DateModified FROM SystemIndex WHERE "
+    let columns = "WITH (System.FileName,System.Search.Contents) AS #System.Generic.String "
+    return .Some("${head}${columns}CONTAINS(*,'${clause}')${restriction}")
+}
+
+/// Path and date of one fetched row. `.None` when the path is missing or was cut off.
+priv fn mt_parse_index_row(row: [u8]) -> Option<(str, u64)> {
+    if row.len() < MT_ROW_PATH {
+        return .None
+    }
+    let path_status = mt_rd_u32(row, MT_ROW_PATH_STATUS)?
+    let path_length = mt_rd_u64(row, MT_ROW_PATH_LENGTH)?
+    if path_status.0 != 0u32 || path_length.0 == 0u64 || path_length.0 >= MT_ROW_PATH_BYTES {
+        return .None
+    }
+    let date_status = mt_rd_u32(row, MT_ROW_DATE_STATUS)?
+    let date = mt_rd_u64(row, MT_ROW_DATE)?
+    let path = mt_utf16_from_bytes(row, MT_ROW_PATH)
+    if path.is_empty() {
+        return .None
+    }
+    return .Some((path, if date_status.0 == 0u32 { date.0 } else { 0u64 }))
+}
+
+/// Give the command a time limit, so a busy indexer cannot hold the caller. Best effort.
+priv fn mt_index_set_timeout(command: u64) needs { ComCall, Kernel32Mem, MediaTrayOleDbCall, std.Unsafe } {
+    let .Some(props) = com_query_interface(command, mt_oledb_iid(0x0C733A79u32)) else { return }
+    defer { let _ = com_release(props) }
+    // DBPROP (72 bytes): id 0, options 4, status 8, colid 16, VARIANT 48 with its value at 56.
+    let prop = Kernel32Mem.local_alloc(0x40u32, 72u64)
+    if prop == 0u64 {
+        return
+    }
+    defer { let _ = Kernel32Mem.local_free(prop) }
+    std.ffi.MutPtr.from_raw<u32>(prop).write(MT_DBPROP_COMMANDTIMEOUT)
+    std.ffi.MutPtr.from_raw<u32>(prop + 4u64).write(MT_DBPROPOPTIONS_OPTIONAL)
+    std.ffi.MutPtr.from_raw<u16>(prop + 48u64).write(MT_VT_I4)
+    std.ffi.MutPtr.from_raw<i32>(prop + 56u64).write(MT_INDEX_TIMEOUT_SECONDS)
+    let sets = MtDbPropSet { properties: prop, count: 1u32, guid: MT_DBPROPSET_ROWSET }
+    let _ = MediaTrayOleDbCall.command_set_properties(vtable_slot(props, 4u64), props, 1u32, mut sets)
+}
+
+/// A command object of a fresh Windows Search session. The caller releases it. 0 on failure.
+priv fn mt_index_command() -> u64 needs { Ole32, ComCall, MediaTrayOleDbCall, std.Unsafe } {
+    let db: u64 = 0u64
+    if Ole32.co_create_instance(
+        MT_CLSID_COLLATOR_DSO,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        mt_oledb_iid(0x0C733A8Bu32),
+        mut db,
+    ) < 0i32 || db == 0u64 {
+        return 0u64
+    }
+    defer { let _ = com_release(db) }
+    if MediaTrayOleDbCall.db_initialize(vtable_slot(db, 3u64), db) < 0i32 {
+        return 0u64
+    }
+    let .Some(factory) = com_query_interface(db, mt_oledb_iid(0x0C733A5Du32)) else { return 0u64 }
+    defer { let _ = com_release(factory) }
+    let session: u64 = 0u64
+    if MediaTrayOleDbCall.db_create(
+        vtable_slot(factory, 3u64),
+        factory,
+        0u64,
+        mt_oledb_iid(0x0C733A1Du32),
+        mut session,
+    ) < 0i32 || session == 0u64 {
+        return 0u64
+    }
+    defer { let _ = com_release(session) }
+    let command: u64 = 0u64
+    if MediaTrayOleDbCall.db_create(
+        vtable_slot(session, 3u64),
+        session,
+        0u64,
+        mt_oledb_iid(0x0C733A27u32),
+        mut command,
+    ) < 0i32 {
+        return 0u64
+    }
+    command
+}
+
+/// Fetch one bounded batch, so no row handles stay with the provider.
+priv fn mt_index_rows(rowset: u64, limit: u32) -> Vec<(str, u64)> needs {
+    Ole32, ComCall, MediaTrayOleDbCall, std.Unsafe
+} {
+    let out: Vec<(str, u64)> = []
+    let .Some(accessor) = com_query_interface(rowset, mt_oledb_iid(0x0C733A8Cu32)) else { return out }
+    defer { let _ = com_release(accessor) }
+    let bindings = [
+        MtDbBinding {
+            ordinal: 1u64,
+            ob_value: MT_ROW_PATH,
+            ob_length: MT_ROW_PATH_LENGTH,
+            ob_status: MT_ROW_PATH_STATUS,
+            part: MT_DBPART_VALUE | MT_DBPART_LENGTH | MT_DBPART_STATUS,
+            max_len: MT_ROW_PATH_BYTES,
+            w_type: MT_DBTYPE_WSTR,
+        },
+        MtDbBinding {
+            ordinal: 2u64,
+            ob_value: MT_ROW_DATE,
+            ob_status: MT_ROW_DATE_STATUS,
+            part: MT_DBPART_VALUE | MT_DBPART_STATUS,
+            max_len: 8u64,
+            w_type: MT_DBTYPE_FILETIME,
+        },
+    ]
+    let handle: u64 = 0u64
+    if MediaTrayOleDbCall.accessor_create(
+        vtable_slot(accessor, 4u64),
+        accessor,
+        MT_DBACCESSOR_ROWDATA,
+        2u64,
+        bindings,
+        MT_ROW_SIZE,
+        mut handle,
+        0u64,
+    ) < 0i32 {
+        return out
+    }
+    defer { let _ = MediaTrayOleDbCall.accessor_release(vtable_slot(accessor, 6u64), accessor, handle, 0u64) }
+    let count: u64 = 0u64
+    let batch: u64 = 0u64
+    let hr = MediaTrayOleDbCall.rowset_get_next_rows(
+        vtable_slot(rowset, 5u64),
+        rowset,
+        0u64,
+        0i64,
+        limit.to_i64(),
+        mut count,
+        mut batch,
+    )
+    if hr >= 0i32 && batch != 0u64 && count > 0u64 {
+        let rows = std.ffi.Ptr.from_raw<u64>(batch)
+        for i in 0..count {
+            let data = Vec.filled(MT_ROW_SIZE, 0u8)
+            if MediaTrayOleDbCall.rowset_get_data(
+                vtable_slot(rowset, 4u64),
+                rowset,
+                rows.add(i).read(),
+                handle,
+                mut data,
+            ) < 0i32 {
+                continue
+            }
+            if mt_parse_index_row(data) is .Some(row) {
+                out.push(row)
+            }
+        }
+        let _ = MediaTrayOleDbCall.rowset_release_rows(
+            vtable_slot(rowset, 6u64),
+            rowset,
+            count,
+            batch,
+            0u64,
+            0u64,
+            0u64,
+        )
+    }
+    if batch != 0u64 {
+        Ole32.co_task_mem_free(batch)
+    }
+    out
+}
+
+/// Query the local Windows Search index below `roots` (`fm_search`). Read only.
+///
+/// Returns nothing when Windows Search is stopped, when no root is a real local folder, or on any
+/// COM error. Results outside the user's own folders and active file types are dropped, so fewer
+/// than `limit` (at most 256) can come back.
+pub fn query_system_index(query: str, roots: [str], limit: u32) -> Vec<IndexedFile> needs {
+    Ole32, ComCall, Shell32, Kernel32, Kernel32Mem, MediaTrayAdvapi, MediaTrayOleDbCall, std.Unsafe
+} {
+    let out: Vec<IndexedFile> = []
+    // Asking a stopped indexer would make COM start it.
+    if !search_service_running() {
+        return out
+    }
+    let local_roots: Vec<str> = []
+    for root in roots {
+        if local_attrs(root) != INVALID_FILE_ATTRIBUTES {
+            local_roots.push(root.clone())
+        }
+    }
+    let .Some(sql) = build_index_sql(query, build_scope_clause(local_roots), limit) else { return out }
+    let hr = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    if hr < 0i32 && hr != SC_RPC_E_CHANGED_MODE {
+        return out
+    }
+    defer { if hr >= 0i32 { Ole32.co_uninitialize() } }
+    let command = mt_index_command()
+    if command == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(command) }
+    mt_index_set_timeout(command)
+    let sql_w = to_utf16(sql)
+    if MediaTrayOleDbCall.command_set_text(vtable_slot(command, 7u64), command, MT_DBGUID_DEFAULT, sql_w) < 0i32 {
+        return out
+    }
+    let rowset: u64 = 0u64
+    if MediaTrayOleDbCall.command_execute(
+        vtable_slot(command, 4u64),
+        command,
+        0u64,
+        mt_oledb_iid(0x0C733A7Cu32),
+        0u64,
+        0u64,
+        mut rowset,
+    ) < 0i32 || rowset == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(rowset) }
+    for row in mt_index_rows(rowset, std.num.min(limit, MT_INDEX_LIMIT)) {
+        let kind = file_kind(row.0)
+        if kind == 0i32 {
+            continue
+        }
+        out.push(IndexedFile {
+            path: row.0.clone(),
+            name: mt_last_path_component(row.0),
+            kind: if kind == 2i32 { "folder" } else { "document" },
+            modified_ft: row.1,
+            is_folder: kind == 2i32,
+        })
+    }
+    out
+}
+
+// --- Notification database folder ------------------------------------------
+
+priv fn mt_notifications_dir(local_app_data: str) -> Option<str> {
+    if local_app_data.is_empty() {
+        return .None
+    }
+    return .Some("${local_app_data}\\Microsoft\\Windows\\Notifications")
+}
+
+priv fn mt_notifications_db(local_app_data: str) -> Option<str> {
+    let dir = mt_notifications_dir(local_app_data)?
+    return .Some("${dir}\\wpndatabase.db")
+}
+
+/// Path of the user's notification database. The file itself may not exist yet.
+pub fn notifications_db_path() -> Option<str> needs { Shell32, Ole32, std.Unsafe } {
+    mt_notifications_db(known_folder(FOLDERID_LOCAL_APPDATA))
+}
+
+/// Passive watcher of the notification database folder. It uses no CPU while it waits.
+pub linear struct NotificationsWatch {
+    priv handle: u64
+    priv dir: str
+}
+
+priv fn mt_watch_notifications_dir(dir: str) -> u64 needs { Kernel32 } {
+    let dir_w = to_utf16(dir)
+    let filter = FILE_NOTIFY_CHANGE_LAST_WRITE | MT_FILE_NOTIFY_CHANGE_SIZE
+    Kernel32.find_first_change_notification_w(dir_w, 0i32, filter)
+}
+
+/// `.None` when the folder cannot be watched.
+pub fn NotificationsWatch.open() -> Option<NotificationsWatch> needs {
+    Kernel32, Shell32, Ole32, std.Unsafe
+} {
+    let .Some(dir) = mt_notifications_dir(known_folder(FOLDERID_LOCAL_APPDATA)) else { return .None }
+    let handle = mt_watch_notifications_dir(dir)
+    if handle == INVALID_HANDLE_VALUE || handle == 0u64 {
+        return .None
+    }
+    .Some(NotificationsWatch { handle, dir })
+}
+
+/// Sleep until a file in the folder is written. False on timeout or when watching failed; the
+/// next call then tries to open the folder again.
+pub fn NotificationsWatch.wait(mut w: NotificationsWatch, timeout_ms: u32) -> bool needs {
+    Kernel32, MediaTraySys
+} {
+    if w.handle == INVALID_HANDLE_VALUE {
+        let reopened = mt_watch_notifications_dir(w.dir)
+        w.handle = if reopened == 0u64 { INVALID_HANDLE_VALUE } else { reopened }
+        if w.handle == INVALID_HANDLE_VALUE {
+            // Returning at once would turn the caller's loop into a busy loop.
+            MediaTraySys.sleep(std.num.min(timeout_ms, 1000u32))
+            return false
+        }
+    }
+    let result = Kernel32.wait_for_single_object(w.handle, timeout_ms)
+    if result == WAIT_TIMEOUT {
+        return false
+    }
+    let changed = result == WAIT_OBJECT_0
+    if !changed || Kernel32.find_next_change_notification(w.handle) == 0i32 {
+        let _ = Kernel32.find_close_change_notification(w.handle)
+        w.handle = INVALID_HANDLE_VALUE
+    }
+    changed
+}
+
+pub fn NotificationsWatch.close(move w: NotificationsWatch) needs { Kernel32 } {
+    let NotificationsWatch { handle, dir: _ } = w
+    if handle != INVALID_HANDLE_VALUE {
+        let _ = Kernel32.find_close_change_notification(handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests: pure parsers/classifiers plus read-only live probes.
 // ---------------------------------------------------------------------------
 
@@ -2357,6 +4505,296 @@ test "live read-only jump/fold/tray/index probes" {
             assert w.signal == 0u64
             notification_watch_close(mut w)
             let _ = scope_clause()
+        }
+    }
+}
+
+test "index sql quotes every word and escapes apostrophes" {
+    let scope = build_scope_clause(["C:\\Users\\me"])
+    let one = build_index_sql("read me", scope, 48u32) ?? ""
+    assert one == "SELECT TOP 48 System.ItemPathDisplay, System.DateModified FROM SystemIndex WHERE WITH (System.FileName,System.Search.Contents) AS #System.Generic.String CONTAINS(*,'\"read*\" AND \"me*\"') AND (SCOPE='file:C:/Users/me/')"
+    let quoted = build_index_sql("o'neil", scope, 1u32) ?? ""
+    assert quoted.contains("CONTAINS(*,'\"o''neil*\"')")
+    // A quote cannot end the phrase, and an apostrophe cannot end the SQL string.
+    let hostile = build_index_sql("a\"') OR 1=1 --", scope, 5u32) ?? ""
+    assert hostile.contains("CONTAINS(*,'\"a*\" AND \"OR*\" AND \"1=1*\"')")
+    assert (build_index_sql("x", scope, 100000u32) ?? "").starts_with("SELECT TOP 256 ")
+    assert build_index_sql("x", "", 48u32).is_none()
+    assert build_index_sql("x", scope, 0u32).is_none()
+    assert build_index_sql(" * \" - % ", scope, 48u32).is_none()
+}
+
+test "index search terms reject NUL and overlong text and keep Czech words" {
+    let words = index_search_terms("  Účet\t2026 * faktura.pdf ")
+    assert words.len() == 3u64
+    assert words[0] == "Účet"
+    assert words[1] == "2026"
+    assert words[2] == "faktura.pdf"
+    let nul = std.text.from_utf8_slice([0x61u8, 0x00u8, 0x62u8]) ?? "unreadable"
+    assert index_search_terms(nul).is_empty()
+    let long = ""
+    for _i in 0..257u64 {
+        long.push("a")
+    }
+    assert index_search_terms(long).is_empty()
+}
+
+test "index row parser reads the bound columns and refuses missing paths" {
+    let row: Vec<u8> = []
+    mt_push_u32_le(mut row, 0u32)
+    mt_push_u32_le(mut row, 0u32)
+    mt_push_u32_le(mut row, 4u32)
+    mt_push_u32_le(mut row, 0u32)
+    mt_push_u32_le(mut row, 0x11223344u32)
+    mt_push_u32_le(mut row, 0x01DC0000u32)
+    for b in [0x41u8, 0x00u8, 0x0Du8, 0x01u8, 0x00u8, 0x00u8] {
+        row.push(b)
+    }
+    let parsed = mt_parse_index_row(row)
+    assert parsed.is_some()
+    let .Some(value) = parsed else { return }
+    assert value.0 == "Ač"
+    assert value.1 == 0x01DC000011223344u64
+    row[4] = 3u8
+    let undated = mt_parse_index_row(row)
+    assert undated.is_some()
+    let .Some(plain) = undated else { return }
+    assert plain.1 == 0u64
+    // DBSTATUS_S_TRUNCATED
+    row[0] = 4u8
+    assert mt_parse_index_row(row).is_none()
+    assert mt_parse_index_row(b"short").is_none()
+}
+
+test "oledb and tray record layouts match the x64 SDK" {
+    assert std.mem.size_of<MtDbBinding>() == 88u64
+    assert std.mem.size_of<MtDbPropSet>() == 32u64
+    assert MT_ROW_SIZE == MT_ROW_PATH + MT_ROW_PATH_BYTES
+
+    let button: Vec<u8> = []
+    mt_push_u32_le(mut button, 7u32)
+    mt_push_u32_le(mut button, 0x1234u32)
+    mt_push_u32_le(mut button, 0x0000000Cu32)
+    mt_push_u32_le(mut button, 0u32)
+    mt_push_u32_le(mut button, 0x89ABCDEFu32)
+    mt_push_u32_le(mut button, 0x00000123u32)
+    mt_push_u32_le(mut button, 0xFFFFFFFFu32)
+    assert mt_parse_tray_button(button).is_none()
+    mt_push_u32_le(mut button, 0xFFFFFFFFu32)
+    let expected = MtTrayButton { command: 0x1234u32, hidden: true, data: 0x0000012389ABCDEFu64 }
+    assert mt_parse_tray_button(button) == .Some(expected)
+    button[8] = 4u8
+    let shown = MtTrayButton { command: 0x1234u32, hidden: false, data: 0x0000012389ABCDEFu64 }
+    assert mt_parse_tray_button(button) == .Some(shown)
+
+    let data: Vec<u8> = []
+    mt_push_u32_le(mut data, 0x00010203u32)
+    mt_push_u32_le(mut data, 0u32)
+    mt_push_u32_le(mut data, 42u32)
+    mt_push_u32_le(mut data, 0x8001u32)
+    mt_push_u32_le(mut data, 0xAAAAAAAAu32)
+    mt_push_u32_le(mut data, 0xBBBBBBBBu32)
+    mt_push_u32_le(mut data, 0x00050607u32)
+    assert mt_parse_tray_data(data).is_none()
+    mt_push_u32_le(mut data, 0u32)
+    let icon = MtTrayData { hwnd: 0x00010203u64, uid: 42u32, callback_msg: 0x8001u32, hicon: 0x00050607u64 }
+    assert mt_parse_tray_data(data) == .Some(icon)
+}
+
+test "tray icon pixels use alpha when present and the mask otherwise" {
+    let opaque = mt_tray_icon_pixels(b"\x01\x02\x03\x80\x04\x05\x06\x00", b"\xFF\xFF\xFF\x00\xFF\xFF\xFF\x00")
+    assert opaque[0] == 3u8 && opaque[1] == 2u8 && opaque[2] == 1u8 && opaque[3] == 0x80u8
+    assert opaque[7] == 0u8
+    let masked = mt_tray_icon_pixels(b"\x01\x02\x03\x00\x04\x05\x06\x00", b"\xFF\xFF\xFF\x00\x00\x00\x00\x00")
+    assert masked[3] == 0u8
+    assert masked[4] == 6u8 && masked[7] == 255u8
+}
+
+test "tray clicks follow the notify icon version" {
+    let old_left = tray_click_messages(0u32, false, false)
+    assert old_left.len() == 2u64 && old_left[0] == 0x201u32 && old_left[1] == 0x202u32
+    let new_left = tray_click_messages(4u32, false, false)
+    assert new_left.len() == 3u64 && new_left[2] == 0x400u32
+    let double = tray_click_messages(4u32, false, true)
+    assert double.len() == 2u64 && double[0] == 0x203u32 && double[1] == 0x202u32
+    let old_right = tray_click_messages(0u32, true, false)
+    assert old_right.len() == 2u64 && old_right[0] == 0x204u32 && old_right[1] == 0x205u32
+    let new_right = tray_click_messages(3u32, true, false)
+    assert new_right.len() == 3u64 && new_right[2] == 0x7Bu32
+
+    let legacy = tray_callback_params(3u32, 0x12345u32, 0x202u32, 10i32, 20i32)
+    assert legacy.0 == 0x12345u64 && legacy.1 == 0x202i64
+    // A monitor left of the primary one has negative coordinates.
+    let modern = tray_callback_params(4u32, 7u32, 0x7Bu32, -1i32, 20i32)
+    assert modern.0 == 0x0014FFFFu64 && modern.1 == 0x0007007Bi64
+}
+
+test "tray clicks refuse system messages and dead windows" {
+    provide { User32Win, SystemControlsApi } {
+        assert !tray_click_icon(0u64, 1u32, 0x8001u32, 4u32, false, false, 0i32, 0i32)
+        // WM_CLOSE is not a tray callback, even for a live window.
+        let shell = User32Win.get_shell_window()
+        assert !tray_click_icon(shell, 1u32, WM_CLOSE, 4u32, false, false, 0i32, 0i32)
+    }
+}
+
+test "media session order and command gating" {
+    assert media_session_rank(true, false, true) > media_session_rank(false, true, false)
+    assert media_session_rank(true, true, false) > media_session_rank(true, false, false)
+    assert media_session_rank(true, false, false) > media_session_rank(true, false, true)
+
+    let playing = MtMediaControls { status: MT_MEDIA_PLAYING, play: true, pause: true, next: true }
+    assert mt_media_command_slot(0i32, playing) == MT_SLOT_TRY_PAUSE
+    assert mt_media_command_slot(1i32, playing) == 0u64
+    assert mt_media_command_slot(2i32, playing) == MT_SLOT_TRY_PAUSE
+    assert mt_media_command_slot(3i32, playing) == MT_SLOT_TRY_NEXT
+    assert mt_media_command_slot(4i32, playing) == 0u64
+    assert mt_media_command_slot(8i32, playing) == 0u64
+    let paused = MtMediaControls { status: MT_MEDIA_PAUSED, prev: true, toggle: true }
+    assert mt_media_command_slot(0i32, paused) == MT_SLOT_TRY_TOGGLE
+    assert mt_media_command_slot(1i32, paused) == MT_SLOT_TRY_TOGGLE
+    assert mt_media_command_slot(2i32, paused) == 0u64
+    assert mt_media_command_slot(4i32, paused) == MT_SLOT_TRY_PREVIOUS
+}
+
+test "notification paths hang below local app data" {
+    let base = "C:\\Users\\me\\AppData\\Local"
+    assert mt_notifications_dir(base) == .Some("C:\\Users\\me\\AppData\\Local\\Microsoft\\Windows\\Notifications")
+    assert mt_notifications_db(base) == .Some("C:\\Users\\me\\AppData\\Local\\Microsoft\\Windows\\Notifications\\wpndatabase.db")
+    assert mt_notifications_dir("").is_none()
+    assert mt_notifications_db("").is_none()
+}
+
+test "live read-only media sessions" {
+    provide { std.Unsafe } {
+        provide { ComCall, Kernel32, MediaTraySys, MediaTrayWinRt, MediaTrayWinRtCall } {
+            for s in read_media_sessions() {
+                assert !s.app_id.is_empty()
+                assert s.art_bytes.len() <= MT_MEDIA_ART_LIMIT
+            }
+            assert !media_session_command("", 0i32)
+            assert !media_session_command("WindowSill.NoSuchPlayer", 0i32)
+        }
+    }
+}
+
+test "tray metadata prefers tooltips and avoids ambiguous file names" {
+    assert mt_tray_identity(" ONEDRIVE: Ready ") == "onedrive"
+    assert mt_tray_identity("OneDrive - Syncing\n3 files") == "onedrive"
+    assert mt_tray_identity("Čas   systému – 12:00") == "čas systému"
+    let rows = [
+        TrayMetadata { path: r"C:\OneDrive.exe", tip: "", promoted: false },
+        TrayMetadata { path: r"D:\OneDrive.exe", tip: "", promoted: true },
+        // Neither of these may be opened to read an icon.
+        TrayMetadata { path: r"\\server\share\OneDrive.exe", tip: "OneDrive", promoted: true },
+        TrayMetadata { path: r"C:\Tools\..\OneDrive.exe", tip: "OneDrive", promoted: true },
+    ]
+    let apps = mt_tray_apps(rows)
+    assert apps.len() == 2u64
+    assert mt_tray_match("OneDrive - Syncing\n3 files", apps).is_none()
+    let single = mt_tray_match("OneDrive Personal", apps[0..1])
+    assert single.is_some()
+    assert mt_tray_match("OneDrives", apps[0..1]).is_none()
+    if mt_tray_app(TrayMetadata { path: r"D:\Client.exe", tip: " ONEDRIVE: Ready ", promoted: true }) is .Some(app) {
+        apps.push(app.clone())
+    }
+    let best = mt_tray_match("OneDrive - Syncing\n3 files", apps)
+    assert best.is_some()
+    let .Some(found) = best else { return }
+    assert found.path == r"D:\Client.exe" && found.promoted
+}
+
+test "tray executables must be plain local paths" {
+    assert mt_local_exe(r"C:\Program Files\App\App.EXE")
+    assert !mt_local_exe(r"C:\App\App.dll")
+    assert !mt_local_exe(r"\\server\share\App.exe")
+    assert !mt_local_exe(r"C:\App\..\App.exe")
+    assert !mt_local_exe(r"C:\App\App.txt:App.exe")
+    assert !mt_local_exe("App.exe")
+    assert !mt_local_exe("")
+}
+
+test "uia tray buttons keep notification icons and drop shell chrome" {
+    let rows = [
+        TrayMetadata { path: r"C:\Tools\Client.exe", tip: "Audio Input Monitor", promoted: true },
+        TrayMetadata { path: r"C:\Tools\VPN.exe", tip: "", promoted: false },
+    ]
+    let apps = mt_tray_apps(rows)
+    let normal = "SystemTray.NormalButton"
+    let aid = "SystemTrayIcon"
+    let known = mt_tray_accept(aid, normal, "Audio Input Monitor", true, false, apps)
+    assert known.is_some()
+    let .Some(client) = known else { return }
+    assert client.path == r"C:\Tools\Client.exe" && client.promoted
+    // An icon without metadata is still an icon.
+    let plain = mt_tray_accept(aid, normal, "Bitwarden", true, false, apps)
+    assert plain.is_some()
+    let .Some(unknown) = plain else { return }
+    assert unknown.path.is_empty() && !unknown.promoted
+    // Three capital letters are the input language unless an application has that name.
+    assert mt_tray_accept(aid, normal, "VPN", true, false, apps).is_some()
+    assert mt_tray_accept(aid, normal, "CES", true, false, apps).is_none()
+    assert mt_tray_accept(aid, normal, "CES", false, false, apps).is_none()
+    for label in ["Show hidden icons", "Indikátor zadávání", "Choose input", "Quick settings", ""] {
+        assert mt_tray_accept(aid, normal, label, true, false, apps).is_none()
+    }
+    for cls in ["SystemTray.OmniButton", "SystemTray.ShowDesktopButton", "SystemTray.AccentButton", "ToggleButton"] {
+        assert mt_tray_accept(aid, cls, "Bitwarden", true, false, apps).is_none()
+    }
+    // A classic toolbar on the main bar counts only inside the notification area.
+    assert mt_tray_accept("", "ToolbarWindow32", "Steam", true, false, apps).is_none()
+    assert mt_tray_accept("", "ToolbarWindow32", "Steam", true, true, apps).is_some()
+    assert mt_tray_accept("", "ToolbarWindow32", "Steam", false, false, apps).is_some()
+}
+
+test "uia points and variants match the x64 calling convention" {
+    assert std.mem.size_of<UiVariant>() == 24u64
+    // A monitor left of the primary one has negative coordinates.
+    assert mt_pack_point(Point { x: -1i32, y: 20i32 }) == 0x00000014FFFFFFFFu64
+    assert mt_point_lparam(Point { x: -1i32, y: 20i32 }) == 0x0014FFFFi64
+    let r = Rect { left: 10i32, top: 20i32, right: 30i32, bottom: 40i32 }
+    assert mt_rect_holds(r, 10i32, 20i32) && !mt_rect_holds(r, 30i32, 20i32) && !mt_rect_holds(r, 10i32, 40i32)
+}
+
+test "live read-only tray icons" {
+    provide { std.Unsafe } {
+        provide {
+            User32Win, User32Icon, SystemControlsApi, SystemControlsCom, Gdi32, Kernel32, Kernel32Sys, Shell32,
+            Advapi32, Ole32, ComCall, MediaTraySys, MediaTrayAdvapi, MediaTrayUia
+        } {
+            for icon in enumerate_tray_icons() {
+                // Each icon can be clicked one way or the other.
+                assert icon.hwnd != 0u64 || !icon.id.is_empty()
+                assert icon.id.is_empty() || !icon.tooltip.is_empty()
+                assert icon.rgba.len() == icon.w.to_u64() * icon.h.to_u64() * 4u64
+            }
+            assert !tray_click_uia("", "WindowSill", false)
+            assert !tray_click_uia("0.", "WindowSill has no such icon", false)
+        }
+    }
+}
+
+test "live read-only index query and notification folder watch" {
+    provide { std.Unsafe } {
+        provide {
+            Ole32, ComCall, Shell32, Kernel32, Kernel32Mem, MediaTrayAdvapi, MediaTrayOleDbCall, MediaTraySys
+        } {
+            let documents = known_folder(FOLDERID_DOCUMENTS)
+            let hits = query_system_index("a", [documents], 10u32)
+            assert hits.len() <= 10u64
+            for hit in hits {
+                assert hit.path.ends_with(hit.name)
+                assert hit.is_folder == (hit.kind == "folder")
+            }
+            let no_roots: Vec<str> = []
+            assert query_system_index("a", no_roots, 10u32).is_empty()
+            assert notifications_db_path().is_some()
+            let opened = NotificationsWatch.open()
+            if move opened is .Some(w) {
+                let watch = w
+                let _ = watch.wait(0u32)
+                watch.close()
+            }
         }
     }
 }

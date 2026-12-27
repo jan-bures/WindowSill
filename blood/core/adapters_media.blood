@@ -283,7 +283,7 @@ pub fn tile_request(mut requests: Map<AdapterBinding, TileDemand>, binding: Adap
 // ---------------------------------------------------------------------------------------------
 
 /// The grant of an automatic binding. Mail and Calendar always need a sign-in.
-pub fn tile_default_options(provider: str) -> Option<SVal> {
+pub fn tile_default_options(provider: str) -> Option<SVal> needs { win32.Kernel32Geo } {
     match provider {
         "Weather" => .Some(default_grant())
         "ToDo" => .Some(SVal.Obj([
@@ -298,7 +298,9 @@ pub fn tile_default_options(provider: str) -> Option<SVal> {
 
 /// The grant a tile runs with. A source the user chose never falls back to a default when its
 /// protected grant cannot be read.
-pub fn tile_options(store: Store, key: AdapterBinding) -> Option<SVal> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+pub fn tile_options(store: Store, key: AdapterBinding) -> Option<SVal> needs {
+    std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, win32.Kernel32Geo, std.Unsafe
+} {
     let .Some((provider, id)) = key.parts() else { return .None }
     if provider == "NowPlaying" { return tile_default_options(provider) }
     if store.get(id) is .Some(g) {
@@ -2152,12 +2154,12 @@ test "photo tile permissions and actions" {
 }
 
 test "tile defaults need no grant, chosen sources never fall back" {
-    for p in ["Spotify", "Weather", "Photos", "ToDo"] {
-        let g = tile_default_options(p) ?? SVal.Null
-        assert g.str_field("provider") == .Some(p.clone())
-    }
-    assert tile_default_options("Mail") is .None && tile_default_options("Calendar") is .None
-    provide { std.sys.MemFs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    provide { std.sys.MemFs, win32.Crypt32, win32.Kernel32Mem, win32.Kernel32Geo, std.Unsafe } {
+        for p in ["Spotify", "Weather", "Photos", "ToDo"] {
+            let g = tile_default_options(p) ?? SVal.Null
+            assert g.str_field("provider") == .Some(p.clone())
+        }
+        assert tile_default_options("Mail") is .None && tile_default_options("Calendar") is .None
         let store = Store.empty()
         let todo = tile_options(store, AdapterBinding.ToDo("auto-1")) ?? SVal.Null
         assert todo.str_field("view_id") == .Some("my_day") && todo.bool_field("show_titles") == .Some(true)

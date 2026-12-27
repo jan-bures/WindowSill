@@ -1196,6 +1196,9 @@ priv fn au_release_id(id: str) -> bool {
     true
 }
 
+/// The Credential Manager entry that holds the CLI's login.
+priv const AU_AGY_CREDENTIAL: str = "gemini:antigravity"
+
 /// PATH, the vendor's folder, then the release T3 Code manages.
 priv fn au_agy_executable(home: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if au_find_on_path("agy") is .Some(exe) { return .Some(exe) }
@@ -1266,25 +1269,54 @@ priv fn au_file_signature(path: str) -> str needs { std.sys.Fs } {
     "$path|${st.len}|${st.modified.ns}"
 }
 
-/// The Rust app also drops SSH_* variables when the login sits in Windows Credential Manager.
-/// `win32` has no credential reader yet, so that step is left out.
-pub fn PaceTracker.antigravity_usage(mut t: PaceTracker, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.Kernel32Time } {
-    let .Some(exe) = au_agy_executable(home) else { return RawUsageProvider.not_installed("Antigravity", "agy") }
+/// The login file the CLI uses in place of Windows Credential Manager.
+priv fn au_agy_has_file_token(home: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(base) = home.clone() else { return false }
+    au_is_file("$base\\.gemini\\antigravity-cli\\antigravity-oauth-token")
+}
+
+/// In an SSH session the CLI ignores Credential Manager, so a login that is only stored there
+/// needs these three variables gone.
+priv fn au_agy_without_ssh(source: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in source {
+        let key = std.text.ascii_upper_str(p.0)
+        if key == "SSH_CLIENT" || key == "SSH_CONNECTION" || key == "SSH_TTY" { continue }
+        out.push((p.0.clone(), p.1.clone()))
+    }
+    out
+}
+
+pub fn PaceTracker.antigravity_usage(mut t: PaceTracker, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.Kernel32Time, win32.Advapi32Cred, std.Unsafe } {
+    let (row, verified) = au_agy_usage(home, t.agy_verified.clone(), now)
+    t.agy_verified = verified
+    row
+}
+
+/// `verified` names the CLI file whose version was accepted. The answer holds its new value, so
+/// a worker thread can run this without the tracker.
+priv fn au_agy_usage(home: Option<str>, verified: str, now: i64) -> (RawUsageProvider, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.Kernel32Time, win32.Advapi32Cred, std.Unsafe } {
+    let .Some(exe) = au_agy_executable(home) else { return (RawUsageProvider.not_installed("Antigravity", "agy"), verified.clone()) }
+    let vars = au_agy_env(std.sys.Env.vars())
+    if !au_agy_has_file_token(home) && win32.cred_exists(AU_AGY_CREDENTIAL) { vars = au_agy_without_ssh(vars) }
     let entries: Vec<str> = ["AGY_CLI_DISABLE_AUTO_UPDATE=true"]
-    for p in au_agy_env(std.sys.Env.vars()) { entries.push("${p.0}=${p.1}") }
+    for p in vars { entries.push("${p.0}=${p.1}") }
     let slow = RawUsageProvider.unavailable("Antigravity", "Antigravity CLI timed out")
 
     let signature = au_file_signature(exe)
-    if signature.is_empty() || signature != t.agy_verified {
+    if signature.is_empty() || signature != verified {
         let probe = au_command(exe, ["--version"])
         probe.env = .Some(entries.clone())
-        let .Some(got) = au_run(probe, 15 * AU_SECOND_NS, []) else { return slow }
+        let .Some(got) = au_run(probe, 15 * AU_SECOND_NS, []) else { return (slow, verified.clone()) }
         if got.code != 0 || !au_agy_supported(std.text.from_utf8_lossy(got.stdout.view_of())) {
-            return RawUsageProvider.issue("Antigravity", "update", "Antigravity CLI 1.5.14 or newer is required")
+            return (RawUsageProvider.issue("Antigravity", "update", "Antigravity CLI 1.5.14 or newer is required"), verified.clone())
         }
-        t.agy_verified = signature
     }
+    (au_agy_query(exe, entries, now), signature)
+}
 
+/// Asks a CLI of an accepted version for its quotas.
+priv fn au_agy_query(exe: str, entries: Vec<str>, now: i64) -> RawUsageProvider needs { std.sys.Process, std.sys.Clock, win32.Kernel32Time } {
     let cmd = au_command(exe, [
         "--settings",
         r#"{"disableSlashCommands":false}"#,
@@ -1295,8 +1327,10 @@ pub fn PaceTracker.antigravity_usage(mut t: PaceTracker, home: Option<str>, now:
         "--output-format",
         "json",
     ])
-    cmd.env = .Some(entries)
-    let .Some(run) = au_run(cmd, 60 * AU_SECOND_NS, ["Authentication required", "Please sign in"]) else { return slow }
+    cmd.env = .Some(entries.clone())
+    let .Some(run) = au_run(cmd, 60 * AU_SECOND_NS, ["Authentication required", "Please sign in"]) else {
+        return RawUsageProvider.unavailable("Antigravity", "Antigravity CLI timed out")
+    }
     if run.flagged { return RawUsageProvider.sign_in("Antigravity", "Not signed in — run `agy` to sign in") }
     if run.code != 0 { return RawUsageProvider.unavailable("Antigravity", "agy /usage failed — check sign-in") }
     let invalid = RawUsageProvider.unavailable("Antigravity", "agy /usage returned invalid quota data")
@@ -1730,17 +1764,65 @@ pub fn grok_usage(home: Option<str>, now: i64) -> RawUsageProvider needs { std.s
 // All providers
 // ---------------------------------------------------------------------------
 
-/// Checks every provider and returns display rows. This blocks on network and child processes
-/// for up to a few minutes in the worst case, so call it from a worker.
-pub fn query_ai_usage(mut pace: PaceTracker, today: BarClock) -> Vec<AiProvider> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+// `std.sys.Env` cannot cross into a task. Each task gets its own copy of the variables.
+
+priv fn au_task_claude(env_map: std.sys.EnvMap, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let map = env_map.clone()
+    provide { std.sys.Env.Fixed(move map) } { claude_usage(home, now) }
+}
+
+priv fn au_task_codex(env_map: std.sys.EnvMap, now: i64) -> RawUsageProvider needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let map = env_map.clone()
+    provide { std.sys.Env.Fixed(move map) } { codex_usage(now) }
+}
+
+priv fn au_task_antigravity(env_map: std.sys.EnvMap, home: Option<str>, verified: str, now: i64) -> (RawUsageProvider, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, win32.Kernel32Time, win32.Advapi32Cred, std.Unsafe } {
+    let map = env_map.clone()
+    provide { std.sys.Env.Fixed(move map) } { au_agy_usage(home, verified, now) }
+}
+
+priv fn au_task_opencode(env_map: std.sys.EnvMap, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let map = env_map.clone()
+    provide { std.sys.Env.Fixed(move map) } { opencode_usage(home, now) }
+}
+
+priv fn au_task_devin(env_map: std.sys.EnvMap, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Fs, std.sys.Clock, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let map = env_map.clone()
+    provide { std.sys.Env.Fixed(move map) } { devin_usage(home, now) }
+}
+
+priv fn au_task_grok(env_map: std.sys.EnvMap, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let map = env_map.clone()
+    provide { std.sys.Env.Fixed(move map) } { grok_usage(home, now) }
+}
+
+/// Checks every provider at once and returns display rows in a fixed order. This blocks on
+/// network and child processes until the slowest one answers, so call it from a worker.
+pub fn query_ai_usage(mut pace: PaceTracker, today: BarClock) -> Vec<AiProvider> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, win32.WinHttp, win32.Kernel32,
+    win32.Kernel32Time, win32.Advapi32Cred, std.Unsafe,
+} {
     let home = au_home()
+    let env_map = std.sys.Env.snapshot()
+    let verified = pace.agy_verified.clone()
+    let now = au_now()
     let raw: Vec<RawUsageProvider> = []
-    raw.push(claude_usage(home, au_now()))
-    raw.push(codex_usage(au_now()))
-    raw.push(pace.antigravity_usage(home, au_now()))
-    raw.push(opencode_usage(home, au_now()))
-    raw.push(devin_usage(home, au_now()))
-    raw.push(grok_usage(home, au_now()))
+    scope {
+        let claude = fork { au_task_claude(env_map, home, now) }
+        let codex = fork { au_task_codex(env_map, now) }
+        let agy = fork { au_task_antigravity(env_map, home, verified, now) }
+        let opencode = fork { au_task_opencode(env_map, home, now) }
+        let devin = fork { au_task_devin(env_map, home, now) }
+        let grok = fork { au_task_grok(env_map, home, now) }
+        raw.push(std.tasks.Task.join_ok(move claude))
+        raw.push(std.tasks.Task.join_ok(move codex))
+        let (row, accepted) = std.tasks.Task.join_ok(move agy)
+        raw.push(row)
+        pace.agy_verified = accepted
+        raw.push(std.tasks.Task.join_ok(move opencode))
+        raw.push(std.tasks.Task.join_ok(move devin))
+        raw.push(std.tasks.Task.join_ok(move grok))
+    }
     pace.apply_and_record(raw, au_now(), today)
 }
 
@@ -2071,6 +2153,41 @@ test "ai usage antigravity environment is scrubbed" {
         assert au_agy_env([("GEMINI_HOME", r"C:\own")]).is_empty()
         std.sys.Fs.make_dir_all(r"C:\own\antigravity-cli")?
         assert aut_has(au_agy_env([("GEMINI_HOME", r"C:\own")]), "GEMINI_HOME")
+    }
+}
+
+test "ai usage antigravity SSH variables follow the stored login" {
+    let vars = au_agy_without_ssh([
+        ("PATH", r"C:\Windows"),
+        ("SSH_CLIENT", "192.0.2.1 1 22"),
+        ("ssh_connection", "192.0.2.1 1 192.0.2.2 22"),
+        ("SSH_TTY", "/dev/pts/0"),
+        ("SSH_AUTH_SOCK", "made-up"),
+    ])
+    assert vars.len() == 2 && aut_has(vars, "PATH") && aut_has(vars, "SSH_AUTH_SOCK")
+    provide { std.sys.MemFs } {
+        assert !au_agy_has_file_token(.None) && !au_agy_has_file_token(.Some(r"C:\home"))
+        std.sys.Fs.make_dir_all(r"C:\home\.gemini\antigravity-cli")?
+        std.sys.Fs.write(r"C:\home\.gemini\antigravity-cli\antigravity-oauth-token", std.bytes.of_str("made-up"))?
+        assert au_agy_has_file_token(.Some(r"C:\home"))
+    }
+}
+
+test "ai usage checks every provider at once and keeps their order" {
+    // No variables means no home folder, no PATH, and so no login, network or child process.
+    let nothing = std.sys.EnvMap.empty()
+    provide {
+        std.sys.Env.Fixed(move nothing), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.tasks.PoolTasks, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, win32.Advapi32Cred, std.Unsafe,
+    } {
+        let pace = PaceTracker { agy_verified: "kept" }
+        let rows = query_ai_usage(mut pace, BarClock { hour: 12, day: 18, month: 12, year: 2026 })
+        let names: [str; 6] = ["Claude", "Codex", "Antigravity", "OpenCode Go", "Devin", "Grok Build"]
+        assert rows.len() == names.len()
+        for i in 0..names.len() {
+            assert rows[i].name == names[i] && rows[i].windows.is_empty()
+        }
+        assert pace.agy_verified == "kept"
     }
 }
 
