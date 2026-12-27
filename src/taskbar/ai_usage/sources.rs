@@ -1,9 +1,9 @@
 //! Built-in local AI subscription usage and pacing engine.
 //!
-//! Queries installed provider CLIs directly with their existing logins (Claude,
-//! Codex, Antigravity, Grok Build) and HTTPS status endpoints via WinHTTP (no
-//! redirects, 2 MiB cap) for OpenCode Go and Devin. Raw CLI output, credentials,
-//! and account identifiers are never logged or persisted.
+//! Queries HTTPS status endpoints via WinHTTP (pinned origins, no redirects,
+//! 2 MiB cap) for Claude, OpenCode Go, Devin, and Grok Build, JSON-RPC over
+//! stdio for Codex, and the installed `agy` CLI for Antigravity. Raw CLI
+//! output, credentials, and account identifiers are never logged or persisted.
 
 use super::{Provider, Window, window_name};
 use crate::adapters::http;
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -26,10 +26,17 @@ use std::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.358 (external, cli)";
 const OPENCODE_DEFAULT_ORIGIN: &str = "https://opencode.ai";
 const DEVIN_API_ORIGIN: &str = "https://server.codeium.com";
 const DEVIN_STATUS_URL: &str =
     "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus";
+const GROK_USAGE_URL: &str =
+    "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
+const GROK_PLAN_URL: &str =
+    "https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo";
+const GROK_USER_AGENT: &str = "grok-cli/2.0.15";
 
 #[derive(Debug, Clone)]
 struct RawWindow {
@@ -383,6 +390,7 @@ fn parse_iso8601_utc(raw: &str) -> Option<i64> {
     Some(utc - offset_secs)
 }
 
+#[cfg(test)]
 fn local_wall_to_epoch(year: u16, month: u16, day: u16, hour: u16, minute: u16) -> Option<i64> {
     let wall = [year, month, 0, day, hour, minute, 0, 0];
     let target = http::system_timestamp(&wall)?;
@@ -524,6 +532,7 @@ fn json_number(v: &Value) -> Option<f64> {
 // 1. Claude (`claude -p --no-session-persistence /usage`)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn parse_month(mon: &str) -> Option<u16> {
     match mon {
         "Jan" => Some(1),
@@ -542,6 +551,7 @@ fn parse_month(mon: &str) -> Option<u16> {
     }
 }
 
+#[cfg(test)]
 fn parse_claude_reset(text: &str, now: i64) -> Option<i64> {
     // Format: "Nov 19, 9:59am (Europe/Prague)" or "Nov 19, 10am (UTC)"
     let text = text.trim();
@@ -589,6 +599,7 @@ fn parse_claude_reset(text: &str, now: i64) -> Option<i64> {
     None
 }
 
+#[cfg(test)]
 fn parse_claude(text: &str, now: i64) -> Option<RawProvider> {
     let mut windows = Vec::new();
     for raw_line in text.lines() {
@@ -693,35 +704,203 @@ fn claude_auth_diagnostic(home: Option<&Path>, now: i64) -> Option<RawProvider> 
     None
 }
 
+fn claude_used_percent(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    for &key in keys {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            let used = json_number(v)?;
+            if !(0.0..=100.0).contains(&used) {
+                return None;
+            }
+            return Some(used);
+        }
+    }
+    None
+}
+
+fn push_claude_window(
+    windows: &mut Vec<RawWindow>,
+    seen: &mut Vec<String>,
+    label: String,
+    used: f64,
+    reset_val: Option<&Value>,
+    now: i64,
+) -> Option<()> {
+    if seen.iter().any(|s| s == &label) {
+        return Some(());
+    }
+    let reset_epoch = match reset_val.and_then(Value::as_str).map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            let ts = parse_iso8601_utc(s)?;
+            if ts <= now {
+                if used == 0.0 {
+                    None
+                } else {
+                    return None;
+                }
+            } else {
+                Some(ts)
+            }
+        }
+        Some(_) | None => None,
+    };
+    seen.push(label.clone());
+    windows.push(RawWindow {
+        name: label,
+        used_exact: used,
+        reset_epoch,
+        exhausted: used >= 100.0,
+    });
+    Some(())
+}
+
+fn parse_claude_api(result: &Value, now: i64) -> Option<RawProvider> {
+    let obj = result.as_object()?;
+    let mut windows: Vec<RawWindow> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    if let Some(fh) = obj.get("five_hour").and_then(Value::as_object) {
+        let used = claude_used_percent(fh, &["utilization_precise", "utilization"])?;
+        push_claude_window(&mut windows, &mut seen, "session".into(), used, fh.get("resets_at"), now)?;
+    }
+
+    if let Some(limits) = obj.get("limits").and_then(Value::as_array) {
+        for entry in limits {
+            let e = entry.as_object()?;
+            let kind = e.get("kind").and_then(Value::as_str);
+            let group = e.get("group").and_then(Value::as_str);
+            let label = if matches!(kind, Some("session" | "five_hour"))
+                || matches!(group, Some("session" | "five_hour"))
+            {
+                "session".to_owned()
+            } else if kind == Some("weekly_all")
+                || (group == Some("weekly") && e.get("scope").is_none_or(Value::is_null))
+            {
+                "weekly all models".to_owned()
+            } else if kind == Some("weekly_scoped") {
+                let Some(scope) = e.get("scope").and_then(Value::as_object) else {
+                    continue;
+                };
+                if scope.get("surface").is_some_and(|v| !v.is_null()) {
+                    continue;
+                }
+                let Some(display) = scope
+                    .get("model")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("display_name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                else {
+                    continue;
+                };
+                if !matches!(display, "Fable" | "Opus" | "Sonnet" | "Haiku") {
+                    continue;
+                }
+                format!("weekly {display}")
+            } else {
+                continue;
+            };
+            let used = claude_used_percent(
+                e,
+                &["percent_precise", "percent", "utilization_precise", "utilization"],
+            )?;
+            push_claude_window(&mut windows, &mut seen, label, used, e.get("resets_at"), now)?;
+        }
+    }
+
+    if !seen.iter().any(|s| s == "session")
+        && obj.get("five_hour").is_some_and(Value::is_null)
+    {
+        seen.push("session".into());
+        windows.insert(
+            0,
+            RawWindow {
+                name: "session".into(),
+                used_exact: 0.0,
+                reset_epoch: None,
+                exhausted: false,
+            },
+        );
+    }
+
+    if !windows.iter().any(|w| w.name.starts_with("weekly ")) {
+        for (key, label) in [
+            ("seven_day", "weekly all models"),
+            ("seven_day_opus", "weekly Opus"),
+            ("seven_day_sonnet", "weekly Sonnet"),
+            ("seven_day_haiku", "weekly Haiku"),
+        ] {
+            if let Some(item) = obj.get(key).and_then(Value::as_object) {
+                let used = claude_used_percent(item, &["utilization_precise", "utilization"])?;
+                push_claude_window(&mut windows, &mut seen, label.into(), used, item.get("resets_at"), now)?;
+            }
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+    Some(RawProvider::known("Claude", windows))
+}
+
+fn claude_credentials_path(home: Option<&Path>) -> Option<PathBuf> {
+    let dir = env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".claude")))?;
+    let path = dir.join(".credentials.json");
+    path.is_file().then_some(path)
+}
+
+fn claude_usage_response(resp: Result<http::Response, http::Error>, now: i64) -> RawProvider {
+    match resp {
+        Ok(r) if r.status == 200 => serde_json::from_str::<Value>(&r.body)
+            .ok()
+            .and_then(|v| parse_claude_api(&v, now))
+            .unwrap_or_else(|| {
+                RawProvider::unavailable("Claude", "Claude returned invalid usage data")
+            }),
+        Ok(r) if matches!(r.status, 401 | 403) => {
+            RawProvider::sign_in("Claude", "Login expired — run `claude` to refresh")
+        }
+        Ok(r) if matches!(r.status, 429 | 503) => {
+            RawProvider::unavailable("Claude", "Claude API rate limited — retry later")
+        }
+        _ => RawProvider::unavailable("Claude", "Claude usage request failed"),
+    }
+}
+
 fn claude_usage(home: Option<&Path>, now: i64) -> RawProvider {
-    let Some(exe) = find_on_path(&["claude.exe", "claude.cmd", "claude"]) else {
+    let Some(cred_path) = claude_credentials_path(home) else {
+        if find_on_path(&["claude.exe", "claude.cmd", "claude"]).is_some() {
+            return RawProvider::sign_in("Claude", "Not signed in — run `claude` to log in");
+        }
         return RawProvider::not_installed("Claude", "claude");
     };
-    let cmd = build_command(&exe, &["-p", "--no-session-persistence", "/usage"]);
-    let Some((code, stdout, _)) = run_with_timeout(cmd, Duration::from_secs(90), None) else {
-        return RawProvider::unavailable("Claude", "Claude CLI timed out");
-    };
-    if code != 0 {
-        if let Some(auth) = claude_auth_diagnostic(home, now) {
-            return auth;
-        }
-        return RawProvider::unavailable("Claude", "Claude /usage failed — check sign-in");
-    }
-    let text = String::from_utf8_lossy(&stdout);
-    if let Some(parsed) = parse_claude(&text, now) {
-        return parsed;
-    }
     if let Some(auth) = claude_auth_diagnostic(home, now) {
         return auth;
     }
-    if text.contains("Estimated cost:") {
-        return RawProvider::issue(
-            "Claude",
-            "no plan",
-            "No Claude subscription limits returned (API/cost mode)",
-        );
-    }
-    RawProvider::unavailable("Claude", "Claude /usage returned unrecognized format")
+    let Ok(raw) = fs::read_to_string(cred_path) else {
+        return RawProvider::unavailable("Claude", "Claude credentials could not be read");
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return RawProvider::sign_in("Claude", "Stored login unreadable — run `claude` to sign in");
+    };
+    let Some(token) = val
+        .get("claudeAiOauth")
+        .and_then(|o| o.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+    else {
+        return RawProvider::sign_in("Claude", "Not signed in — run `claude` to log in");
+    };
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("anthropic-beta", "oauth-2025-04-20"),
+        ("User-Agent", CLAUDE_USER_AGENT),
+    ];
+    claude_usage_response(http::get_raw(CLAUDE_USAGE_URL, &headers), now)
 }
 
 // ---------------------------------------------------------------------------
@@ -999,7 +1178,9 @@ fn antigravity_env(source: &HashMap<String, String>) -> HashMap<String, String> 
         .iter()
         .filter(|(k, _)| {
             let up = k.to_ascii_uppercase();
-            !up.starts_with("ANTIGRAVITY_") && !up.starts_with("AGY_ACP_")
+            !up.starts_with("ANTIGRAVITY_")
+                && !up.starts_with("AGY_ACP_")
+                && up != "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
@@ -1037,25 +1218,91 @@ fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+unsafe extern "C" {
+    fn fm_read_generic_credential(target: *const u16, dest: *mut u8, cap: u32, used: *mut u32)
+        -> i32;
+}
+
+fn antigravity_has_windows_keyring_token() -> bool {
+    let wide: Vec<u16> = "gemini:antigravity".encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u8; 8 * 1024];
+    let mut used = 0u32;
+    let rc = unsafe {
+        fm_read_generic_credential(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut used)
+    };
+    buf.fill(0);
+    rc == 1
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BinarySig {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+fn binary_signature(path: &Path) -> Option<BinarySig> {
+    let meta = fs::metadata(path).ok()?;
+    Some(BinarySig {
+        path: path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok()?,
+    })
+}
+
+fn agy_version_cache() -> &'static Mutex<Option<BinarySig>> {
+    static CACHE: OnceLock<Mutex<Option<BinarySig>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
     let Some(exe) = antigravity_executable(home) else {
         return RawProvider::not_installed("Antigravity", "agy");
     };
     let source_env: HashMap<String, String> = env::vars().collect();
-    let clean_env = antigravity_env(&source_env);
+    let mut clean_env = antigravity_env(&source_env);
+    clean_env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+    let has_file_token = home.is_some_and(|h| {
+        h.join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token")
+            .is_file()
+    });
+    if !has_file_token && antigravity_has_windows_keyring_token() {
+        clean_env.retain(|k, _| {
+            !k.eq_ignore_ascii_case("SSH_CLIENT")
+                && !k.eq_ignore_ascii_case("SSH_CONNECTION")
+                && !k.eq_ignore_ascii_case("SSH_TTY")
+        });
+    }
 
-    let mut ver_cmd = build_command(&exe, &["--version"]);
-    ver_cmd.env_clear().envs(&clean_env);
-    let Some((code, stdout, _)) = run_with_timeout(ver_cmd, Duration::from_secs(5), None) else {
-        return RawProvider::unavailable("Antigravity", "Antigravity CLI timed out");
-    };
-    let version = String::from_utf8_lossy(&stdout);
-    if code != 0 || parse_semver(&version).is_none_or(|v| v < (1, 5, 14)) {
-        return RawProvider::issue(
-            "Antigravity",
-            "update",
-            "Antigravity CLI 1.5.14 or newer is required",
-        );
+    let sig = binary_signature(&exe);
+    let version_verified = sig.as_ref().is_some_and(|s| {
+        agy_version_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|cached| cached == s))
+            .unwrap_or(false)
+    });
+    if !version_verified {
+        let mut ver_cmd = build_command(&exe, &["--version"]);
+        ver_cmd.env_clear().envs(&clean_env);
+        let Some((code, stdout, _)) = run_with_timeout(ver_cmd, Duration::from_secs(15), None) else {
+            return RawProvider::unavailable("Antigravity", "Antigravity CLI timed out");
+        };
+        let version = String::from_utf8_lossy(&stdout);
+        if code != 0 || parse_semver(&version).is_none_or(|v| v < (1, 5, 14)) {
+            return RawProvider::issue(
+                "Antigravity",
+                "update",
+                "Antigravity CLI 1.5.14 or newer is required",
+            );
+        }
+        if let Some(s) = sig
+            && let Ok(mut guard) = agy_version_cache().lock()
+        {
+            *guard = Some(s);
+        }
     }
 
     let mut cmd = build_command(
@@ -1074,7 +1321,7 @@ fn antigravity_usage(home: Option<&Path>, now: i64) -> RawProvider {
     cmd.env_clear().envs(&clean_env);
     let Some((code, stdout, auth_required)) = run_with_timeout(
         cmd,
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         Some(&["Authentication required", "Please sign in"]),
     ) else {
         return RawProvider::unavailable("Antigravity", "Antigravity CLI timed out");
@@ -1598,6 +1845,7 @@ fn devin_usage(home: Option<&Path>, now: i64) -> RawProvider {
 // 6. Grok Build (`grok usage --json`)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn parse_grok(result: &Value, now: i64) -> Option<RawProvider> {
     if result.get("status")?.as_str()? != "ok" {
         return None;
@@ -1639,37 +1887,152 @@ fn grok_executable(home: Option<&Path>) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+fn grok_auth_path(home: Option<&Path>) -> Option<PathBuf> {
+    let candidate = home?.join(".grok").join("auth.json");
+    candidate.is_file().then_some(candidate)
+}
+
+fn grok_epoch_seconds(v: Option<&Value>) -> Option<i64> {
+    let v = v.filter(|v| !v.is_null())?;
+    let ts = if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 16
+            || !trimmed.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        trimmed.parse::<i64>().ok()?
+    } else {
+        let n = json_number(v)?;
+        if n <= 0.0 {
+            return None;
+        }
+        n.round() as i64
+    };
+    if ts <= 0 {
+        return None;
+    }
+    Some(if ts >= 100_000_000_000 { ts / 1000 } else { ts })
+}
+
+fn parse_grok_api(current_usage: &Value, plan_info: Option<&Value>, now: i64) -> Option<RawProvider> {
+    let obj = current_usage.as_object()?;
+    let Some(plan_usage) = obj.get("planUsage").and_then(Value::as_object) else {
+        return Some(RawProvider::issue(
+            "Grok Build",
+            "no plan",
+            "No personal Grok Build usage limit data",
+        ));
+    };
+    let used = if let Some(pct) = plan_usage.get("totalPercentUsed").and_then(json_number) {
+        pct
+    } else {
+        let spend = plan_usage.get("includedSpend").and_then(json_number)?;
+        let limit = plan_usage.get("limit").and_then(json_number)?;
+        if limit <= 0.0 {
+            return None;
+        }
+        (spend / limit) * 100.0
+    };
+    if !(0.0..=100.0).contains(&used) {
+        return None;
+    }
+    let plan = plan_info
+        .and_then(|v| v.get("planInfo"))
+        .and_then(Value::as_object);
+    let period_raw = plan
+        .and_then(|p| p.get("includedUsagePeriod"))
+        .and_then(Value::as_str);
+    let period = if period_raw == Some("INCLUDED_USAGE_PERIOD_MONTHLY") {
+        "monthly"
+    } else {
+        "weekly"
+    };
+    let billing_end = grok_epoch_seconds(obj.get("billingCycleEnd"));
+    let plan_reset = grok_epoch_seconds(plan.and_then(|p| p.get("includedUsageResetsAt")));
+    let plan_billing_end = grok_epoch_seconds(plan.and_then(|p| p.get("billingCycleEnd")));
+    let reset_epoch = if period == "weekly" {
+        plan_reset.or(billing_end)
+    } else {
+        billing_end.or(plan_billing_end)
+    }
+    .filter(|&ts| ts > now);
+
+    Some(RawProvider::known(
+        "Grok Build",
+        vec![RawWindow {
+            name: period.into(),
+            used_exact: used,
+            reset_epoch,
+            exhausted: used >= 100.0,
+        }],
+    ))
+}
+
 fn grok_usage(home: Option<&Path>, now: i64) -> RawProvider {
-    let Some(exe) = grok_executable(home) else {
+    let Some(auth_path) = grok_auth_path(home) else {
+        if grok_executable(home).is_some() {
+            return RawProvider::sign_in("Grok Build", "Not signed in — run `grok login`");
+        }
         return RawProvider::not_installed("Grok Build", "grok");
     };
-    let cmd = build_command(&exe, &["usage", "--json"]);
-    let Some((code, stdout, auth_required)) = run_with_timeout(
-        cmd,
-        Duration::from_secs(20),
-        Some(&[
-            "not logged in",
-            "Not logged in",
-            "login",
-            "unauthorized",
-            "Unauthorized",
-            "Authentication required",
-        ]),
-    ) else {
-        return RawProvider::unavailable("Grok Build", "Grok Build CLI timed out");
+    let Ok(raw_auth) = fs::read_to_string(auth_path) else {
+        return RawProvider::unavailable("Grok Build", "Grok Build credentials could not be read");
     };
-    if auth_required {
+    let Ok(val) = serde_json::from_str::<Value>(&raw_auth) else {
+        return RawProvider::sign_in("Grok Build", "Stored login unreadable — run `grok login`");
+    };
+    let Some(session) = val.get("cursor::session").and_then(Value::as_object) else {
         return RawProvider::sign_in("Grok Build", "Not signed in — run `grok login`");
+    };
+    let Some(token) = session
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+    else {
+        return RawProvider::sign_in("Grok Build", "Not signed in — run `grok login`");
+    };
+    if let Some(exp) = session
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(parse_iso8601_utc)
+        && exp <= now
+    {
+        return RawProvider::sign_in("Grok Build", "Login expired — run `grok login`");
     }
-    if code != 0 {
-        return RawProvider::unavailable("Grok Build", "grok usage failed — check sign-in");
-    }
-    serde_json::from_slice::<Value>(&stdout)
-        .ok()
-        .and_then(|v| parse_grok(&v, now))
-        .unwrap_or_else(|| {
-            RawProvider::unavailable("Grok Build", "grok usage returned invalid data")
-        })
+
+    let auth = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Connect-Protocol-Version", "1"),
+        ("User-Agent", GROK_USER_AGENT),
+    ];
+    let current = match http::post_raw(GROK_USAGE_URL, "{}", &headers) {
+        Ok(r) if r.status == 200 => match serde_json::from_str::<Value>(&r.body) {
+            Ok(v) => v,
+            Err(_) => {
+                return RawProvider::unavailable("Grok Build", "Grok Build returned invalid data");
+            }
+        },
+        Ok(r) if matches!(r.status, 401 | 403) => {
+            return RawProvider::sign_in("Grok Build", "Login expired — run `grok login`");
+        }
+        Ok(r) if matches!(r.status, 429 | 503) => {
+            return RawProvider::unavailable("Grok Build", "Grok Build API rate limited — retry later");
+        }
+        _ => return RawProvider::unavailable("Grok Build", "Grok Build usage request failed"),
+    };
+    let plan_info = match http::post_raw(GROK_PLAN_URL, "{}", &headers) {
+        Ok(r) if r.status == 200 => serde_json::from_str::<Value>(&r.body).ok(),
+        Ok(r) if matches!(r.status, 401 | 403) => {
+            return RawProvider::sign_in("Grok Build", "Login expired — run `grok login`");
+        }
+        _ => None,
+    };
+    parse_grok_api(&current, plan_info.as_ref(), now)
+        .unwrap_or_else(|| RawProvider::unavailable("Grok Build", "Grok Build returned invalid data"))
 }
 
 #[cfg(test)]
@@ -2102,5 +2465,53 @@ Current week (Fable): 2.5% used · resets Nov 19, 10am (UTC)";
         assert!(claude_auth_diagnostic(Some(&dir), 2000).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_claude_and_grok_direct_apis() {
+        let now = parse_iso8601_utc("2026-12-27T12:00:00Z").unwrap();
+        let claude_payload = json!({
+            "five_hour": null,
+            "seven_day": { "utilization": 5.0, "utilization_precise": 4.5, "resets_at": "2026-12-31T09:00:00+00:00" },
+            "limits": [
+                { "kind": "weekly_all", "group": "weekly", "percent": 5, "percent_precise": 4.5, "resets_at": "2026-12-31T09:00:00+00:00", "scope": null },
+                { "kind": "weekly_scoped", "group": "weekly", "percent": 0, "percent_precise": 0.0, "resets_at": "2026-12-31T09:00:00+00:00", "scope": { "model": { "display_name": "Fable" }, "surface": null } },
+                { "kind": "weekly_scoped", "group": "weekly", "percent": 15, "resets_at": "2026-12-31T09:00:00+00:00", "scope": { "model": null, "surface": "cowork" } }
+            ]
+        });
+        let cp = parse_claude_api(&claude_payload, now).unwrap();
+        assert_eq!(cp.name, "Claude");
+        assert_eq!(cp.windows.len(), 3);
+        assert_eq!(cp.windows[0].name, "session");
+        assert_eq!(cp.windows[0].used_exact, 0.0);
+        assert!(cp.windows[0].reset_epoch.is_none());
+        assert_eq!(cp.windows[1].name, "weekly all models");
+        assert!((cp.windows[1].used_exact - 4.5).abs() < 1e-6);
+        assert_eq!(cp.windows[2].name, "weekly Fable");
+        assert_eq!(cp.windows[2].used_exact, 0.0);
+
+        let grok_usage = json!({
+            "billingCycleEnd": ((now + 440_000) * 1000).to_string(),
+            "planUsage": { "totalPercentUsed": 81.300108 }
+        });
+        let grok_plan = json!({
+            "planInfo": {
+                "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_WEEKLY",
+                "includedUsageResetsAt": ((now + 440_000) * 1000).to_string()
+            }
+        });
+        let gp = parse_grok_api(&grok_usage, Some(&grok_plan), now).unwrap();
+        assert_eq!(gp.name, "Grok Build");
+        assert_eq!(gp.windows.len(), 1);
+        assert_eq!(gp.windows[0].name, "weekly");
+        assert!((gp.windows[0].used_exact - 81.300108).abs() < 1e-6);
+        assert_eq!(gp.windows[0].reset_epoch, Some(now + 440_000));
+
+        let mut env_map = HashMap::new();
+        env_map.insert("PATH".into(), "C:\\Windows".into());
+        env_map.insert("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into());
+        let cleaned = antigravity_env(&env_map);
+        assert!(cleaned.contains_key("PATH"));
+        assert!(!cleaned.contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
     }
 }

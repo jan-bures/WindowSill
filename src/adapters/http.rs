@@ -204,6 +204,53 @@ pub fn get_raw(url: &str, extra_headers: &[(&str, &str)]) -> Result<Response> {
         retry: String::from_utf16_lossy(retry.split(|c| *c == 0).next().unwrap()),
     })
 }
+pub fn post_raw(url: &str, body: &str, extra_headers: &[(&str, &str)]) -> Result<Response> {
+    if !url.starts_with("https://") || url.chars().any(char::is_control) || body.len() > 65536 {
+        return Err(Error::Failed);
+    }
+    let mut headers = String::from("Accept: application/json\r\nContent-Type: application/json\r\n");
+    for &(name, value) in extra_headers {
+        if name.is_empty()
+            || value.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b':')
+            || !value.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+        {
+            return Err(Error::Failed);
+        }
+        headers.push_str(name);
+        headers.push_str(": ");
+        headers.push_str(value);
+        headers.push_str("\r\n");
+    }
+    let mut buf = vec![0; 2 * 1024 * 1024];
+    let mut used = 0;
+    let mut retry = [0; 128];
+    let status = unsafe {
+        fm_http(
+            wide("POST").as_ptr(),
+            wide(url).as_ptr(),
+            wide(&headers).as_ptr(),
+            body.as_ptr(),
+            body.len() as u32,
+            retry.as_mut_ptr(),
+            128,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut used,
+        )
+    };
+    if status == 0 {
+        return Err(Error::Failed);
+    }
+    buf.truncate(used as usize);
+    Ok(Response {
+        status,
+        body: String::from_utf8(buf).map_err(|_| Error::Failed)?,
+        retry: String::from_utf16_lossy(retry.split(|c| *c == 0).next().unwrap()),
+    })
+}
 pub fn post_json(url: &str, body: &str) -> Result<Value> {
     if !url.starts_with("https://") || url.chars().any(char::is_control) || body.len() > 65536 {
         return Err(Error::Failed);
