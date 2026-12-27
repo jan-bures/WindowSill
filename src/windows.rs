@@ -75,6 +75,9 @@ unsafe extern "C" {
     fn fm_end();
     fn fm_link_aumid(path: *const u16, out: *mut u16, cap: i32) -> i32;
     fn fm_catalog(emit: Emit, ctx: *mut c_void) -> i32;
+    fn fm_catalog_watch_open() -> *mut c_void;
+    fn fm_catalog_watch_wait(watch: *mut c_void, debounce_ms: u32, max_wait_ms: u32) -> i32;
+    fn fm_catalog_watch_close(watch: *mut c_void);
     fn fm_check_art(path: *const u16) -> i32;
     fn fm_icon(kind: i32, path: *const u16, rgba: *mut u8, cap: i32, advertised: *mut i32) -> i32;
     fn fm_launch(kind: i32, path: *const u16, expected: *const u16, admin: i32) -> i32;
@@ -339,6 +342,22 @@ pub fn catalog() -> (Vec<Entry>, [usize; 3], i32) {
     }
     distinct.sort_by_cached_key(|a| a.name.to_lowercase());
     (distinct, counts, result)
+}
+
+pub struct CatalogWatch(*mut c_void);
+impl CatalogWatch {
+    pub fn open() -> Option<Self> {
+        let ptr = unsafe { fm_catalog_watch_open() };
+        (!ptr.is_null()).then_some(Self(ptr))
+    }
+    pub fn wait(&mut self, debounce_ms: u32, max_wait_ms: u32) -> bool {
+        unsafe { fm_catalog_watch_wait(self.0, debounce_ms, max_wait_ms) == 1 }
+    }
+}
+impl Drop for CatalogWatch {
+    fn drop(&mut self) {
+        unsafe { fm_catalog_watch_close(self.0) }
+    }
 }
 impl Entry {
     // Opaque local persistence key. The only activation target is a fresh catalog entry.

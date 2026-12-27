@@ -1,6 +1,169 @@
 use super::*;
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+struct CachedRow {
+    path: String,
+    identity: String,
+    aumid: Option<String>,
+    icon: Option<catalog::Icon>,
+    color: u32,
+    art_missing: bool,
+    link_stamp: Option<FileStamp>,
+    target_stamp: Option<FileStamp>,
+    stale: bool,
+}
+
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    if path.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn entry_stamps(e: &Entry) -> (Option<FileStamp>, Option<FileStamp>) {
+    if e.kind == 2 || e.kind >= 1000 {
+        return (None, None);
+    }
+    let target = e
+        .identity
+        .lines()
+        .next()
+        .map(|s| s.trim().trim_matches('"'))
+        .unwrap_or("");
+    let target_stamp = (!target.is_empty() && !target.starts_with("url:"))
+        .then(|| file_stamp(target))
+        .flatten();
+    (file_stamp(&e.path), target_stamp)
+}
+
+fn stamp_newer(stamp: &Option<FileStamp>, since: SystemTime) -> bool {
+    stamp
+        .as_ref()
+        .and_then(|s| s.modified)
+        .is_some_and(|m| m > since)
+}
+
+fn refresh_incremental<F, G>(
+    apps: Vec<Entry>,
+    interactive: bool,
+    cached: &mut HashMap<String, CachedRow>,
+    live_entries: &mut Vec<Entry>,
+    mut fetch_aumid: F,
+    mut fetch_icon: G,
+) -> (Vec<App>, bool)
+where
+    F: FnMut(&str) -> Option<String>,
+    G: FnMut(&Entry) -> Option<windows::Bitmap>,
+{
+    let mut rows = Vec::with_capacity(apps.len());
+    let mut next_cache = HashMap::with_capacity(apps.len());
+    let mut icons_or_meta_changed = false;
+
+    for e in apps {
+        let mut a = App::new(e);
+        let (link_stamp, target_stamp) = if interactive {
+            entry_stamps(&a.source)
+        } else {
+            (None, None)
+        };
+        let previous = cached.remove(&a.key);
+        let can_reuse = previous.as_ref().is_some_and(|prev| {
+            !prev.stale
+                && prev.path == a.source.path
+                && prev.identity == a.source.identity
+                && prev.icon.is_some()
+                && prev.link_stamp == link_stamp
+                && prev.target_stamp == target_stamp
+        });
+        if can_reuse && let Some(prev) = previous {
+            if a.aumid.is_none() {
+                a.aumid = prev.aumid;
+            }
+            a.icon = prev.icon;
+            a.color = prev.color;
+            a.art_missing = false;
+        } else {
+            if interactive && (a.source.kind == 0 || a.source.kind == 1) {
+                if let Some(id) = fetch_aumid(&a.source.path) {
+                    a.aumid = Some(id);
+                }
+            }
+            let fresh = fetch_icon(&a.source);
+            match (previous, fresh) {
+                (Some(prev), fresh) => {
+                    let same_art = prev.icon.as_ref().is_some_and(|icon| {
+                        fresh.as_ref().is_none_or(|b| {
+                            icon.source.size() == (b.w, b.h) && icon.source.rgba() == b.rgba
+                        })
+                    });
+                    if same_art {
+                        a.icon = prev.icon;
+                        a.color = prev.color;
+                        a.art_missing = false;
+                    } else if let Some(b) = fresh {
+                        a.set_icon(b);
+                        icons_or_meta_changed = true;
+                    } else {
+                        a.art_missing = true;
+                        if !prev.art_missing || prev.icon.is_some() {
+                            icons_or_meta_changed = true;
+                        }
+                    }
+                    if a.aumid != prev.aumid {
+                        icons_or_meta_changed = true;
+                    }
+                }
+                (None, Some(b)) => {
+                    a.set_icon(b);
+                    icons_or_meta_changed = true;
+                }
+                (None, None) => {
+                    a.art_missing = true;
+                    icons_or_meta_changed = true;
+                }
+            }
+        }
+        next_cache.insert(
+            a.key.clone(),
+            CachedRow {
+                path: a.source.path.clone(),
+                identity: a.source.identity.clone(),
+                aumid: a.aumid.clone(),
+                icon: a.icon.clone(),
+                color: a.color,
+                art_missing: a.art_missing,
+                link_stamp,
+                target_stamp,
+                stale: false,
+            },
+        );
+        rows.push(a);
+    }
+
+    *cached = next_cache;
+    let entries_changed = rows.len() != live_entries.len()
+        || rows
+            .iter()
+            .zip(live_entries.iter())
+            .any(|(a, prev)| a.source != *prev);
+    let changed = icons_or_meta_changed || entries_changed;
+    if changed {
+        *live_entries = rows.iter().map(|a| a.source.clone()).collect();
+    }
+    (rows, changed)
+}
 
 pub enum Event {
     Catalog(
@@ -197,18 +360,29 @@ pub fn start(s: &mut State, wake: rune::Waker) {
             .flat_map(|r| r.item.apps().iter().map(|a| a.key.clone())),
     );
     let recent = s.prefs.recent.clone();
-    let warm_keys: Vec<_> = s.apps.iter().map(|a| a.key.clone()).collect();
+    let warm_entries: Vec<_> = s.apps.iter().map(|a| a.source.clone()).collect();
     std::thread::spawn(move || {
         windows::background();
-        windows::in_apartment(|| {
+        // Open Start Menu / AppModel change notifications before the initial scan
+        // so any app installed during startup is never missed.
+        let mut watch = interactive.then(windows::CatalogWatch::open).flatten();
+        let mut cached = HashMap::<String, CachedRow>::new();
+        let mut live_entries = warm_entries;
+        let initial_ok = windows::in_apartment(|| {
             // Populate the rest of All from disk before waiting on COM. Keep
             // identical pixel handles when Windows returns the same artwork.
-            let mut cached = std::collections::HashMap::new();
             if warm && let Some(dir) = &cache_dir {
+                let cache_mtime = std::fs::metadata(dir.join("catalog-v2.bin"))
+                    .ok()
+                    .and_then(|m| m.modified().ok());
                 let mut p = Prefs::default();
                 p.initialized = true;
                 if let Some(full) = cache::read(dir, &p, true)
-                    && full.iter().map(|a| &a.key).eq(warm_keys.iter())
+                    && full.len() == live_entries.len()
+                    && full
+                        .iter()
+                        .zip(&live_entries)
+                        .all(|(a, e)| a.key == e.key())
                 {
                     let mut batch = vec![];
                     for (i, a) in full.into_iter().enumerate() {
@@ -218,13 +392,32 @@ pub fn start(s: &mut State, wake: rune::Waker) {
                         {
                             batch.push((i, a.icon.clone(), a.color));
                         }
+                        let icon = visible.get(&a.key).cloned().or(a.icon);
+                        let (link_stamp, target_stamp) = if interactive {
+                            entry_stamps(&a.source)
+                        } else {
+                            (None, None)
+                        };
+                        let stale = cache_mtime.is_some_and(|t| {
+                            stamp_newer(&link_stamp, t) || stamp_newer(&target_stamp, t)
+                        });
                         cached.insert(
                             a.key.clone(),
-                            (visible.get(&a.key).cloned().or(a.icon), a.color),
+                            CachedRow {
+                                path: a.source.path,
+                                identity: a.source.identity,
+                                aumid: a.aumid,
+                                icon,
+                                color: a.color,
+                                art_missing: a.art_missing,
+                                link_stamp,
+                                target_stamp,
+                                stale,
+                            },
                         );
                     }
                     if !batch.is_empty() && !send(&events, &wake, Event::Icons(batch)) {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -233,7 +426,32 @@ pub fn start(s: &mut State, wake: rune::Waker) {
             } else {
                 crate::smoke::verification_catalog()
             };
-            let mut aumids = std::collections::HashMap::new();
+            if warm {
+                let (rows, changed) = refresh_incremental(
+                    apps,
+                    interactive,
+                    &mut cached,
+                    &mut live_entries,
+                    windows::link_aumid,
+                    |e| e.icon(),
+                );
+                if status == 0 && !rows.is_empty() {
+                    if changed {
+                        if let Some(dir) = &cache_dir {
+                            let _ = cache::save(dir, &rows);
+                        }
+                        if !send(&events, &wake, Event::Refreshed(rows, counts, status)) {
+                            return false;
+                        }
+                    } else if !send(&events, &wake, Event::Refreshed(Vec::new(), counts, status)) {
+                        return false;
+                    }
+                } else if !send(&events, &wake, Event::Refreshed(rows, counts, status)) {
+                    return false;
+                }
+                return send(&events, &wake, Event::Complete);
+            }
+            let mut aumids = HashMap::new();
             if interactive {
                 for e in &apps {
                     if e.kind == 0 || e.kind == 1 {
@@ -248,14 +466,12 @@ pub fn start(s: &mut State, wake: rune::Waker) {
             } else {
                 pinned
             };
-            if !warm
-                && !send(
-                    &events,
-                    &wake,
-                    Event::Catalog(apps.clone(), aumids.clone(), counts, status),
-                )
-            {
-                return;
+            if !send(
+                &events,
+                &wake,
+                Event::Catalog(apps.clone(), aumids.clone(), counts, status),
+            ) {
+                return false;
             }
             let mut rows: Vec<_> = apps
                 .into_iter()
@@ -279,43 +495,84 @@ pub fn start(s: &mut State, wake: rune::Waker) {
                     let mut batch = vec![];
                     for &i in slice {
                         let a = &mut rows[i];
-                        let previous = cached.remove(&a.key);
-                        let fresh = a.source.icon();
-                        if let Some((Some(icon), color)) = previous
-                            && fresh.as_ref().is_none_or(|b| {
-                                icon.source.size() == (b.w, b.h) && icon.source.rgba() == b.rgba
-                            })
-                        {
-                            a.icon = Some(icon);
-                            a.color = color;
-                        } else if let Some(b) = fresh {
+                        if let Some(b) = a.source.icon() {
                             a.set_icon(b)
                         } else {
                             a.art_missing = true
                         }
-                        if !warm {
-                            batch.push((i, a.icon.clone(), a.color))
-                        }
+                        batch.push((i, a.icon.clone(), a.color))
                     }
-                    if !warm && !send(&events, &wake, Event::Icons(batch)) {
-                        return;
+                    if !send(&events, &wake, Event::Icons(batch)) {
+                        return false;
                     }
                 }
-                if first && !warm && !send(&events, &wake, Event::BoardReady) {
-                    return;
+                if first && !send(&events, &wake, Event::BoardReady) {
+                    return false;
                 }
             }
             if status == 0
                 && !rows.is_empty()
-                && let Some(dir) = cache_dir
+                && let Some(dir) = &cache_dir
             {
-                let _ = cache::save(&dir, &rows);
+                let _ = cache::save(dir, &rows);
             }
-            if warm {
-                send(&events, &wake, Event::Refreshed(rows, counts, status));
+            live_entries = rows.iter().map(|a| a.source.clone()).collect();
+            for a in rows {
+                let (link_stamp, target_stamp) = if interactive {
+                    entry_stamps(&a.source)
+                } else {
+                    (None, None)
+                };
+                cached.insert(
+                    a.key.clone(),
+                    CachedRow {
+                        path: a.source.path,
+                        identity: a.source.identity,
+                        aumid: a.aumid,
+                        icon: a.icon,
+                        color: a.color,
+                        art_missing: a.art_missing,
+                        link_stamp,
+                        target_stamp,
+                        stale: false,
+                    },
+                );
             }
-            send(&events, &wake, Event::Complete);
-        })
+            send(&events, &wake, Event::Complete)
+        });
+        if !initial_ok || !interactive {
+            return;
+        }
+        let Some(watch) = watch.as_mut() else {
+            return;
+        };
+        // Sleep passively in the kernel until Start Menu folders or AppModel packages change.
+        while watch.wait(600, 2500) {
+            let keep_going = windows::in_apartment(|| {
+                let (apps, counts, status) = windows::catalog();
+                if status != 0 || apps.is_empty() {
+                    return true;
+                }
+                let (rows, changed) = refresh_incremental(
+                    apps,
+                    true,
+                    &mut cached,
+                    &mut live_entries,
+                    windows::link_aumid,
+                    |e| e.icon(),
+                );
+                if !changed {
+                    return true;
+                }
+                if let Some(dir) = &cache_dir {
+                    let _ = cache::save(dir, &rows);
+                }
+                send(&events, &wake, Event::Refreshed(rows, counts, status))
+            });
+            if !keep_going {
+                break;
+            }
+        }
     });
 }
 
@@ -372,19 +629,19 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     while let Some(event) = s.workers.as_ref().and_then(|w| w.events.try_recv().ok()) {
         dirty |= s.receive(event);
     }
-    // A menu or query holds indices into the old catalog. Swap only at a safe
+    // A menu or drag holds indices into the old catalog. Swap at a safe
     // boundary and reuse unchanged pixel handles so a refresh keeps GPU residency.
     if s.panel.is_none()
         && s.editor.category.is_none()
         && s.editor.jump.is_none()
-        && !s.searching()
         && s.editor.moving.is_none()
         && s.editor.group_drag.is_none()
         && !s.editor.renaming
         && let Some(rows) = s.pending_apps.take()
     {
-        let selected = s.selected_action(tx).and_then(|hit| match hit {
-            Hit::App(i) => Some(s.apps[i].key.clone()),
+        let selected_hit = s.selected_action(tx);
+        let selected_app = selected_hit.and_then(|hit| match hit {
+            Hit::App(i) => s.apps.get(i).map(|a| a.key.clone()),
             _ => None,
         });
         let focus = tx
@@ -400,7 +657,26 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         if before != s.prefs.keys() {
             s.editor.history.clear()
         }
-        if let Some(key) = selected {
+        if s.searching() {
+            let had_app_matches = !s.matches.is_empty();
+            s.rank();
+            if let Some(key) = selected_app {
+                s.selected = s
+                    .app_index(&key)
+                    .filter(|i| s.matches.contains(i))
+                    .map(Hit::App)
+                    .or_else(|| s.order().first().copied());
+            } else if !had_app_matches && !s.matches.is_empty() {
+                s.selected = s.order().first().copied();
+            } else if selected_hit.is_some_and(|hit| !s.order().contains(&hit)) {
+                s.selected = s.order().first().copied();
+            }
+            if let Some(prefix) = focus
+                && matches!(prefix.as_str(), "app" | "recent" | "pin")
+            {
+                tx.focus("search", false);
+            }
+        } else if let Some(key) = selected_app {
             let i = s.app_index(&key);
             s.selected = i.map(Hit::App);
             if let (Some(i), Some(prefix)) = (i, focus)
@@ -447,4 +723,138 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs(60 - catalog::now() % 60));
     }
     dirty | s.poll_live(tx) | s.poll_background(tx) | s.poll_motion(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(name: &str, exe: &str, aliases: Vec<&str>) -> Entry {
+        Entry {
+            aliases: aliases.into_iter().map(str::to_owned).collect(),
+            kind: 0,
+            name: name.into(),
+            path: format!(r"C:\Start\{name}.lnk"),
+            identity: exe.into(),
+        }
+    }
+
+    fn solid_bitmap(r: u8) -> windows::Bitmap {
+        windows::Bitmap {
+            advertised: false,
+            w: 2,
+            h: 2,
+            rgba: [r, 80, 120, 255].repeat(4),
+        }
+    }
+
+    #[test]
+    fn incremental_refresh_reuses_unchanged_icons_and_tracks_new_or_aliased_apps() {
+        let e1 = sample_entry("YDL GUI", r"C:\Apps\yt-dlp-gui.exe", vec![]);
+        let mut a1 = App::new(e1.clone());
+        a1.set_icon(solid_bitmap(200));
+
+        let mut cached = HashMap::new();
+        cached.insert(
+            a1.key.clone(),
+            CachedRow {
+                path: a1.source.path.clone(),
+                identity: a1.source.identity.clone(),
+                aumid: Some("Test.Ydl".into()),
+                icon: a1.icon.clone(),
+                color: a1.color,
+                art_missing: false,
+                link_stamp: None,
+                target_stamp: None,
+                stale: false,
+            },
+        );
+        let mut live = vec![e1.clone()];
+
+        // 1. No changes: zero icon/aumid lookups, reports unchanged.
+        let mut icon_calls = 0;
+        let mut aumid_calls = 0;
+        let (rows, changed) = refresh_incremental(
+            vec![e1.clone()],
+            false,
+            &mut cached,
+            &mut live,
+            |_| {
+                aumid_calls += 1;
+                None
+            },
+            |_| {
+                icon_calls += 1;
+                Some(solid_bitmap(10))
+            },
+        );
+        assert!(!changed);
+        assert_eq!(icon_calls, 0);
+        assert_eq!(aumid_calls, 0);
+        assert_eq!(rows[0].aumid.as_deref(), Some("Test.Ydl"));
+        assert!(rows[0].icon.is_some());
+
+        // 2. Alias shortcut added to existing app: reports changed without re-extracting icon.
+        let e1_aliased = sample_entry(
+            "YDL GUI",
+            r"C:\Apps\yt-dlp-gui.exe",
+            vec![r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\YT-DLP GUI.lnk"],
+        );
+        let (rows, changed) = refresh_incremental(
+            vec![e1_aliased.clone()],
+            false,
+            &mut cached,
+            &mut live,
+            |_| {
+                aumid_calls += 1;
+                None
+            },
+            |_| {
+                icon_calls += 1;
+                Some(solid_bitmap(10))
+            },
+        );
+        assert!(changed);
+        assert_eq!(icon_calls, 0);
+        assert_eq!(rows[0].alias_folded, vec!["yt-dlp gui"]);
+
+        // 3. New app installed: only the new app extracts an icon.
+        let e2 = sample_entry("New Tool", r"C:\Apps\newtool.exe", vec![]);
+        let (rows, changed) = refresh_incremental(
+            vec![e1_aliased.clone(), e2],
+            false,
+            &mut cached,
+            &mut live,
+            |_| None,
+            |e| {
+                icon_calls += 1;
+                assert_eq!(e.name, "New Tool");
+                Some(solid_bitmap(50))
+            },
+        );
+        assert!(changed);
+        assert_eq!(icon_calls, 1);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].icon.is_some());
+
+        // 4. Stale cached app re-extracts its icon on the next pass.
+        cached.get_mut(&a1.key).unwrap().stale = true;
+        icon_calls = 0;
+        let (rows, changed) = refresh_incremental(
+            vec![e1_aliased],
+            false,
+            &mut cached,
+            &mut live,
+            |_| None,
+            |e| {
+                icon_calls += 1;
+                assert_eq!(e.name, "YDL GUI");
+                Some(solid_bitmap(220))
+            },
+        );
+        assert!(changed);
+        assert_eq!(icon_calls, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].icon.as_ref().unwrap().source.rgba()[0], 220);
+    }
 }

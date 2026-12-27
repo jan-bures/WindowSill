@@ -330,6 +330,132 @@ extern "C" int fm_catalog(Row emit,void* context) noexcept try{
     return 0;
 }catch(...){return -1;}
 
+namespace {
+struct CatalogWatch {
+    HANDLE handles[3]{INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, nullptr};
+    bool is_dir[3]{false, false, false};
+    DWORD count = 0;
+    HKEY packages_key = nullptr;
+    HANDLE packages_event = nullptr;
+
+    void add_dir(const wstring& path) noexcept {
+        if (count >= 3 || path.empty()) return;
+        HANDLE h = FindFirstChangeNotificationW(
+            path.c_str(), TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+        if (h != INVALID_HANDLE_VALUE) {
+            handles[count] = h;
+            is_dir[count] = true;
+            ++count;
+        }
+    }
+
+    void add_packages() noexcept {
+        if (count >= 3) return;
+        if (RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
+                0, KEY_NOTIFY, &packages_key) != ERROR_SUCCESS) {
+            packages_key = nullptr;
+            return;
+        }
+        packages_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!packages_event ||
+            RegNotifyChangeKeyValue(packages_key, FALSE, REG_NOTIFY_CHANGE_NAME, packages_event, TRUE) != ERROR_SUCCESS) {
+            if (packages_event) {
+                CloseHandle(packages_event);
+                packages_event = nullptr;
+            }
+            RegCloseKey(packages_key);
+            packages_key = nullptr;
+            return;
+        }
+        handles[count] = packages_event;
+        is_dir[count] = false;
+        ++count;
+    }
+
+    void remove(DWORD idx) noexcept {
+        for (DWORD i = idx + 1; i < count; ++i) {
+            handles[i - 1] = handles[i];
+            is_dir[i - 1] = is_dir[i];
+        }
+        --count;
+    }
+
+    void rearm(DWORD idx) noexcept {
+        if (idx >= count) return;
+        if (is_dir[idx]) {
+            if (!FindNextChangeNotification(handles[idx])) {
+                FindCloseChangeNotification(handles[idx]);
+                remove(idx);
+            }
+        } else if (packages_key && packages_event) {
+            if (RegNotifyChangeKeyValue(packages_key, FALSE, REG_NOTIFY_CHANGE_NAME, packages_event, TRUE) != ERROR_SUCCESS) {
+                CloseHandle(packages_event);
+                packages_event = nullptr;
+                RegCloseKey(packages_key);
+                packages_key = nullptr;
+                remove(idx);
+            }
+        }
+    }
+
+    ~CatalogWatch() noexcept {
+        for (DWORD i = 0; i < count; ++i) {
+            if (is_dir[i] && handles[i] != INVALID_HANDLE_VALUE) {
+                FindCloseChangeNotification(handles[i]);
+            }
+        }
+        if (packages_event) CloseHandle(packages_event);
+        if (packages_key) RegCloseKey(packages_key);
+    }
+};
+} // namespace
+
+extern "C" CatalogWatch* fm_catalog_watch_open() noexcept try {
+    auto* w = new CatalogWatch();
+    w->add_dir(known(FOLDERID_StartMenu));
+    w->add_dir(known(FOLDERID_CommonStartMenu));
+    w->add_packages();
+    if (w->count == 0) {
+        delete w;
+        return nullptr;
+    }
+    return w;
+} catch (...) {
+    return nullptr;
+}
+
+extern "C" int fm_catalog_watch_wait(CatalogWatch* w, DWORD debounce_ms, DWORD max_wait_ms) noexcept {
+    if (!w || w->count == 0) return 0;
+    // Block passively at 0% CPU until a Start Menu folder or AppModel package changes.
+    DWORD r = WaitForMultipleObjects(w->count, w->handles, FALSE, INFINITE);
+    if (r < WAIT_OBJECT_0 || r >= WAIT_OBJECT_0 + w->count) return 0;
+    w->rearm(r - WAIT_OBJECT_0);
+    if (debounce_ms == 0 || w->count == 0) return 1;
+    // Coalesce installer bursts before rescanning.
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        if (w->count == 0) return 1;
+        ULONGLONG elapsed = GetTickCount64() - start;
+        if (max_wait_ms > 0 && elapsed >= max_wait_ms) return 1;
+        DWORD slice = debounce_ms;
+        if (max_wait_ms > 0) {
+            ULONGLONG remaining = max_wait_ms - elapsed;
+            if (remaining < slice) slice = static_cast<DWORD>(remaining);
+        }
+        DWORD next = WaitForMultipleObjects(w->count, w->handles, FALSE, slice);
+        if (next == WAIT_TIMEOUT) return 1;
+        if (next < WAIT_OBJECT_0 || next >= WAIT_OBJECT_0 + w->count) return 1;
+        w->rearm(next - WAIT_OBJECT_0);
+    }
+}
+
+extern "C" void fm_catalog_watch_close(CatalogWatch* w) noexcept {
+    delete w;
+}
+
 static bool shell_item(int kind,const wstring& path,IShellItem** item){
     const wstring parsed=kind==2?L"shell:AppsFolder\\"+path:path;
     return SUCCEEDED(SHCreateItemFromParsingName(parsed.c_str(),nullptr,IID_PPV_ARGS(item)));

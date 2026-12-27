@@ -159,10 +159,27 @@ pub struct App {
     pub aumid: Option<String>,
     pub key: String,
     pub folded: String,
+    pub alias_folded: Vec<String>,
     pub category: usize,
     pub icon: Option<Icon>,
     pub color: u32,
     pub art_missing: bool,
+}
+fn alias_stem(path: &str) -> Option<String> {
+    let leaf = path.rsplit(['\\', '/']).next()?.trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let stem = match leaf.rsplit_once('.') {
+        Some((s, ext))
+            if ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url") =>
+        {
+            s
+        }
+        _ => leaf,
+    };
+    let stem = stem.trim();
+    (!stem.is_empty()).then(|| stem.to_lowercase())
 }
 impl App {
     pub fn new(source: Entry) -> Self {
@@ -170,6 +187,15 @@ impl App {
             (source.kind == 2 && !source.identity.is_empty()).then(|| source.identity.clone());
         let key = source.key();
         let folded = source.name.to_lowercase();
+        let mut alias_folded = Vec::new();
+        for alias in &source.aliases {
+            if let Some(name) = alias_stem(alias)
+                && name != folded
+                && !alias_folded.contains(&name)
+            {
+                alias_folded.push(name);
+            }
+        }
         let category = Self::classify(&source);
         let color = [0x136197, 0x236859, 0x604383, 0x82436b, 0x3e567d, 0x8c4a29]
             [key.as_bytes()[1] as usize % 6];
@@ -178,6 +204,7 @@ impl App {
             aumid,
             key,
             folded,
+            alias_folded,
             category,
             icon: None,
             art_missing: false,
@@ -500,13 +527,17 @@ pub fn ranked_scored(apps: &[App], q: &str) -> Vec<(usize, (u8, usize))> {
         .iter()
         .enumerate()
         .filter_map(|(id, a)| {
-            let name_s = score(&a.folded, &needle);
-            let exe_s = exe_stem_score(&a.source.identity, &needle);
-            let best = match (name_s, exe_s) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (x, y) => x.or(y),
-            }?;
-            Some((best, id))
+            let mut best = score(&a.folded, &needle);
+            for alias in &a.alias_folded {
+                if let Some((tier, sub)) = score(alias, &needle) {
+                    let s = (tier, sub.saturating_add(1));
+                    best = Some(best.map_or(s, |old| old.min(s)));
+                }
+            }
+            if let Some(exe_s) = exe_stem_score(&a.source.identity, &needle) {
+                best = Some(best.map_or(exe_s, |old| old.min(exe_s)));
+            }
+            Some((best?, id))
         })
         .collect();
     scored.sort_unstable();
@@ -993,6 +1024,38 @@ mod tests {
         assert_eq!(ranked(&apps, "clctr"), [2]);
         assert_eq!(ranked(&apps, "aLb Co"), [0]);
         assert!(ranked(&apps, "nothing here").is_empty());
+    }
+    #[test]
+    fn alias_shortcut_names_match_search_queries() {
+        let apps = [
+            App::new(Entry {
+                aliases: vec![
+                    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\YT-DLP GUI.lnk".into(),
+                    r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\YDL GUI.lnk"
+                        .into(),
+                ],
+                kind: 0,
+                name: "YDL GUI".into(),
+                identity: r"C:\Users\me\AppData\Local\YDL GUI\yt-dlp-gui.exe".into(),
+                path: r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\YDL GUI.lnk"
+                    .into(),
+            }),
+            App::new(Entry {
+                aliases: vec![],
+                kind: 0,
+                name: "YT-DLP GUI".into(),
+                identity: r"C:\Apps\other.exe".into(),
+                path: r"C:\Start\YT-DLP GUI.lnk".into(),
+            }),
+        ];
+        // Both multi-word and prefix alias queries find the deduplicated app.
+        assert_eq!(ranked(&apps[..1], "yt-dlp gui"), [0]);
+        assert_eq!(ranked(&apps[..1], "yt-dlp"), [0]);
+        assert_eq!(ranked(&apps[..1], "ydl"), [0]);
+        // Exact primary display name wins ties over an exact alias match.
+        assert_eq!(ranked(&apps, "yt-dlp gui"), [1, 0]);
+        // Identical alias name is deduplicated against the primary name.
+        assert_eq!(apps[0].alias_folded, vec!["yt-dlp gui"]);
     }
     #[test]
     fn backgrounds_have_contrast() {
