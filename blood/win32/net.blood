@@ -1,0 +1,461 @@
+namespace win32
+
+/// Win32 SYSTEMTIME layout.
+@repr(C) @derive(Copy, Eq)
+pub struct SystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// Win32 FILETIME layout.
+@repr(C) @derive(Copy, Eq)
+pub struct FileTime {
+    pub low: u32 = 0u32
+    pub high: u32 = 0u32
+}
+
+/// WinHTTP URL_COMPONENTSW layout (64-bit Windows).
+@repr(C) @derive(Copy)
+pub struct UrlComponentsW {
+    pub struct_size: u32 = 104u32
+    pub scheme_ptr: u64 = 0u64
+    pub scheme_len: u32 = 0u32
+    pub scheme_id: i32 = 0i32
+    pub host_ptr: u64 = 0u64
+    pub host_len: u32 = 0u32
+    pub port: u16 = 0u16
+    pub _pad0: u16 = 0u16
+    pub user_ptr: u64 = 0u64
+    pub user_len: u32 = 0u32
+    pub pass_ptr: u64 = 0u64
+    pub pass_len: u32 = 0u32
+    pub path_ptr: u64 = 0u64
+    pub path_len: u32 = 0u32
+    pub extra_ptr: u64 = 0u64
+    pub extra_len: u32 = 0u32
+}
+
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4u32
+pub const WINHTTP_FLAG_SECURE: u32 = 0x00800000u32
+pub const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63u32
+pub const WINHTTP_DISABLE_COOKIES: u32 = 0x00000001u32
+pub const WINHTTP_DISABLE_REDIRECTS: u32 = 0x00000002u32
+pub const WINHTTP_DISABLE_AUTHENTICATION: u32 = 0x00000004u32
+pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19u32
+pub const WINHTTP_QUERY_CUSTOM: u32 = 65535u32
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000u32
+pub const INTERNET_SCHEME_HTTPS: i32 = 2i32
+
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002u32
+
+pub shareable extern service WinHttp {
+    fn open(@ptr agent: [u16], access_type: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn close_handle(h: u64) -> i32 = "WinHttpCloseHandle"
+    fn set_timeouts(h: u64, resolve: i32, connect: i32, send: i32, recv: i32) -> i32 = "WinHttpSetTimeouts"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn open_request(
+        conn: u64,
+        @ptr method: [u16],
+        @ptr path: [u16],
+        version: u64,
+        referrer: u64,
+        accept_types: u64,
+        flags: u32,
+    ) -> u64 = "WinHttpOpenRequest"
+    fn set_option(h: u64, option: u32, mut value: u32, len: u32) -> i32 = "WinHttpSetOption"
+    fn send_request(
+        h: u64,
+        @ptr headers: [u16],
+        headers_len: u32,
+        @ptr optional: Option<[u8]>,
+        optional_len: u32,
+        total_len: u32,
+        ctx: u64,
+    ) -> i32 = "WinHttpSendRequest"
+    fn receive_response(h: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query_headers_num(
+        h: u64,
+        info_level: u32,
+        name: u64,
+        mut out: u32,
+        mut len: u32,
+        index: u64,
+    ) -> i32 = "WinHttpQueryHeaders"
+    fn query_headers_str(
+        h: u64,
+        info_level: u32,
+        @ptr name: [u16],
+        @ptr mut out: [u16],
+        mut len: u32,
+        index: u64,
+    ) -> i32 = "WinHttpQueryHeaders"
+    fn read_data(h: u64, @ptr mut buf: [u8], to_read: u32, mut read: u32) -> i32 = "WinHttpReadData"
+    fn crack_url(@ptr url: [u16], url_len: u32, flags: u32, mut comps: UrlComponentsW) -> i32 = "WinHttpCrackUrl"
+    fn time_to_system_time(@ptr text: [u16], mut st: SystemTime) -> i32 = "WinHttpTimeToSystemTime"
+}
+
+pub shareable extern service BCrypt {
+    fn gen_random(alg: u64, @ptr mut out: [u8], len: u32, flags: u32) -> i32 = "BCryptGenRandom"
+    fn open_algorithm_provider(mut alg: u64, @ptr id: [u16], impl_name: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider"
+    fn close_algorithm_provider(alg: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+    fn hash(
+        alg: u64,
+        secret: u64,
+        secret_len: u32,
+        @ptr input: [u8],
+        input_len: u32,
+        @ptr mut out: [u8],
+        out_len: u32,
+    ) -> i32 = "BCryptHash"
+}
+
+pub shareable extern service Kernel32Time {
+    fn system_time_to_file_time(st: SystemTime, mut ft: FileTime) -> i32 = "SystemTimeToFileTime"
+    fn file_time_to_system_time(ft: FileTime, mut st: SystemTime) -> i32 = "FileTimeToSystemTime"
+    fn system_time_to_tz_local(tz: u64, utc: SystemTime, mut local: SystemTime) -> i32 = "SystemTimeToTzSpecificLocalTimeEx"
+    fn get_local_time(mut st: SystemTime) = "GetLocalTime"
+}
+
+pub struct HttpResponse {
+    pub status: u32
+    pub retry_after: str
+    pub body: Vec<u8>
+}
+
+/// Fill a byte buffer with OS CSPRNG bytes (`fm_random_bytes`).
+pub fn random_bytes(len: u64) -> Option<Vec<u8>> needs { BCrypt } {
+    if len == 0u64 || len > 0x7FFFFFFFu64 {
+        return .None
+    }
+    let out = Vec.filled(len, 0u8)
+    if BCrypt.gen_random(0u64, mut out, len.to_u32(), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0i32 {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Compute SHA-256 via Windows CNG (`fm_sha256`).
+pub fn sha256(input: [u8]) -> Option<Vec<u8>> needs { BCrypt } {
+    let alg: u64 = 0u64
+    let alg_name = to_utf16("SHA256")
+    if BCrypt.open_algorithm_provider(mut alg, alg_name, 0u64, 0u32) != 0i32 || alg == 0u64 {
+        return .None
+    }
+    defer {
+        let _ = BCrypt.close_algorithm_provider(alg, 0u32)
+    }
+    let out = Vec.filled(32u64, 0u8)
+    if BCrypt.hash(alg, 0u64, 0u32, input, input.len().to_u32(), mut out, 32u32) == 0i32 {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Strictly validate an HTTPS port-443 URL with no control chars, userinfo, or fragments.
+priv fn split_https_url(url: str) -> Option<(str, str)> {
+    if !url.starts_with("https://") || url.contains("#") {
+        return .None
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 92u8 || b == 34u8 {
+            return .None
+        }
+    }
+    let rest = url[8..url.len()]
+    let slash = rest.find("/") catch { NotFound => return .None }
+    let host = rest[0..slash]
+    if host.is_empty() || host.contains("@") || host.contains(":") {
+        return .None
+    }
+    let path = rest[slash..rest.len()]
+    if path.is_empty() {
+        return .None
+    }
+    .Some((host.clone(), path.clone()))
+}
+
+/// Strict HTTPS request using Windows native Schannel TLS + Automatic Proxy (`fm_http`).
+/// Never follows redirects, never stores cookies, drops error bodies.
+pub fn https_request(
+    method: str,
+    url: str,
+    headers: str,
+    body: [u8],
+    capacity: u64,
+) -> Option<HttpResponse> needs { WinHttp, Kernel32, std.Unsafe } {
+    if method != "GET" && method != "POST" && method != "PUT" && method != "DELETE" {
+        return .None
+    }
+    let .Some((host, path)) = split_https_url(url) else { return .None }
+    let agent_w = to_utf16("WindowSill/1")
+    let session = WinHttp.open(agent_w, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0u64, 0u64, 0u32)
+    if session == 0u64 {
+        return .None
+    }
+    defer { let _ = WinHttp.close_handle(session) }
+    if WinHttp.set_timeouts(session, 5000i32, 7000i32, 10000i32, 10000i32) == 0i32 {
+        return .None
+    }
+    let host_w = to_utf16(host)
+    let conn = WinHttp.connect(session, host_w, 443u16, 0u32)
+    if conn == 0u64 {
+        return .None
+    }
+    defer { let _ = WinHttp.close_handle(conn) }
+    let method_w = to_utf16(method)
+    let path_w = to_utf16(path)
+    let req = WinHttp.open_request(conn, method_w, path_w, 0u64, 0u64, 0u64, WINHTTP_FLAG_SECURE)
+    if req == 0u64 {
+        return .None
+    }
+    defer { let _ = WinHttp.close_handle(req) }
+    let disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION
+    if WinHttp.set_option(req, WINHTTP_OPTION_DISABLE_FEATURE, mut disable, 4u32) == 0i32 {
+        return .None
+    }
+    let headers_w = to_utf16(headers)
+    let body_opt: Option<[u8]> = if body.len() > 0u64 { .Some(body) } else { .None }
+    let body_len = body.len().to_u32()
+    if WinHttp.send_request(req, headers_w, 0xFFFFFFFFu32, body_opt, body_len, body_len, 0u64) == 0i32 {
+        return .None
+    }
+    if WinHttp.receive_response(req, 0u64) == 0i32 {
+        return .None
+    }
+    let status: u32 = 0u32
+    let status_len: u32 = 4u32
+    if WinHttp.query_headers_num(
+        req,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        0u64,
+        mut status,
+        mut status_len,
+        0u64,
+    ) == 0i32 {
+        return .None
+    }
+    let retry_name = to_utf16("Retry-After")
+    let retry_buf = Vec.filled(128u64, 0u16)
+    let retry_bytes: u32 = 256u32
+    let retry_after = if WinHttp.query_headers_str(
+        req,
+        WINHTTP_QUERY_CUSTOM,
+        retry_name,
+        mut retry_buf,
+        mut retry_bytes,
+        0u64,
+    ) != 0i32 {
+        from_utf16(retry_buf)
+    } else {
+        ""
+    }
+    if status < 200u32 || status >= 300u32 {
+        return .Some(HttpResponse { status, retry_after, body: [] })
+    }
+    let out: Vec<u8> = Vec.new()
+    let chunk = Vec.filled(8192u64, 0u8)
+    let start = Kernel32.get_tick_count64()
+    loop () {
+        if Kernel32.get_tick_count64() - start >= 20000u64 {
+            return .None
+        }
+        let remaining = if capacity > out.len() { capacity - out.len() } else { 0u64 }
+        let want: u32 = if remaining == 0u64 {
+            1u32
+        } else if remaining < 8192u64 {
+            remaining.to_u32()
+        } else {
+            8192u32
+        }
+        let got: u32 = 0u32
+        if WinHttp.read_data(req, mut chunk, want, mut got) == 0i32 {
+            return .None
+        }
+        if got == 0u32 {
+            return .Some(HttpResponse { status, retry_after, body: out })
+        }
+        if remaining == 0u64 {
+            return .None
+        }
+        for i in 0..got.to_u64() {
+            out.push(chunk[i])
+        }
+        continue()
+    }
+}
+
+/// Strict allowlist for outbound browser URLs (`fm_allowed_https`).
+pub fn allowed_https(url: str) -> bool {
+    if !url.starts_with("https://") {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 92u8 || b == 34u8 {
+            return false
+        }
+    }
+    if url == "https://outlook.live.com/mail/0/inbox"
+        || url == "https://outlook.office.com/mail/inbox"
+        || url == "https://outlook.live.com/calendar/0/view/day"
+        || url == "https://outlook.office.com/calendar/view/day"
+    {
+        return true
+    }
+    let weather = url.starts_with("https://open-meteo.com/en/docs#")
+    let oauth = url.starts_with("https://accounts.spotify.com/authorize?")
+        || url.starts_with("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?")
+        || url.starts_with("https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize?")
+    if !weather && !oauth {
+        return false
+    }
+    let sep_pos = if weather {
+        url.find("#") catch { NotFound => return false }
+    } else {
+        url.find("?") catch { NotFound => return false }
+    }
+    let query = url[sep_pos + 1..url.len()].clone()
+    if query.is_empty() {
+        return false
+    }
+    let allowed = if weather {
+        "|latitude|longitude|hourly|daily|temperature_unit|timezone|"
+    } else {
+        "|client_id|response_type|redirect_uri|scope|code_challenge|code_challenge_method|state|nonce|prompt|show_dialog|"
+    }
+    for pair in query.split("&") {
+        let eq = pair.find("=") catch { NotFound => return false }
+        if eq == 0u64 || eq + 1 >= pair.len() {
+            return false
+        }
+        let key = pair[0..eq]
+        let val = pair[eq + 1..pair.len()]
+        if key.contains("|") || !allowed.contains("|$key|") {
+            return false
+        }
+        if key == "response_type" && val != "code" {
+            return false
+        }
+        if !valid_query_value(val) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn valid_query_value(v: str) -> bool {
+    let n = v.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        let b = v.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 37u8 || b == 126u8 || b == 44u8
+        if !ok { break false }
+        if b == 37u8 {
+            if i + 2 >= n { break false }
+            let hi = hex_val(v.byte(i + 1))
+            let lo = hex_val(v.byte(i + 2))
+            if hi < 0i32 || lo < 0i32 { break false }
+            let ch = (hi << 4) | lo
+            if ch < 32i32 || ch == 127i32 || ch == 38i32 || ch == 61i32 || ch == 35i32 || ch == 37i32 {
+                break false
+            }
+            continue(i + 3u64)
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn system_time_to_epoch(st: SystemTime) -> i64 needs { Kernel32Time } {
+    let ft = FileTime {}
+    if Kernel32Time.system_time_to_file_time(st, mut ft) == 0i32 {
+        return -1i64
+    }
+    let ticks = (ft.high.to_u64() << 32) | ft.low.to_u64()
+    (ticks / 10000000u64).to_i64() - 11644473600i64
+}
+
+pub fn http_date_to_epoch(text: str) -> i64 needs { WinHttp, Kernel32Time } {
+    let w = to_utf16(text)
+    let st = SystemTime {}
+    if WinHttp.time_to_system_time(w, mut st) != 0i32 {
+        system_time_to_epoch(st)
+    } else {
+        -1i64
+    }
+}
+
+pub fn epoch_to_system_time(epoch: i64, local: bool) -> Option<SystemTime> needs { Kernel32Time } {
+    if epoch < 0i64 || epoch > 253402300799i64 {
+        return .None
+    }
+    let ticks = ((epoch + 11644473600i64).to_u64()) * 10000000u64
+    let ft = FileTime {
+        low: (ticks & 0xFFFFFFFFu64).to_u32(),
+        high: (ticks >> 32).to_u32(),
+    }
+    let utc = SystemTime {}
+    if Kernel32Time.file_time_to_system_time(ft, mut utc) == 0i32 {
+        return .None
+    }
+    if local {
+        let loc = SystemTime {}
+        if Kernel32Time.system_time_to_tz_local(0u64, utc, mut loc) != 0i32 {
+            .Some(loc)
+        } else {
+            .None
+        }
+    } else {
+        .Some(utc)
+    }
+}
+
+pub fn local_date_yyyymmdd() -> i32 needs { Kernel32Time } {
+    let st = SystemTime {}
+    Kernel32Time.get_local_time(mut st)
+    st.year.to_i32() * 10000i32 + st.month.to_i32() * 100i32 + st.day.to_i32()
+}
+
+test "allowed_https and bcrypt sha256" {
+    assert allowed_https("https://outlook.live.com/mail/0/inbox")
+    assert allowed_https("https://open-meteo.com/en/docs#latitude=50.08&longitude=14.43")
+    assert !allowed_https("https://evil.example.com/")
+    assert !allowed_https("http://outlook.live.com/mail/0/inbox")
+    provide { BCrypt, Kernel32Time } {
+        let r = random_bytes(16u64)
+        assert r.is_some()
+        let h = sha256(std.bytes.of_str("abc"))
+        assert h.is_some()
+        let .Some(digest) = h else { return }
+        assert digest.len() == 32u64
+        // SHA-256("abc") starts with ba 78 16 bf
+        assert digest[0] == 0xBAu8
+        assert digest[1] == 0x78u8
+        assert digest[2] == 0x16u8
+        assert digest[3] == 0xBFu8
+        assert local_date_yyyymmdd() >= 20260101i32
+    }
+}

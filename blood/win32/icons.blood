@@ -1,0 +1,169 @@
+namespace win32
+
+// Pure Blood Win32 GDI + IShellItemImageFactory icon extraction.
+// Direct 1:1 port of `bitmap_pixels`, `tight_shell`, and `fm_icon` from `native/windows.cpp`.
+
+pub const SIIGBF_ICONONLY: u32 = 0x00000004u32
+pub const SIIGBF_RESIZETOFIT: u32 = 0x00000000u32
+pub const BI_RGB: u32 = 0u32
+pub const DIB_RGB_COLORS: u32 = 0u32
+
+@repr(C) @derive(Copy)
+pub struct BitmapStruct {
+    pub bm_type: i32 = 0i32
+    pub bm_width: i32 = 0i32
+    pub bm_height: i32 = 0i32
+    pub bm_width_bytes: i32 = 0i32
+    pub bm_planes: u16 = 0u16
+    pub bm_bits_pixel: u16 = 0u16
+    pub bm_bits: u64 = 0u64
+}
+
+@repr(C) @derive(Copy)
+pub struct BitmapInfoHeader {
+    pub bi_size: u32 = 40u32
+    pub bi_width: i32 = 0i32
+    pub bi_height: i32 = 0i32
+    pub bi_planes: u16 = 1u16
+    pub bi_bit_count: u16 = 32u16
+    pub bi_compression: u32 = 0u32
+    pub bi_size_image: u32 = 0u32
+    pub bi_x_pels_per_meter: i32 = 0i32
+    pub bi_y_pels_per_meter: i32 = 0i32
+    pub bi_clr_used: u32 = 0u32
+    pub bi_clr_important: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct IconInfo {
+    pub f_icon: i32 = 0i32
+    pub x_hotspot: u32 = 0u32
+    pub y_hotspot: u32 = 0u32
+    pub hbm_mask: u64 = 0u64
+    pub hbm_color: u64 = 0u64
+}
+
+pub struct RawBitmap {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+pub shareable extern service Gdi32 {
+    fn get_object_bitmap(obj: u64, size: i32, mut bm: BitmapStruct) -> i32 = "GetObjectW"
+    fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(hdc: u64) -> i32 = "DeleteDC"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn get_di_bits(
+        hdc: u64,
+        hbm: u64,
+        start: u32,
+        lines: u32,
+        @ptr mut bits: [u8],
+        mut bmi: BitmapInfoHeader,
+        usage: u32,
+    ) -> i32 = "GetDIBits"
+}
+
+pub shareable extern service User32Icon {
+    fn get_icon_info(hicon: u64, mut info: IconInfo) -> i32 = "GetIconInfo"
+    fn destroy_icon(hicon: u64) -> i32 = "DestroyIcon"
+}
+
+pub shareable extern service ComImageCall {
+    // IShellItemImageFactory::GetImage (slot 3): SIZE passed by value as packed u64 (cx | cy<<32) on x64.
+    @indirect fn get_image(fp: u64, obj: u64, size_packed: u64, flags: u32, mut hbm: u64) -> i32
+}
+
+/// Convert an HBITMAP (premultiplied BGRA) to straight RGBA bytes and delete the HBITMAP.
+pub fn hbitmap_to_rgba(hbm: u64) -> Option<RawBitmap> needs { Gdi32 } {
+    if hbm == 0u64 { return .None }
+    defer { let _ = Gdi32.delete_object(hbm) }
+    let bm = BitmapStruct {}
+    if Gdi32.get_object_bitmap(hbm, 32i32, mut bm) == 0i32 { return .None }
+    if bm.bm_width <= 0i32 || bm.bm_height <= 0i32 || bm.bm_width > 256i32 || bm.bm_height > 256i32 {
+        return .None
+    }
+    let w = bm.bm_width.to_u32()
+    let h = bm.bm_height.to_u32()
+    let byte_len = w.to_u64() * h.to_u64() * 4u64
+    let rgba = Vec.filled(byte_len, 0u8)
+    let bmi = BitmapInfoHeader {
+        bi_size: 40u32,
+        bi_width: bm.bm_width,
+        bi_height: -bm.bm_height,
+        bi_planes: 1u16,
+        bi_bit_count: 32u16,
+        bi_compression: BI_RGB,
+    }
+    let dc = Gdi32.create_compatible_dc(0u64)
+    if dc == 0u64 { return .None }
+    let lines = Gdi32.get_di_bits(dc, hbm, 0u32, h, mut rgba, mut bmi, DIB_RGB_COLORS)
+    let _ = Gdi32.delete_dc(dc)
+    if lines != bm.bm_height { return .None }
+    let any = false
+    let pixels = w.to_u64() * h.to_u64()
+    for p in 0..pixels {
+        let idx = p * 4u64
+        let a = rgba[idx + 3u64].to_u32()
+        if a == 0u32 { continue }
+        any = true
+        let b_ch = rgba[idx]
+        let g_ch = rgba[idx + 1u64]
+        let r_ch = rgba[idx + 2u64]
+        if a == 255u32 {
+            rgba[idx] = r_ch
+            rgba[idx + 1u64] = g_ch
+            rgba[idx + 2u64] = b_ch
+        } else {
+            rgba[idx] = std.num.min(255u32, (r_ch.to_u32() * 255u32 + a / 2u32) / a).to_u8()
+            rgba[idx + 1u64] = std.num.min(255u32, (g_ch.to_u32() * 255u32 + a / 2u32) / a).to_u8()
+            rgba[idx + 2u64] = std.num.min(255u32, (b_ch.to_u32() * 255u32 + a / 2u32) / a).to_u8()
+        }
+    }
+    if !any { return .None }
+    .Some(RawBitmap { w, h, rgba })
+}
+
+/// Extract an application icon via `IShellItemImageFactory` (works for `.lnk`, `.url`, and `shell:AppsFolder\<AUMID>`).
+pub fn extract_shell_icon(kind: i32, path: str) -> Option<RawBitmap> needs {
+    Shell32, Ole32, Gdi32, ComCall, ComImageCall, std.Unsafe
+} {
+    let parsed = if kind == 2i32 { "shell:AppsFolder\\$path" } else { path.clone() }
+    let w = to_utf16(parsed)
+    let item: u64 = 0u64
+    if Shell32.sh_create_item_from_parsing_name(w, 0u64, IID_ISHELL_ITEM, mut item) < 0i32 || item == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(item) }
+    let .Some(factory) = com_query_interface(item, IID_ISHELL_ITEM_IMAGE_FACTORY) else { return .None }
+    defer { let _ = com_release(factory) }
+    for edge in [192u64, 64u64, 48u64] {
+        let packed = edge | (edge << 32)
+        let hbm: u64 = 0u64
+        let ok = ComImageCall.get_image(vtable_slot(factory, 3u64), factory, packed, SIIGBF_ICONONLY, mut hbm) >= 0i32
+            || ComImageCall.get_image(vtable_slot(factory, 3u64), factory, packed, SIIGBF_RESIZETOFIT, mut hbm) >= 0i32
+        if ok && hbm != 0u64 {
+            if hbitmap_to_rgba(hbm) is .Some(bmp) {
+                return .Some(bmp)
+            }
+        }
+    }
+    .None
+}
+
+test "shell icon extraction returns real RGBA pixels for explorer" {
+    provide { std.Unsafe } {
+        provide { Shell32, Ole32, Gdi32, ComCall, ComImageCall } {
+            let hr = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            assert hr >= 0i32
+            defer Ole32.co_uninitialize()
+            let bmp = extract_shell_icon(2i32, "Microsoft.Windows.Explorer")
+            assert bmp.is_some()
+            if bmp is .Some(b) {
+                assert b.w > 0u32 && b.h > 0u32
+                assert b.rgba.len() == b.w.to_u64() * b.h.to_u64() * 4u64
+            }
+        }
+    }
+}

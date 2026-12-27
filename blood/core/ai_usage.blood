@@ -1,0 +1,2223 @@
+namespace core
+
+// Port of `src/taskbar/ai_usage.rs` and `src/taskbar/ai_usage/sources.rs`: local AI
+// subscription usage and pacing. Claude, OpenCode Go, Devin and Grok Build are read over HTTPS
+// (pinned origins, no redirects, 2 MiB cap), Codex over JSON-RPC on stdio, and Antigravity
+// through its installed CLI. Raw CLI output, credentials and account identifiers are never
+// logged or persisted. Queries block, so the host runs them off the UI thread.
+
+/// The host samples again this long after the last answer, in nanoseconds.
+pub const AI_USAGE_REFRESH_NS: u64 = 300000000000
+/// A provider keeps its last good windows for this long after a failed check.
+priv const AU_STALE_NS: u64 = 900000000000
+priv const AU_MAX_OUTPUT: u64 = 2097152
+priv const AU_SECOND_NS: u64 = 1000000000
+priv const AU_CLIENT_VERSION: str = "0.26.0"
+priv const AU_CLAUDE_URL: str = "https://api.anthropic.com/api/oauth/usage"
+priv const AU_CLAUDE_AGENT: str = "claude-cli/2.1.358 (external, cli)"
+priv const AU_OPENCODE_ORIGIN: str = "https://opencode.ai"
+priv const AU_DEVIN_ORIGIN: str = "https://server.codeium.com"
+priv const AU_DEVIN_URL: str = "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus"
+priv const AU_GROK_USAGE_URL: str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
+priv const AU_GROK_PLAN_URL: str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo"
+priv const AU_GROK_AGENT: str = "grok-cli/2.0.15"
+
+// ---------------------------------------------------------------------------
+// Display model
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct AiWindow {
+    pub name: str = ""
+    /// Percent used, 0 to 100.
+    pub used: u32 = 0
+    pub remaining_seconds: Option<u64> = .None
+    pub reset_local: str = ""
+    pub pace: str = ""
+}
+
+@derive(Eq)
+pub struct AiProvider {
+    pub name: str = ""
+    pub status: str = ""
+    pub reason: Option<str> = .None
+    pub windows: Vec<AiWindow> = []
+}
+
+pub fn AiWindow.percent(w: AiWindow, left: bool) -> u32 {
+    if left { 100 - std.num.min(w.used, 100) } else { w.used }
+}
+
+pub fn AiWindow.duration_seconds(w: AiWindow) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(w.name)
+    if lower == "monthly" { return .Some(2592000) }
+    if lower.starts_with("weekly") || lower.contains("(weekly)") { return .Some(604800) }
+    if lower == "daily" || lower.contains("(daily)") { return .Some(86400) }
+    if lower == "5h session" || lower.contains("(5h)") { return .Some(18000) }
+    if lower.contains("(monthly)") { return .Some(2592000) }
+    au_duration_token(lower)
+}
+
+/// Where even spending would put this window now, or `.None` when it has no running reset.
+pub fn AiWindow.even_pace_percent(w: AiWindow, elapsed: u64, left: bool) -> Option<u32> {
+    let total = w.duration_seconds()?
+    let remaining = w.remaining_seconds?
+    let rem = std.u64.saturating_sub(remaining, elapsed)
+    if total == 0 || rem == 0 || rem >= total { return .None }
+    let share = std.f64.round(rem.to_f64() / total.to_f64() * 100.0)
+    let pct = std.f64.clamp(share, 1.0, 99.0).to_u32()
+    .Some(if left { pct } else { 100 - pct })
+}
+
+/// Longer windows rank first. Among equals, the more general one wins.
+pub fn AiWindow.duration_rank(w: AiWindow) -> (u64, u32) {
+    let lower = std.text.ascii_lower_str(w.name)
+    let general: u32 = 0
+    if lower == "monthly" || lower == "weekly" || lower == "weekly (all)" || lower == "daily" || lower == "5h session" {
+        general = 2
+    } else if lower.starts_with("weekly") {
+        general = 1
+    }
+    let fallback: u64 = w.remaining_seconds ?? 0
+    (w.duration_seconds() ?? fallback, general)
+}
+
+pub fn AiWindow.reset(w: AiWindow, elapsed: u64) -> str {
+    if w.remaining_seconds is .Some(seconds) {
+        let left = au_countdown(std.u64.saturating_sub(seconds, elapsed))
+        return if w.reset_local.is_empty() { "Resets in $left" } else { "Resets in $left · ${w.reset_local}" }
+    }
+    if !w.reset_local.is_empty() { return "Resets ${w.reset_local}" }
+    if w.used == 0 { "Not started" } else { "Reset unavailable" }
+}
+
+priv fn au_outranks(a: AiWindow, b: AiWindow) -> bool {
+    let x = a.duration_rank()
+    let y = b.duration_rank()
+    x.0 > y.0 || (x.0 == y.0 && x.1 > y.1)
+}
+
+pub fn AiProvider.longest_window_index(p: AiProvider) -> Option<u64> {
+    if p.windows.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..p.windows.len() {
+        if au_outranks(p.windows[i], p.windows[best]) { best = i }
+    }
+    .Some(best)
+}
+
+/// The window the user chose for this provider, else the longest one.
+pub fn AiProvider.selected_window_index(p: AiProvider, preferred: Option<str>) -> Option<u64> {
+    if preferred is .Some(name) {
+        for i in 0..p.windows.len() {
+            if std.text.eq_ignore_ascii_case(p.windows[i].name, name) { return .Some(i) }
+        }
+    }
+    p.longest_window_index()
+}
+
+/// Up to three windows for concentric rings, longest outermost.
+pub fn AiProvider.concentric_order(p: AiProvider) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let taken: Vec<bool> = Vec.filled(p.windows.len(), false)
+    while order.len() < 3 && order.len() < p.windows.len() {
+        let best: Option<u64> = .None
+        for i in 0..p.windows.len() {
+            if taken[i] { continue }
+            let better = match best {
+                .Some(at) => au_outranks(p.windows[i], p.windows[at])
+                .None => true
+            }
+            if better { best = .Some(i) }
+        }
+        let .Some(next) = best else { break }
+        taken[next] = true
+        order.push(next)
+    }
+    order
+}
+
+/// Reads "300m", "7d" or "5h" out of a window name.
+priv fn au_duration_token(lower: str) -> Option<u64> {
+    let start: u64 = 0
+    for i in 0..lower.len() + 1 {
+        if i < lower.len() && std.text.is_ascii_alnum(lower.byte(i)) { continue }
+        let from = start
+        start = i + 1
+        if i < from + 2 { continue }
+        let unit = lower.byte(i - 1)
+        let mult: u64 = if unit == 'd' { 86400 } else if unit == 'h' { 3600 } else if unit == 'm' { 60 } else { 0 }
+        if mult == 0 { continue }
+        if au_digits(lower, from, i - 1) is .Some(n) { return .Some(std.u64.saturating_mul(n, mult)) }
+    }
+    .None
+}
+
+/// Warning tier for a used percentage: 0 normal, 1 high, 2 critical.
+pub fn ai_tier(used: u32) -> u8 {
+    if used >= 85 { 2 } else if used >= 60 { 1 } else { 0 }
+}
+
+priv fn au_window_name(value: str) -> str {
+    let v = std.text.trim(value)
+    let key = std.text.ascii_lower_str(v)
+    while key.ends_with("_window") { key = key[0..key.len() - 7].clone() }
+    if key == "300 min" || key == "300m" || key == "session" || key == "5h" { return "5h Session" }
+    if key == "1440 min" || key == "1440m" || key == "24h" || key == "daily" { return "Daily" }
+    if key == "weekly all models" { return "Weekly (All)" }
+    if key == "weekly fable" { return "Weekly (Fable)" }
+    if key == "weekly opus" { return "Weekly (Opus)" }
+    if key == "weekly sonnet" { return "Weekly (Sonnet)" }
+    if key == "weekly haiku" { return "Weekly (Haiku)" }
+    if key == "10080 min" || key == "10080m" || key == "7d" || key == "weekly" { return "Weekly" }
+    if key == "monthly" || key == "30d" || key == "cycle" || key == "" { return "Monthly" }
+    if key == "gemini-3-pro" || key == "gemini_3_pro" { return "Gemini 3 Pro" }
+    if key == "gemini-3-flash" || key == "gemini_3_flash" { return "Gemini 3 Flash" }
+    v
+}
+
+priv fn au_countdown(seconds: u64) -> str {
+    let hours = seconds / 3600
+    let mins = seconds % 3600 / 60
+    if hours >= 24 { return "${hours / 24}d ${hours % 24}h" }
+    if hours > 0 { return "${hours}h ${mins}m" }
+    if seconds > 0 && seconds < 60 { "<1m" } else { "${mins}m" }
+}
+
+priv fn au_usable(status: str) -> bool {
+    let s = std.text.ascii_lower_str(status)
+    s == "ok" || s == "known" || s == "active" || s == "stale"
+}
+
+/// ASCII digits in `s[from..to]` as a number.
+priv fn au_digits(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to || to > s.len() { return .None }
+    for i in from..to {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    .Some(std.text.parse_u64(s[from..to].clone()) catch { _ => return .None })
+}
+
+priv fn au_month_name(month: u64) -> str {
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if month < 1 || month > 12 { return "" }
+    names[month - 1].clone()
+}
+
+/// Shortens an ISO local wall time. It is already local, so its offset is not applied again.
+priv fn au_reset_label(value: str, today: BarClock) -> str {
+    if value.len() < 16 { return value.clone() }
+    for i in 0..16u64 {
+        if value.byte(i) >= 128 { return value.clone() }
+    }
+    if value.byte(4) != '-' || value.byte(7) != '-' || value.byte(10) != 'T' || value.byte(13) != ':' { return value.clone() }
+    let .Some(year) = au_digits(value, 0, 4) else { return value.clone() }
+    let .Some(month) = au_digits(value, 5, 7) else { return value.clone() }
+    let .Some(day) = au_digits(value, 8, 10) else { return value.clone() }
+    let .Some(hour) = au_digits(value, 11, 13) else { return value.clone() }
+    let .Some(minute) = au_digits(value, 14, 16) else { return value.clone() }
+    if month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 { return value.clone() }
+    let date = CalDay.new(year.to_i32(), month.to_u16(), day.to_u16())
+    if day > date.days().to_u64() { return value.clone() }
+    let clock = value[11..16].clone()
+    if today.day.to_u64() == day && today.month.to_u64() == month && today.year.to_u64() == year { return clock }
+    "${au_month_name(month)} $day $clock"
+}
+
+/// Providers with windows first, "not installed" last, otherwise in their given order.
+priv fn au_sorted(rows: Vec<AiProvider>) -> Vec<AiProvider> {
+    let live: Vec<AiProvider> = []
+    let idle: Vec<AiProvider> = []
+    let absent: Vec<AiProvider> = []
+    for p in rows {
+        if !p.windows.is_empty() { live.push(p.clone()) }
+        else if std.text.eq_ignore_ascii_case(p.status, "not installed") { absent.push(p.clone()) }
+        else { idle.push(p.clone()) }
+    }
+    for p in idle { live.push(p.clone()) }
+    for p in absent { live.push(p.clone()) }
+    live
+}
+
+priv fn au_provider_name(id: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(id)
+    if key == "claude" { return .Some("Claude") }
+    if key == "codex" || key == "openai" { return .Some("Codex") }
+    if key == "antigravity" { return .Some("Antigravity") }
+    if key == "opencode-go" || key == "opencode_go" || key == "opencode go" || key == "opencode" { return .Some("OpenCode Go") }
+    if key == "devin" { return .Some("Devin") }
+    if key == "grok" || key == "grok-build" || key == "grok_build" || key == "grok build" || key == "xai" { return .Some("Grok Build") }
+    .None
+}
+
+/// A trimmed string field, or `.None` when it is missing or blank.
+priv fn au_filled(v: SVal, key: str) -> Option<str> {
+    let raw = v.str_field(key)?
+    let text = std.text.trim(raw)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn au_row_used(w: SVal) -> Option<f64> {
+    let used: f64 = -1.0
+    match w.get("used_percent")? {
+        .Int(n) => { used = n.to_f64() }
+        .Float(f) => { used = f }
+        .Str(s) => {
+            let text = std.text.trim(s)
+            while text.ends_with("%") { text = text[0..text.len() - 1].clone() }
+            used = std.num.parse_f64(text) catch { _ => return .None }
+        }
+        _ => return .None
+    }
+    if std.f64.is_finite(used) && used >= 0.0 { .Some(used) } else { .None }
+}
+
+priv fn au_row_window(w: SVal, today: BarClock) -> Option<AiWindow> {
+    if w.get("status") is .Some(status) {
+        let ok = match status {
+            .Null => true
+            .Str(s) => au_usable(s)
+            _ => false
+        }
+        if !ok { return .None }
+    }
+    let used = au_row_used(w)?
+    let model = w.str_field("model") ?? "cycle"
+    let seconds = w.float_field("remaining_seconds") ?? -1.0
+    let local = w.str_field("reset_local") ?? ""
+    let pace = std.text.ascii_lower_str(std.text.trim(w.str_field("pace") ?? ""))
+    .Some(AiWindow {
+        name: au_window_name(w.str_field("window") ?? model),
+        used: std.f64.min(std.f64.round(used), 100.0).to_u32(),
+        remaining_seconds: if seconds >= 0.0 { .Some(seconds.to_u64()) } else { .None },
+        reset_local: au_reset_label(local, today),
+        pace: std.text.replace(pace, "_", " "),
+    })
+}
+
+/// Parses `agent-usage` style JSON rows. `.None` when the document is not an array.
+pub fn parse_ai_usage(bytes: [u8], today: BarClock) -> Option<Vec<AiProvider>> {
+    let data = sval_parse(bytes)?
+    let .Arr(rows) = data else { return .None }
+    let out: Vec<AiProvider> = []
+    for p in rows {
+        let .Some(id) = au_filled(p, "provider") else { continue }
+        let reason = au_filled(p, "reason")
+        let .Some(name) = au_provider_name(id) else {
+            out.push(AiProvider { name: id, status: "unknown", reason: reason })
+            continue
+        }
+        let status = p.str_field("status") ?? "ok"
+        let windows: Vec<AiWindow> = []
+        if au_usable(status) {
+            for w in au_list(p, "windows") ?? [] {
+                if au_row_window(w, today) is .Some(row) { windows.push(row) }
+            }
+        }
+        let shown = if au_usable(status) && windows.is_empty() { "Unavailable" } else { std.text.replace(status, "_", " ") }
+        out.push(AiProvider { name: name, status: shown, reason: reason, windows: windows })
+    }
+    .Some(au_sorted(out))
+}
+
+// ---------------------------------------------------------------------------
+// Panel state
+// ---------------------------------------------------------------------------
+
+/// What the taskbar shows. The host owns the worker: `start` and `refresh` say when to run
+/// `query_ai_usage`, and `apply` takes its answer.
+pub struct AiUsage {
+    pub providers: Vec<AiProvider> = []
+    /// "HH:MM" of the last good sample.
+    pub updated: Option<str> = .None
+    pub failed: bool = false
+    pub loading: bool = false
+    pub started: bool = false
+    pub answered_ns: u64 = 0
+    /// Provider name and when it last answered with windows.
+    pub sampled: Vec<(str, u64)> = []
+}
+
+pub fn AiUsage.active(u: AiUsage) -> Vec<AiProvider> {
+    let out: Vec<AiProvider> = []
+    for p in u.providers {
+        if !p.windows.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn AiUsage.sample_ns(u: AiUsage, name: str) -> Option<u64> {
+    for s in u.sampled {
+        if s.0 == name { return .Some(s.1) }
+    }
+    .None
+}
+
+/// Seconds since this provider last answered with windows.
+pub fn AiUsage.elapsed(u: AiUsage, name: str, now_ns: u64) -> u64 {
+    let at = u.sample_ns(name) ?? now_ns
+    std.u64.saturating_sub(now_ns, at) / AU_SECOND_NS
+}
+
+priv fn AiUsage.is_fresh(u: AiUsage, name: str, now_ns: u64) -> bool {
+    let .Some(at) = u.sample_ns(name) else { return false }
+    std.u64.saturating_sub(now_ns, at) < AU_STALE_NS
+}
+
+/// Takes new rows. A provider that failed keeps its last windows, marked "stale", until they
+/// are 900 seconds old. A stale row never extends that time.
+pub fn AiUsage.accept(mut u: AiUsage, next: Vec<AiProvider>, now_ns: u64) {
+    let rows = next.clone()
+    for old in u.providers {
+        if old.windows.is_empty() || !u.is_fresh(old.name, now_ns) { continue }
+        if !rows.any({ p => p.name == old.name }) {
+            rows.push(AiProvider { name: old.name.clone(), status: "unknown" })
+        }
+    }
+    for i in 0..rows.len() {
+        let name = rows[i].name.clone()
+        if !rows[i].windows.is_empty() {
+            u.sampled.retain { s => s.0 != name }
+            u.sampled.push((name, now_ns))
+            continue
+        }
+        if !u.is_fresh(name, now_ns) { continue }
+        for j in 0..u.providers.len() {
+            if u.providers[j].name != name || u.providers[j].windows.is_empty() { continue }
+            rows[i].windows = u.providers[j].windows.clone()
+            rows[i].status = "stale"
+            u.providers[j].windows = []
+            break
+        }
+    }
+    u.providers = au_sorted(rows)
+}
+
+/// Marks the panel active. True when the host should start its worker now.
+pub fn AiUsage.start(mut u: AiUsage) -> bool {
+    if u.started { return false }
+    u.started = true
+    u.loading = true
+    true
+}
+
+/// Clears everything when the module is turned off. True when something changed.
+pub fn AiUsage.stop(mut u: AiUsage) -> bool {
+    if !u.started { return false }
+    u = AiUsage {}
+    true
+}
+
+/// A manual refresh. True when the host should sample now.
+pub fn AiUsage.refresh(mut u: AiUsage) -> bool {
+    if !u.started || u.loading { return false }
+    u.loading = true
+    true
+}
+
+pub fn AiUsage.is_due(u: AiUsage, now_ns: u64) -> bool {
+    u.started && !u.loading && std.u64.saturating_sub(now_ns, u.answered_ns) >= AI_USAGE_REFRESH_NS
+}
+
+/// Takes a worker answer.
+pub fn AiUsage.apply(mut u: AiUsage, next: Vec<AiProvider>, clock: BarClock, now_ns: u64) {
+    u.loading = false
+    u.answered_ns = now_ns
+    let any_live = next.any { p => !p.windows.is_empty() }
+    let had_live = u.providers.any { p => !p.windows.is_empty() }
+    u.failed = !any_live && had_live
+    u.accept(next, now_ns)
+    if any_live || !had_live { u.updated = .Some("${pad2(clock.hour)}:${pad2(clock.minute)}") }
+}
+
+/// Sample data for previews and tests.
+pub fn AiUsage.fixture() -> AiUsage {
+    let raw = std.bytes.of_str(r#"[
+        {"provider":"claude","status":"unknown"},
+        {"provider":"codex","windows":[
+            {"window":"300m","used_percent":58,"remaining_seconds":6660,"reset_local":"02:56","pace":"on_track"},
+            {"window":"10080m","used_percent":6.1617,"remaining_seconds":517680,"reset_local":"Dec 22 00:53","pace":"on_track"}]},
+        {"provider":"antigravity","windows":[
+            {"window":"Gemini 3 Pro","used_percent":27.634,"remaining_seconds":4380,"reset_local":"02:18","pace":"on_track"},
+            {"window":"Gemini 3 Flash","used_percent":6.1617,"remaining_seconds":2640,"reset_local":"01:49","pace":"on_track"},
+            {"window":"Claude Sonnet / Opus","used_percent":100,"remaining_seconds":517680,"reset_local":"Dec 22 00:53","pace":"fast"}]},
+        {"provider":"opencode-go","windows":[
+            {"window":"daily","used_percent":49,"remaining_seconds":46800,"reset_local":"14:05","pace":"on_track"},
+            {"window":"cycle","used_percent":69,"remaining_seconds":1378500,"reset_local":"Jan 1 00:00","pace":"on_track"}]},
+        {"provider":"devin","status":"stale","windows":[
+            {"window":"cycle","used_percent":92,"remaining_seconds":1378500,"reset_local":"Jan 1 00:00","pace":"fast"}]}]"#)
+    let today = BarClock { hour: 1, minute: 5, day: 16, month: 12, year: 2026 }
+    AiUsage { providers: parse_ai_usage(raw.view_of(), today) ?? [], updated: .Some("01:05") }
+}
+
+// ---------------------------------------------------------------------------
+// Raw samples and pace
+// ---------------------------------------------------------------------------
+
+pub struct RawUsageWindow {
+    pub name: str = ""
+    pub used_exact: f64 = 0.0
+    pub reset_epoch: Option<i64> = .None
+    pub exhausted: bool = false
+}
+
+pub struct RawUsageProvider {
+    pub name: str = ""
+    pub status: str = ""
+    pub reason: Option<str> = .None
+    pub windows: Vec<RawUsageWindow> = []
+}
+
+pub fn RawUsageProvider.issue(name: str, status: str, reason: str) -> RawUsageProvider {
+    RawUsageProvider { name: name.clone(), status: status.clone(), reason: .Some(reason.clone()) }
+}
+
+pub fn RawUsageProvider.not_installed(name: str, cli: str) -> RawUsageProvider {
+    RawUsageProvider.issue(name, "not installed", "$cli CLI not found on PATH")
+}
+
+pub fn RawUsageProvider.sign_in(name: str, reason: str) -> RawUsageProvider {
+    RawUsageProvider.issue(name, "sign in", reason)
+}
+
+pub fn RawUsageProvider.unavailable(name: str, reason: str) -> RawUsageProvider {
+    RawUsageProvider.issue(name, "unavailable", reason)
+}
+
+pub fn RawUsageProvider.known(name: str, windows: Vec<RawUsageWindow>) -> RawUsageProvider {
+    if windows.is_empty() { return RawUsageProvider.unavailable(name, "No active usage windows reported") }
+    RawUsageProvider { name: name.clone(), status: "known", windows: windows.clone() }
+}
+
+pub struct UsageObservation {
+    pub provider: str = ""
+    pub window: str = ""
+    pub reset_epoch: i64 = 0
+    pub observed_at: i64 = 0
+    pub used: f64 = 0.0
+}
+
+/// Remembers the last hour of samples to tell whether a quota outlasts its reset.
+pub struct PaceTracker {
+    pub cache_path: Option<str> = .None
+    pub history: Vec<UsageObservation> = []
+    /// Path, size and time of the Antigravity CLI whose version was accepted.
+    pub agy_verified: str = ""
+}
+
+pub fn PaceTracker.new() -> PaceTracker needs { std.sys.Env, std.sys.Fs } {
+    let .Some(root) = std.sys.Env.var_non_empty("LOCALAPPDATA") else { return PaceTracker {} }
+    let path = "$root\\WindowSill\\usage_observations.json"
+    let history = au_load_observations(path) ?? []
+    PaceTracker { cache_path: .Some(path), history: history }
+}
+
+priv fn PaceTracker.judge(t: PaceTracker, provider: str, window: str, w: RawUsageWindow, used: f64, now: i64) -> str {
+    if w.exhausted || used >= 100.0 { return "exhausted" }
+    let target = w.reset_epoch
+    let .Some(reset) = target else { return "" }
+    let prior: Option<UsageObservation> = .None
+    let oldest: i64 = now
+    for o in t.history {
+        if o.provider != provider || o.window != window || o.reset_epoch != reset { continue }
+        let age = now - o.observed_at
+        if age < 60 || age > 3600 || o.used < 0.0 || o.used > used { continue }
+        if o.observed_at < oldest {
+            oldest = o.observed_at
+            prior = .Some(o.clone())
+        }
+    }
+    let .Some(first) = prior else { return "" }
+    let rate = (used - first.used) / (now - first.observed_at).to_f64()
+    if rate > 0.0 && now.to_f64() + (100.0 - used) / rate < reset.to_f64() { return "runs out before reset" }
+    "lasts until reset"
+}
+
+/// Turns raw samples into display rows and records them for the next pace check.
+pub fn PaceTracker.apply_and_record(mut t: PaceTracker, raw: Vec<RawUsageProvider>, now: i64, today: BarClock) -> Vec<AiProvider> needs { win32.Kernel32Time, std.sys.Fs } {
+    t.history.retain { o => o.observed_at >= 0 && o.observed_at <= now + 60 && now - o.observed_at <= 3600 }
+    let additions: Vec<UsageObservation> = []
+    let out: Vec<AiProvider> = []
+    for p in raw {
+        let windows: Vec<AiWindow> = []
+        for w in p.windows {
+            let name = au_window_name(w.name)
+            let used = std.f64.clamp(w.used_exact, 0.0, 100.0)
+            let row = AiWindow {
+                name: name.clone(),
+                used: std.f64.min(std.f64.round(used), 100.0).to_u32(),
+                pace: t.judge(p.name, name, w, used, now),
+            }
+            if w.reset_epoch is .Some(reset) {
+                additions.push(UsageObservation { provider: p.name.clone(), window: name, reset_epoch: reset, observed_at: now, used: used })
+                if reset > now { row.remaining_seconds = .Some((reset - now).to_u64()) }
+                row.reset_local = au_format_reset(reset, today)
+            }
+            windows.push(row)
+        }
+        let status = if windows.is_empty() && p.status == "known" { "unavailable" } else { p.status.clone() }
+        out.push(AiProvider { name: p.name.clone(), status: status, reason: p.reason.clone(), windows: windows })
+    }
+    for o in additions { t.history.push(o.clone()) }
+    if t.history.len() > 2000 {
+        let kept: Vec<UsageObservation> = []
+        for i in t.history.len() - 2000..t.history.len() { kept.push(t.history[i].clone()) }
+        t.history = kept
+    }
+    if t.cache_path is .Some(path) { au_save_observations(path, t.history) }
+    au_sorted(out)
+}
+
+priv fn au_whole(v: SVal, key: str) -> Option<i64> {
+    match v.get(key)? {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn au_load_observations(path: str) -> Option<Vec<UsageObservation>> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let .Arr(rows) = sval_parse_str(raw)? else { return .None }
+    let out: Vec<UsageObservation> = []
+    for row in rows {
+        let .Some(provider) = row.str_field("provider") else { continue }
+        let .Some(window) = row.str_field("window") else { continue }
+        let .Some(reset) = au_whole(row, "reset_epoch") else { continue }
+        let .Some(seen) = au_whole(row, "observed_at") else { continue }
+        let .Some(used) = au_field_num(row, "used") else { continue }
+        if used < 0.0 || used > 100.0 { continue }
+        out.push(UsageObservation { provider: provider, window: window, reset_epoch: reset, observed_at: seen, used: used })
+    }
+    .Some(out)
+}
+
+priv fn au_win_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == '\\' || b == '/' { return path[0..i].clone() }
+    }
+    ""
+}
+
+priv fn au_win_join(dir: str, child: str) -> str {
+    if dir.is_empty() { return child.clone() }
+    if dir.ends_with("\\") || dir.ends_with("/") { "$dir$child" } else { "$dir\\$child" }
+}
+
+priv fn au_win_norm(path: str) -> str {
+    let s = std.text.ascii_lower_str(path.replace("/", "\\"))
+    while s.len() > 3u64 && s.ends_with("\\") { s = s[0..s.len() - 1u64].clone() }
+    s
+}
+
+priv fn au_save_observations(path: str, history: Vec<UsageObservation>) needs { std.sys.Fs } {
+    let parent = au_win_parent(path)
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { _ => return }
+    }
+    let rows: Vec<SVal> = []
+    for o in history {
+        rows.push(SVal.Obj([
+            ("provider", SVal.Str(o.provider.clone())),
+            ("window", SVal.Str(o.window.clone())),
+            ("reset_epoch", SVal.Int(o.reset_epoch)),
+            ("observed_at", SVal.Int(o.observed_at)),
+            ("used", SVal.Float(o.used)),
+        ]))
+    }
+    let bytes = std.bytes.of_str(sval_encode(SVal.Arr(rows)))
+    // The pace cache is only a hint, so a failed write is not reported.
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch { _ => return }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// A finite number. Booleans and numeric strings do not count.
+priv fn au_num(v: SVal) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64())
+        .Float(f) => if std.f64.is_finite(f) { .Some(f) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn au_field_num(v: SVal, key: str) -> Option<f64> {
+    let raw = v.get(key)?
+    au_num(raw)
+}
+
+priv fn au_is_obj(v: SVal) -> bool {
+    match v {
+        .Obj(_) => true
+        _ => false
+    }
+}
+
+/// A field that is an object.
+priv fn au_obj(v: SVal, key: str) -> Option<SVal> {
+    let raw = v.get(key)?
+    if au_is_obj(raw) { .Some(raw) } else { .None }
+}
+
+priv fn au_list(v: SVal, key: str) -> Option<Vec<SVal>> {
+    match v.get(key)? {
+        .Arr(rows) => .Some(rows.clone())
+        _ => .None
+    }
+}
+
+/// A field that is present and not null.
+priv fn au_present(v: SVal, key: str) -> Option<SVal> {
+    let raw = v.get(key)?
+    if raw.is_null() { .None } else { .Some(raw) }
+}
+
+priv fn au_percent_ok(used: f64) -> bool {
+    used >= 0.0 && used <= 100.0
+}
+
+/// Printable ASCII without spaces, so a stored token cannot break out of its header.
+priv fn au_graphic(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 33 || s.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn au_token(v: SVal, key: str) -> Option<str> {
+    let token = au_filled(v, key)?
+    if au_graphic(token) { .Some(token) } else { .None }
+}
+
+priv fn au_now() -> i64 needs { std.sys.Clock } {
+    store_now().to_i64()
+}
+
+priv fn au_home() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(home) { return .Some(home) }
+    std.sys.Env.var("HOME")
+}
+
+priv fn au_format_reset(epoch: i64, today: BarClock) -> str needs { win32.Kernel32Time } {
+    if epoch <= 0 { return "" }
+    let .Some(t) = time(epoch.to_u64(), true) else { return "" }
+    if t.month < 1 || t.month > 12 { return "" }
+    let clock = "${pad2(t.hour)}:${pad2(t.minute)}"
+    if t.day == today.day && t.month == today.month && t.year == today.year { return clock }
+    "${au_month_name(t.month.to_u64())} ${t.day} $clock"
+}
+
+/// ISO 8601 with a `Z` or numeric offset, as Unix seconds.
+priv fn au_iso_epoch(raw: str) -> Option<i64> needs { win32.Kernel32Time } {
+    let s = std.text.trim(raw)
+    if !std.text.is_ascii(s) || s.len() < 19 { return .None }
+    let split = s.len() - 1
+    let offset: i64 = 0
+    if !s.ends_with("Z") && !s.ends_with("z") {
+        while split >= 19 && s.byte(split) != '+' && s.byte(split) != '-' { split -= 1 }
+        if split < 19 { return .None }
+        let from = split + 1
+        let colon = s.len() == from + 5 && s.byte(from + 2) == ':'
+        if !colon && s.len() != from + 4 { return .None }
+        let hours = au_digits(s, from, from + 2)?
+        let mins = au_digits(s, if colon { from + 3 } else { from + 2 }, s.len())?
+        if hours > 23 || mins > 59 { return .None }
+        offset = (hours * 3600 + mins * 60).to_i64()
+        if s.byte(split) == '-' { offset = 0 - offset }
+    }
+    let utc_seconds = timestamp(s[0..split].clone())?
+    .Some(utc_seconds.to_i64() - offset)
+}
+
+/// Follows links, because WinGet publishes its commands as symbolic links.
+priv fn au_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    .Some(st.kind)
+}
+
+priv fn au_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(kind) = au_kind(path) else { return false }
+    kind is .File
+}
+
+priv fn au_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(kind) = au_kind(path) else { return false }
+    kind is .Dir
+}
+
+/// The first `name.exe`, `name.cmd` or bare `name` on PATH, folder by folder.
+priv fn au_find_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Env.var("PATH")?
+    let names: [str; 3] = ["${name}.exe", "${name}.cmd", name.clone()]
+    for dir in std.path.split_paths(raw) {
+        if dir.is_empty() { continue }
+        for file in names {
+            let candidate = std.path.join(dir, file)
+            if au_is_file(candidate) { return .Some(candidate) }
+        }
+    }
+    .None
+}
+
+/// Batch shims run through `cmd.exe`. All arguments are fixed strings, never user text.
+priv fn au_command(exe: str, args: Vec<str>) -> std.sys.Command {
+    let lower = std.text.ascii_lower_str(exe)
+    let batch = lower.ends_with(".cmd") || lower.ends_with(".bat")
+    let cmd = std.sys.command(if batch { "cmd.exe" } else { exe.clone() })
+    if batch {
+        std.sys.arg(mut cmd, "/D")
+        std.sys.arg(mut cmd, "/C")
+        std.sys.arg(mut cmd, exe)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+@derive(Copy, Eq)
+priv enum AuPull {
+    Data
+    Eof
+    Idle
+    Failed
+}
+
+priv fn au_pull_result(e: std.sys.IoError) -> AuPull {
+    if e.kind is .TimedOut { AuPull.Idle } else { AuPull.Failed }
+}
+
+priv fn au_pull(mut c: std.sys.IoChild, mut into: std.bytes.Bytes, from_stderr: bool, wait_ns: u64) -> AuPull {
+    let got: u64 = 0
+    if from_stderr {
+        got = std.sys.IoChild.read_stderr_within(mut c, mut into, wait_ns) catch { e => return au_pull_result(e) }
+    } else {
+        got = std.sys.IoChild.read_stdout_within(mut c, mut into, wait_ns) catch { e => return au_pull_result(e) }
+    }
+    if got == 0 { AuPull.Eof } else { AuPull.Data }
+}
+
+priv struct AuRun {
+    code: i32 = 1
+    stdout: Vec<u8> = []
+    /// Stderr asked for a sign-in, so the command was stopped.
+    flagged: bool = false
+}
+
+/// Reads both pipes to their end. `.None` on a timeout or a read failure.
+priv fn au_drain(mut c: std.sys.IoChild, deadline: u64, needles: Vec<str>) -> Option<AuRun> needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    while out_open || err_open {
+        if std.sys.Clock.now() >= deadline { return .None }
+        if out_open {
+            let pulled = au_pull(mut c, mut out, false, if err_open { 30000000 } else { 250000000 })
+            if pulled == AuPull.Failed { return .None }
+            if pulled == AuPull.Eof { out_open = false }
+        }
+        if err_open {
+            let pulled = au_pull(mut c, mut err, true, if out_open { 0 } else { 250000000 })
+            if pulled == AuPull.Failed { return .None }
+            if pulled == AuPull.Eof { err_open = false }
+            if pulled == AuPull.Data {
+                let text = std.text.from_utf8_lossy(err.view_of())
+                for needle in needles {
+                    if text.contains(needle) { return .Some(AuRun { flagged: true }) }
+                }
+            }
+        }
+        if out.len() > AU_MAX_OUTPUT || err.len() > AU_MAX_OUTPUT { return .None }
+    }
+    .Some(AuRun { code: 0, stdout: out.into_vec() })
+}
+
+/// Runs a CLI with a hard deadline. `.None` when it could not start, finish or be read.
+priv fn au_run(cmd: std.sys.Command, timeout_ns: u64, needles: Vec<str>) -> Option<AuRun> needs { std.sys.Process, std.sys.Clock } {
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let c = std.sys.spawn_io(cmd, options) catch { _ => return .None }
+    let .Some(run) = au_drain(mut c, deadline, needles) else {
+        std.sys.IoChild.abort(move c)
+        return .None
+    }
+    if run.flagged {
+        std.sys.IoChild.abort(move c)
+        return .Some(run)
+    }
+    let left = std.u64.saturating_sub(deadline, std.sys.Clock.now())
+    let ended = std.sys.IoChild.wait_within(mut c, left) catch { _ => .None }
+    if ended.is_none() {
+        std.sys.IoChild.abort(move c)
+        return .None
+    }
+    let exit = std.sys.IoChild.close_exit(move c) catch { _ => return .None }
+    run.code = match exit {
+        .Code(code) => code.to_i32()
+        _ => 1
+    }
+    .Some(run)
+}
+
+/// One HTTPS call. `.None` for a bad header, a transport failure or a body that is not UTF-8.
+priv fn au_http(method: str, url: str, headers: Vec<(str, str)>, body: str) -> Option<Response> needs { win32.WinHttp, win32.Kernel32, std.Unsafe } {
+    if !url.starts_with("https://") || !au_graphic(url) || body.len() > 65536 { return .None }
+    let text = "Accept: application/json\r\n"
+    if method == "POST" { text = "${text}Content-Type: application/json\r\n" }
+    for h in headers {
+        if !au_graphic(h.0) || h.0.contains(":") || h.1.is_empty() { return .None }
+        for i in 0..h.1.len() {
+            if h.1.byte(i) < 32 || h.1.byte(i) > 126 { return .None }
+        }
+        text = "$text${h.0}: ${h.1}\r\n"
+    }
+    let payload = std.bytes.of_str(body)
+    let raw = win32.https_request(method, url, text, payload.view_of(), AU_MAX_OUTPUT)?
+    let decoded = std.text.from_utf8(raw.body) catch { _ => return .None }
+    .Some(Response { status: raw.status, retry: raw.retry_after, body: decoded })
+}
+
+priv fn au_limited(status: u32) -> bool { status == 429 || status == 503 }
+
+priv fn au_denied(status: u32) -> bool { status == 401 || status == 403 }
+
+// ---------------------------------------------------------------------------
+// 1. Claude (direct HTTPS with the CLI's stored login)
+// ---------------------------------------------------------------------------
+
+priv fn au_claude_file(home: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(dir) { return .Some(au_win_join(dir, ".credentials.json")) }
+    let .Some(base) = home.clone() else { return .None }
+    .Some("$base\\.claude\\.credentials.json")
+}
+
+/// Why the stored Claude login cannot be used, or `.None` when it looks valid.
+priv fn au_claude_diagnostic(home: Option<str>, now: i64) -> Option<RawUsageProvider> needs { std.sys.Env, std.sys.Fs } {
+    let path = au_claude_file(home)?
+    let missing = RawUsageProvider.sign_in("Claude", "Not signed in — run `claude` to log in")
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .Some(missing) }
+    let .Some(doc) = sval_parse_str(raw) else {
+        return .Some(RawUsageProvider.sign_in("Claude", "Stored login unreadable — run `claude` to sign in"))
+    }
+    let .Some(oauth) = au_obj(doc, "claudeAiOauth") else { return .Some(missing) }
+    if (oauth.str_field("accessToken") ?? "").is_empty() { return .Some(missing) }
+    if au_field_num(oauth, "expiresAt") is .Some(ms) && ms / 1000.0 <= now.to_f64() {
+        return .Some(RawUsageProvider.sign_in("Claude", "Login expired — run `claude` to refresh"))
+    }
+    .None
+}
+
+/// The first of `keys` that is not null. `.None` when it is absent or out of range.
+priv fn au_claude_used(v: SVal, keys: Vec<str>) -> Option<f64> {
+    for key in keys {
+        if au_present(v, key) is .Some(raw) {
+            let used = au_num(raw)?
+            return if au_percent_ok(used) { .Some(used) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Adds a window once per label. False when the reset makes the whole answer unusable.
+priv fn au_claude_push(mut windows: Vec<RawUsageWindow>, label: str, used: f64, item: SVal, now: i64) -> bool needs { win32.Kernel32Time } {
+    if windows.any({ w => w.name == label }) { return true }
+    let reset: Option<i64> = .None
+    if au_filled(item, "resets_at") is .Some(raw) {
+        let .Some(ts) = au_iso_epoch(raw) else { return false }
+        if ts > now { reset = .Some(ts) }
+        else if used != 0.0 { return false }
+    }
+    windows.push(RawUsageWindow { name: label.clone(), used_exact: used, reset_epoch: reset, exhausted: used >= 100.0 })
+    true
+}
+
+/// The window label of one `limits` entry, or `.None` for entries that are not shown.
+priv fn au_claude_label(e: SVal) -> Option<str> {
+    let kind = e.str_field("kind") ?? ""
+    let group = e.str_field("group") ?? ""
+    if kind == "session" || kind == "five_hour" || group == "session" || group == "five_hour" { return .Some("session") }
+    if kind == "weekly_all" || (group == "weekly" && au_present(e, "scope").is_none()) { return .Some("weekly all models") }
+    if kind != "weekly_scoped" { return .None }
+    let scope = au_obj(e, "scope")?
+    if au_present(scope, "surface").is_some() { return .None }
+    let model = au_obj(scope, "model")?
+    let name = au_filled(model, "display_name")?
+    if name == "Fable" || name == "Opus" || name == "Sonnet" || name == "Haiku" { .Some("weekly $name") } else { .None }
+}
+
+pub fn parse_claude_usage(result: SVal, now: i64) -> Option<RawUsageProvider> needs { win32.Kernel32Time } {
+    if !au_is_obj(result) { return .None }
+    let windows: Vec<RawUsageWindow> = []
+    if au_obj(result, "five_hour") is .Some(item) {
+        let used = au_claude_used(item, ["utilization_precise", "utilization"])?
+        if !au_claude_push(mut windows, "session", used, item, now) { return .None }
+    }
+    for e in au_list(result, "limits") ?? [] {
+        if !au_is_obj(e) { return .None }
+        let .Some(label) = au_claude_label(e) else { continue }
+        let used = au_claude_used(e, ["percent_precise", "percent", "utilization_precise", "utilization"])?
+        if !au_claude_push(mut windows, label, used, e, now) { return .None }
+    }
+    // An explicit null means the session has not started yet.
+    let idle = result.get("five_hour") is .Some(five) && five.is_null()
+    if idle && !windows.any({ w => w.name == "session" }) {
+        let front: Vec<RawUsageWindow> = [RawUsageWindow { name: "session" }]
+        for w in windows { front.push(w.clone()) }
+        windows = front
+    }
+    if !windows.any({ w => w.name.starts_with("weekly ") }) {
+        let older: [(str, str); 4] = [
+            ("seven_day", "weekly all models"),
+            ("seven_day_opus", "weekly Opus"),
+            ("seven_day_sonnet", "weekly Sonnet"),
+            ("seven_day_haiku", "weekly Haiku"),
+        ]
+        for pair in older {
+            let .Some(item) = au_obj(result, pair.0) else { continue }
+            let used = au_claude_used(item, ["utilization_precise", "utilization"])?
+            if !au_claude_push(mut windows, pair.1, used, item, now) { return .None }
+        }
+    }
+    if windows.is_empty() { .None } else { .Some(RawUsageProvider.known("Claude", windows)) }
+}
+
+priv fn au_claude_response(resp: Option<Response>, now: i64) -> RawUsageProvider needs { win32.Kernel32Time } {
+    let failed = RawUsageProvider.unavailable("Claude", "Claude usage request failed")
+    let .Some(r) = resp.clone() else { return failed }
+    if r.status == 200 {
+        let invalid = RawUsageProvider.unavailable("Claude", "Claude returned invalid usage data")
+        let .Some(doc) = sval_parse_str(r.body) else { return invalid }
+        return parse_claude_usage(doc, now) ?? invalid
+    }
+    if au_denied(r.status) { return RawUsageProvider.sign_in("Claude", "Login expired — run `claude` to refresh") }
+    if au_limited(r.status) { return RawUsageProvider.unavailable("Claude", "Claude API rate limited — retry later") }
+    failed
+}
+
+pub fn claude_usage(home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let missing = RawUsageProvider.sign_in("Claude", "Not signed in — run `claude` to log in")
+    let path = au_claude_file(home) ?? ""
+    if path.is_empty() || !au_is_file(path) {
+        return if au_find_on_path("claude").is_some() { missing } else { RawUsageProvider.not_installed("Claude", "claude") }
+    }
+    if au_claude_diagnostic(home, now) is .Some(problem) { return problem }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return RawUsageProvider.unavailable("Claude", "Claude credentials could not be read") }
+    let .Some(doc) = sval_parse_str(raw) else {
+        return RawUsageProvider.sign_in("Claude", "Stored login unreadable — run `claude` to sign in")
+    }
+    let .Some(oauth) = au_obj(doc, "claudeAiOauth") else { return missing }
+    let .Some(token) = au_token(oauth, "accessToken") else { return missing }
+    let headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer $token"),
+        ("anthropic-beta", "oauth-2025-04-20"),
+        ("User-Agent", AU_CLAUDE_AGENT),
+    ]
+    au_claude_response(au_http("GET", AU_CLAUDE_URL, headers, ""), now)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Codex (`codex app-server --stdio` JSON-RPC)
+// ---------------------------------------------------------------------------
+
+pub fn parse_codex_usage(result: SVal, now: i64) -> Option<RawUsageProvider> {
+    let limits = au_obj(result, "rateLimits")?
+    let slots: [str; 2] = ["primary", "secondary"]
+    let windows: Vec<RawUsageWindow> = []
+    for slot in slots {
+        let .Some(w) = au_present(limits, slot) else { continue }
+        let minutes = au_field_num(w, "windowDurationMins")?
+        let used = au_field_num(w, "usedPercent")?
+        let resets = au_field_num(w, "resetsAt")?
+        if minutes <= 0.0 || !au_percent_ok(used) || resets <= now.to_f64() { return .None }
+        let whole = std.f64.round(minutes).to_u64()
+        windows.push(RawUsageWindow {
+            name: "$whole min",
+            used_exact: used,
+            reset_epoch: .Some(std.f64.round(resets).to_i64()),
+            exhausted: used >= 100.0,
+        })
+    }
+    if windows.is_empty() { .None } else { .Some(RawUsageProvider.known("Codex", windows)) }
+}
+
+priv struct AuCodexReply {
+    result: Option<SVal> = .None
+    auth_error: bool = false
+    timed_out: bool = false
+}
+
+priv fn au_codex_auth_error(e: SVal) -> bool {
+    let msg = std.text.ascii_lower_str(e.str_field("message") ?? "")
+    let hints: [str; 5] = ["auth", "login", "sign in", "unauthorized", "token"]
+    for hint in hints {
+        if msg.contains(hint) { return true }
+    }
+    false
+}
+
+priv fn au_codex_send(mut c: std.sys.IoChild, line: str) -> bool {
+    let bytes = std.bytes.of_str("$line\n")
+    std.sys.IoChild.write_all(mut c, bytes.view_of()) catch { _ => return false }
+    true
+}
+
+/// Handshake, then one rate-limit read. Any malformed line ends the session.
+priv fn au_codex_session(mut c: std.sys.IoChild) -> AuCodexReply needs { std.sys.Clock } {
+    let init = SVal.Obj([
+        ("id", SVal.Int(1)),
+        ("method", SVal.Str("initialize")),
+        ("params", SVal.Obj([("clientInfo", SVal.Obj([
+            ("name", SVal.Str("WindowSill")),
+            ("version", SVal.Str(AU_CLIENT_VERSION)),
+        ]))])),
+    ])
+    let failed = AuCodexReply {}
+    if !au_codex_send(mut c, sval_encode(init)) { return failed }
+    let deadline = std.sys.Clock.now() + 30 * AU_SECOND_NS
+    let buf = std.bytes.Bytes.new()
+    let line_from: u64 = 0
+    let scan: u64 = 0
+    while true {
+        // Handle every complete line first.
+        while scan < buf.len() {
+            let at = scan
+            scan += 1
+            if buf.view_of()[at] != 10 { continue }
+            let parsed = sval_parse(buf.view_range(line_from, at))
+            line_from = scan
+            let .Some(msg) = parsed else { return failed }
+            if !au_is_obj(msg) { return failed }
+            let id = au_whole(msg, "id") ?? 0
+            if id == 1 {
+                if msg.get("error").is_some() { return failed }
+                if !au_codex_send(mut c, r#"{"method":"initialized"}"#) { return failed }
+                if !au_codex_send(mut c, r#"{"id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}"#) { return failed }
+            } else if id == 2 {
+                if msg.get("error") is .Some(e) { return AuCodexReply { auth_error: au_codex_auth_error(e) } }
+                return AuCodexReply { result: msg.get("result") }
+            }
+        }
+        if buf.len() > AU_MAX_OUTPUT { return failed }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return AuCodexReply { timed_out: true } }
+        let pulled = au_pull(mut c, mut buf, false, deadline - now)
+        if pulled == AuPull.Idle { return AuCodexReply { timed_out: true } }
+        if pulled != AuPull.Data { return failed }
+    }
+    failed
+}
+
+pub fn codex_usage(now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(exe) = au_find_on_path("codex") else { return RawUsageProvider.not_installed("Codex", "codex") }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let c = std.sys.spawn_io(au_command(exe, ["app-server", "--stdio"]), options) catch {
+        _ => return RawUsageProvider.unavailable("Codex", "Failed to start Codex CLI")
+    }
+    let reply = au_codex_session(mut c)
+    // Closing stdin asks the server to exit. It gets two seconds before it is stopped.
+    std.sys.IoChild.close_stdin(mut c)
+    let ended = std.sys.IoChild.wait_within(mut c, 2 * AU_SECOND_NS) catch { _ => .None }
+    if ended.is_some() {
+        let _ = std.sys.IoChild.close_exit(move c) catch { _ => std.sys.Exit.Unknown }
+    } else {
+        std.sys.IoChild.abort(move c)
+    }
+    if reply.result is .Some(v) {
+        return parse_codex_usage(v, now) ?? RawUsageProvider.unavailable("Codex", "No Codex rate-limit windows")
+    }
+    if reply.auth_error { return RawUsageProvider.sign_in("Codex", "Not signed in — run `codex login`") }
+    if reply.timed_out { return RawUsageProvider.unavailable("Codex", "Codex CLI timed out") }
+    RawUsageProvider.unavailable("Codex", "Codex usage request failed — check login")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Antigravity (`agy -p /usage --output-format json`)
+// ---------------------------------------------------------------------------
+
+/// One quota bucket, or `.None` when it is not a window this panel shows.
+priv fn au_agy_bucket(group: str, b: SVal, now: i64) -> Option<RawUsageWindow> needs { win32.Kernel32Time } {
+    let period = b.str_field("window")?
+    if period != "5h" && period != "weekly" { return .None }
+    let remaining = au_field_num(b, "remaining_fraction")?
+    if remaining < 0.0 || remaining > 1.0 { return .None }
+    let reset: Option<i64> = .None
+    let raw = b.str_field("reset_time") ?? ""
+    if !raw.is_empty() {
+        let ts = au_iso_epoch(raw)?
+        if ts <= now { return .None }
+        reset = .Some(ts)
+    }
+    let used = std.f64.clamp((1.0 - remaining) * 100.0, 0.0, 100.0)
+    .Some(RawUsageWindow { name: "$group ($period)", used_exact: used, reset_epoch: reset, exhausted: used >= 100.0 })
+}
+
+pub fn parse_antigravity_usage(result: SVal, now: i64) -> Option<RawUsageProvider> needs { win32.Kernel32Time } {
+    if (result.str_field("status") ?? "") != "SUCCESS" { return .None }
+    let command = au_obj(result, "command")?
+    if (command.str_field("name") ?? "") != "usage" { return .None }
+    let data = command.get("data")?
+    let windows: Vec<RawUsageWindow> = []
+    for g in au_list(data, "groups")? {
+        let name = au_filled(g, "name")?
+        for ch in name.chars() {
+            let cp = ch.to_u64()
+            if cp < 32 || (cp >= 127 && cp <= 159) { return .None }
+        }
+        for b in au_list(g, "buckets")? {
+            if !au_is_obj(b) { return .None }
+            if au_agy_bucket(name, b, now) is .Some(w) { windows.push(w) }
+        }
+    }
+    if windows.is_empty() { .None } else { .Some(RawUsageProvider.known("Antigravity", windows)) }
+}
+
+priv fn au_release_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_digit(b) && (b < 'a' || b > 'f') { return false }
+    }
+    true
+}
+
+/// PATH, the vendor's folder, then the release T3 Code manages.
+priv fn au_agy_executable(home: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if au_find_on_path("agy") is .Some(exe) { return .Some(exe) }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+        let candidate = "$local\\agy\\bin\\agy.exe"
+        if au_is_file(candidate) { return .Some(candidate) }
+    }
+    let machine = std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? ""
+    let arch = if std.text.eq_ignore_ascii_case(machine, "ARM64") { "arm64" } else { "x64" }
+    let roots: Vec<str> = []
+    if std.sys.Env.var_non_empty("T3CODE_HOME") is .Some(root) { roots.push(root) }
+    if home is .Some(base) { roots.push("$base\\.t3") }
+    for root in roots {
+        let managed = "$root\\tools\\antigravity-acp\\win32-$arch"
+        let raw = std.sys.Fs.read_text("$managed\\active.json") catch { _ => "" }
+        let .Some(doc) = sval_parse_str(raw) else { continue }
+        let id = doc.str_field("releaseId") ?? ""
+        if !au_release_id(id) { continue }
+        let candidate = "$managed\\versions\\$id\\agy.exe"
+        if au_is_file(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Drops variables that would point the CLI at another agent's Antigravity profile.
+priv fn au_agy_env(source: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let app_data = ""
+    let gemini = ""
+    for p in source {
+        if std.text.eq_ignore_ascii_case(p.0, "ANTIGRAVITY_APP_DATA_DIR") { app_data = p.1.clone() }
+        if std.text.eq_ignore_ascii_case(p.0, "GEMINI_HOME") { gemini = p.1.clone() }
+    }
+    let drop_gemini = false
+    if !gemini.is_empty() {
+        let parent = if app_data.is_empty() { "" } else { au_win_parent(app_data) }
+        let acp_parent = !parent.is_empty() && au_win_norm(parent) == au_win_norm(gemini)
+        drop_gemini = acp_parent || (au_is_dir(au_win_join(gemini, "antigravity-acp")) && !au_is_dir(au_win_join(gemini, "antigravity-cli")))
+    }
+    let out: Vec<(str, str)> = []
+    for p in source {
+        // Windows keeps per-drive folders under names like "=C:", which cannot be passed on.
+        if p.0.is_empty() || p.0.starts_with("=") { continue }
+        let key = std.text.ascii_upper_str(p.0)
+        if key.starts_with("ANTIGRAVITY_") || key.starts_with("AGY_ACP_") { continue }
+        if key == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" || key == "AGY_CLI_DISABLE_AUTO_UPDATE" { continue }
+        if key == "GEMINI_HOME" && drop_gemini { continue }
+        out.push((p.0.clone(), p.1.clone()))
+    }
+    out
+}
+
+/// True for a plain `major.minor.patch` of at least 1.5.14.
+priv fn au_agy_supported(raw: str) -> bool {
+    let parts = std.text.split(std.text.trim(raw), ".")
+    if parts.len() != 3 { return false }
+    let nums: Vec<u64> = []
+    for part in parts {
+        let .Some(n) = au_digits(part, 0, part.len()) else { return false }
+        nums.push(n)
+    }
+    if nums[0] != 1 { return nums[0] > 1 }
+    if nums[1] != 5 { return nums[1] > 5 }
+    nums[2] >= 14
+}
+
+priv fn au_file_signature(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return "" }
+    "$path|${st.len}|${st.modified.ns}"
+}
+
+/// The Rust app also drops SSH_* variables when the login sits in Windows Credential Manager.
+/// `win32` has no credential reader yet, so that step is left out.
+pub fn PaceTracker.antigravity_usage(mut t: PaceTracker, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.Kernel32Time } {
+    let .Some(exe) = au_agy_executable(home) else { return RawUsageProvider.not_installed("Antigravity", "agy") }
+    let entries: Vec<str> = ["AGY_CLI_DISABLE_AUTO_UPDATE=true"]
+    for p in au_agy_env(std.sys.Env.vars()) { entries.push("${p.0}=${p.1}") }
+    let slow = RawUsageProvider.unavailable("Antigravity", "Antigravity CLI timed out")
+
+    let signature = au_file_signature(exe)
+    if signature.is_empty() || signature != t.agy_verified {
+        let probe = au_command(exe, ["--version"])
+        probe.env = .Some(entries.clone())
+        let .Some(got) = au_run(probe, 15 * AU_SECOND_NS, []) else { return slow }
+        if got.code != 0 || !au_agy_supported(std.text.from_utf8_lossy(got.stdout.view_of())) {
+            return RawUsageProvider.issue("Antigravity", "update", "Antigravity CLI 1.5.14 or newer is required")
+        }
+        t.agy_verified = signature
+    }
+
+    let cmd = au_command(exe, [
+        "--settings",
+        r#"{"disableSlashCommands":false}"#,
+        "--log-file",
+        "NUL",
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+    ])
+    cmd.env = .Some(entries)
+    let .Some(run) = au_run(cmd, 60 * AU_SECOND_NS, ["Authentication required", "Please sign in"]) else { return slow }
+    if run.flagged { return RawUsageProvider.sign_in("Antigravity", "Not signed in — run `agy` to sign in") }
+    if run.code != 0 { return RawUsageProvider.unavailable("Antigravity", "agy /usage failed — check sign-in") }
+    let invalid = RawUsageProvider.unavailable("Antigravity", "agy /usage returned invalid quota data")
+    let .Some(doc) = sval_parse(run.stdout.view_of()) else { return invalid }
+    parse_antigravity_usage(doc, now) ?? invalid
+}
+
+// ---------------------------------------------------------------------------
+// 4. OpenCode Go (read-only SQLite credential, then direct HTTPS)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct AuOpenCodeLogin {
+    token: str
+    org_id: Option<str> = .None
+    origin: str
+}
+
+@derive(Eq)
+priv enum AuOpenCodeCred {
+    Ready(AuOpenCodeLogin)
+    Expired
+    Invalid
+}
+
+/// `https://host` of the stored server. Anything but plain HTTPS on port 443 is refused.
+priv fn au_opencode_origin(server: Option<str>) -> Option<str> {
+    let raw = std.text.trim(server ?? "")
+    if raw.is_empty() { return .Some(AU_OPENCODE_ORIGIN) }
+    if !raw.starts_with("https://") { return .None }
+    let end: u64 = 8
+    while end < raw.len() && raw.byte(end) != '/' && raw.byte(end) != '?' && raw.byte(end) != '#' { end += 1 }
+    let host = raw[8..end].clone()
+    if host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
+    if host.is_empty() { return .None }
+    // This also rejects user names, other ports, backslashes and control characters.
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' { return .None }
+    }
+    .Some("https://$host")
+}
+
+priv fn au_opencode_login(v: SVal, now: i64) -> AuOpenCodeCred {
+    if !au_is_obj(v) { return AuOpenCodeCred.Invalid }
+    let raw: Option<str> = .None
+    if v.str_field("type") is .Some(kind) {
+        if kind == "oauth" {
+            if au_field_num(v, "expires") is .Some(ms) && ms <= now.to_f64() * 1000.0 { return AuOpenCodeCred.Expired }
+            raw = au_token(v, "access")
+        } else if kind == "key" || kind == "api" {
+            raw = au_token(v, "key")
+        }
+    } else {
+        raw = au_token(v, if v.str_field("access").is_some() { "access" } else { "key" })
+    }
+    let .Some(token) = raw else { return AuOpenCodeCred.Invalid }
+    let meta = au_obj(v, "metadata") ?? SVal.Null
+    let .Some(origin) = au_opencode_origin(meta.str_field("server")) else { return AuOpenCodeCred.Invalid }
+    AuOpenCodeCred.Ready(AuOpenCodeLogin { token: token, org_id: au_token(meta, "orgID"), origin: origin })
+}
+
+/// ISO text, seconds or milliseconds.
+priv fn au_opencode_reset(v: SVal) -> Option<i64> needs { win32.Kernel32Time } {
+    if v is .Str(s) { return au_iso_epoch(s) }
+    let n = au_num(v)?
+    if n <= 0.0 { return .None }
+    .Some(std.f64.round(if n > 100000000000.0 { n / 1000.0 } else { n }).to_i64())
+}
+
+pub fn parse_opencode_usage(result: SVal, now: i64) -> Option<RawUsageProvider> needs { win32.Kernel32Time } {
+    let usage = au_obj(result, "usage")?
+    let specs: [(str, str); 3] = [("rolling", "5h"), ("weekly", "weekly"), ("monthly", "monthly")]
+    let windows: Vec<RawUsageWindow> = []
+    for spec in specs {
+        let meter = au_obj(usage, spec.0)?
+        let used = au_field_num(meter, "percent")?
+        if !au_percent_ok(used) { return .None }
+        let limited = false
+        if meter.get("status").is_some() {
+            let status = meter.str_field("status")?
+            limited = status == "rate-limited"
+        } else {
+            limited = meter.bool_field("limited")?
+        }
+        let raw = meter.get("resetsAt")?
+        let ts = au_opencode_reset(raw)?
+        windows.push(RawUsageWindow {
+            name: spec.1.clone(),
+            used_exact: used,
+            reset_epoch: if ts > now { .Some(ts) } else { .None },
+            exhausted: limited || used >= 100.0,
+        })
+    }
+    .Some(RawUsageProvider.known("OpenCode Go", windows))
+}
+
+priv fn au_opencode_db(xdg: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg is .Some(root) && !root.is_empty() { return .Some("$root\\opencode\\opencode.db") }
+    let .Some(base) = home.clone() else { return .None }
+    .Some("$base\\.local\\share\\opencode\\opencode.db")
+}
+
+priv enum AuOpenCodeRow {
+    Found(SVal)
+    Missing
+    Failed
+}
+
+priv fn au_opencode_row(mut db: bsqlite.Database) -> AuOpenCodeRow needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential'")?
+    if table.is_empty() { return AuOpenCodeRow.Missing }
+    let rows = db.query("SELECT value FROM credential WHERE integration_id = 'opencode' AND active = 1 ORDER BY time_updated DESC LIMIT 1")?
+    if rows.is_empty() { return AuOpenCodeRow.Missing }
+    let .Some(cell) = rows.cell(0, 0) else { return AuOpenCodeRow.Failed }
+    let .Some(text) = cell.as_str() else { return AuOpenCodeRow.Failed }
+    if text.len() > 65536 { return AuOpenCodeRow.Failed }
+    let .Some(v) = sval_parse_str(text) else { return AuOpenCodeRow.Failed }
+    AuOpenCodeRow.Found(v)
+}
+
+priv fn au_opencode_read(path: str) -> AuOpenCodeRow needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) catch { _ => return AuOpenCodeRow.Failed }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(1000))
+    au_opencode_row(mut db) catch { _ => AuOpenCodeRow.Failed }
+}
+
+priv fn au_opencode_response(resp: Option<Response>, now: i64) -> RawUsageProvider needs { win32.Kernel32Time } {
+    let failed = RawUsageProvider.unavailable("OpenCode Go", "OpenCode usage request failed")
+    let .Some(r) = resp.clone() else { return failed }
+    if r.status == 200 {
+        let invalid = RawUsageProvider.unavailable("OpenCode Go", "OpenCode returned invalid usage data")
+        let .Some(doc) = sval_parse_str(r.body) else { return invalid }
+        return parse_opencode_usage(doc, now) ?? invalid
+    }
+    if r.status == 401 { return RawUsageProvider.sign_in("OpenCode Go", "Login expired — run `opencode auth login`") }
+    if r.status == 403 { return RawUsageProvider.issue("OpenCode Go", "no plan", "No active OpenCode Go subscription") }
+    if au_limited(r.status) { return RawUsageProvider.unavailable("OpenCode Go", "OpenCode API rate limited — retry later") }
+    failed
+}
+
+pub fn opencode_usage(home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let missing = RawUsageProvider.sign_in("OpenCode Go", "Not signed in — run `opencode auth login`")
+    let path = au_opencode_db(std.sys.Env.var("XDG_DATA_HOME"), home) ?? ""
+    if path.is_empty() || !au_is_file(path) {
+        let own = if home is .Some(base) { "$base\\.opencode\\bin\\opencode.exe" } else { "" }
+        let installed = au_find_on_path("opencode").is_some() || (!own.is_empty() && au_is_file(own))
+        return if installed { missing } else { RawUsageProvider.not_installed("OpenCode Go", "opencode") }
+    }
+    let stored = SVal.Null
+    match au_opencode_read(path) {
+        .Found(v) => { stored = v.clone() }
+        .Missing => return missing
+        .Failed => return RawUsageProvider.unavailable("OpenCode Go", "OpenCode credentials could not be read")
+    }
+    match au_opencode_login(stored, now) {
+        .Expired => RawUsageProvider.sign_in("OpenCode Go", "Login expired — run `opencode auth login`")
+        .Invalid => missing
+        .Ready(login) => {
+            let headers: Vec<(str, str)> = [("Authorization", "Bearer ${login.token}")]
+            if login.org_id is .Some(org) { headers.push(("x-opencode-org-id", org.clone())) }
+            au_opencode_response(au_http("GET", "${login.origin}/zen/go/v1/usage", headers, ""), now)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Devin (pinned HTTPS POST)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct AuDevinLogin {
+    api_key: str
+    server_url: Option<str> = .None
+}
+
+/// A basic or literal TOML string. Text after the closing quote is ignored.
+priv fn au_toml_string(v: str) -> Option<str> {
+    if v.starts_with("'") {
+        for i in 1..v.len() {
+            if v.byte(i) == 39 { return .Some(v[1..i].clone()) }
+        }
+        return .None
+    }
+    if !v.starts_with("\"") { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < v.len() {
+        let b = v.byte(i)
+        i += 1
+        if b == 34 { return .Some(out.to_str() catch { _ => return .None }) }
+        if b != 92 {
+            out.push_byte(b)
+            continue
+        }
+        if i >= v.len() { return .None }
+        let e = v.byte(i)
+        i += 1
+        if e == 92 || e == 34 { out.push_byte(e) }
+        else if e == 'n' { out.push_byte(10) }
+        else if e == 'r' { out.push_byte(13) }
+        else if e == 't' { out.push_byte(9) }
+        else { return .None }
+    }
+    .None
+}
+
+/// Reads the two top-level keys this panel needs. Later sections are ignored.
+priv fn au_devin_toml(raw: str) -> Option<AuDevinLogin> {
+    let api_key = ""
+    let server: Option<str> = .None
+    for full in std.text.lines(raw) {
+        let line = std.text.trim(full)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") { break }
+        let at = line.find("=") catch { _ => continue }
+        let key = std.text.trim(line[0..at].clone())
+        if key != "windsurf_api_key" && key != "api_server_url" { continue }
+        let value = au_toml_string(std.text.trim(line[at + 1..line.len()].clone()))?
+        if key == "windsurf_api_key" { api_key = std.text.trim(value) } else { server = .Some(value) }
+    }
+    if api_key.is_empty() { .None } else { .Some(AuDevinLogin { api_key: api_key, server_url: server }) }
+}
+
+/// Unix seconds, with 0 for "no reset". `.None` when the value is malformed.
+priv fn au_devin_reset(v: SVal) -> Option<i64> {
+    if v is .Str(s) {
+        if s.len() > 12 { return .None }
+        let n = au_digits(s, 0, s.len())?
+        return .Some(n.to_i64())
+    }
+    let n = au_num(v)?
+    if n < 0.0 { .None } else { .Some(std.f64.round(n).to_i64()) }
+}
+
+/// A flag that may be missing. `.None` when it is present but not a boolean.
+priv fn au_flag(v: SVal, key: str) -> Option<bool> {
+    if v.get(key).is_none() { .Some(false) } else { v.bool_field(key) }
+}
+
+pub fn parse_devin_usage(result: SVal, now: i64) -> Option<RawUsageProvider> {
+    let user = result.get("userStatus")?
+    let plan = au_obj(user, "planStatus")?
+    let info = au_present(plan, "planInfo") ?? SVal.Obj([])
+    if !au_is_obj(info) { return .None }
+    let hidden: [bool; 2] = [au_flag(info, "hideDailyQuota")?, au_flag(info, "hideWeeklyQuota")?]
+    let billing = ""
+    if au_present(info, "billingStrategy").is_some() { billing = info.str_field("billingStrategy")? }
+    let quota = billing == "BILLING_STRATEGY_QUOTA"
+
+    let labels: [str; 2] = ["daily", "weekly"]
+    let windows: Vec<RawUsageWindow> = []
+    for i in 0..2u64 {
+        if hidden[i] { continue }
+        let label = labels[i]
+        let pct = au_present(plan, "${label}QuotaRemainingPercent")
+        let at = au_present(plan, "${label}QuotaResetAtUnix")
+        if pct.is_none() && at.is_none() { continue }
+        let reset: i64 = 0
+        if at is .Some(v) { reset = au_devin_reset(v)? }
+        if reset != 0 && reset <= now { return .None }
+        let remaining: f64 = 0.0
+        if pct is .Some(v) {
+            remaining = au_num(v)?
+        } else if !quota || reset == 0 {
+            // Proto3 JSON omits zero values, so only a quota plan with a reset means 0% left.
+            return .None
+        }
+        if !au_percent_ok(remaining) { return .None }
+        let used = 100.0 - remaining
+        windows.push(RawUsageWindow {
+            name: label.clone(),
+            used_exact: used,
+            reset_epoch: if reset != 0 { .Some(reset) } else { .None },
+            exhausted: used >= 100.0,
+        })
+    }
+    if !windows.is_empty() { return .Some(RawUsageProvider.known("Devin", windows)) }
+    if billing.is_empty() || quota { return .None }
+    .Some(RawUsageProvider.issue("Devin", "no plan", "Devin plan has no percentage quota"))
+}
+
+priv fn au_devin_file(home: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var_non_empty("APPDATA") is .Some(root) { candidates.push("$root\\devin\\credentials.toml") }
+    if home is .Some(base) {
+        candidates.push("$base\\AppData\\Roaming\\devin\\credentials.toml")
+        candidates.push("$base\\.config\\devin\\credentials.toml")
+    }
+    for path in candidates {
+        if au_is_file(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn au_devin_response(resp: Result<SVal, Error>, now: i64) -> RawUsageProvider {
+    match resp {
+        .Ok(v) => {
+            let user = v.get("userStatus") ?? SVal.Null
+            if user.get("planStatus") is .Some(plan) && plan.is_null() {
+                return RawUsageProvider.issue("Devin", "no plan", "No active Devin plan")
+            }
+            parse_devin_usage(v, now) ?? RawUsageProvider.unavailable("Devin", "Devin status format changed")
+        }
+        .Err(e) => match e {
+            .Reauth => RawUsageProvider.sign_in("Devin", "Login expired — run `devin auth login`")
+            .Throttle(_) => RawUsageProvider.unavailable("Devin", "Devin API rate limited — retry later")
+            _ => RawUsageProvider.unavailable("Devin", "Devin status request failed")
+        }
+    }
+}
+
+pub fn devin_usage(home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, std.sys.Clock, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let .Some(path) = au_devin_file(home) else {
+        if au_find_on_path("devin").is_some() { return RawUsageProvider.sign_in("Devin", "Not signed in — run `devin auth login`") }
+        return RawUsageProvider.not_installed("Devin", "devin")
+    }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return RawUsageProvider.unavailable("Devin", "Devin credentials could not be read") }
+    let .Some(login) = au_devin_toml(raw) else {
+        return RawUsageProvider.sign_in("Devin", "Missing API key — run `devin auth login`")
+    }
+    if login.server_url is .Some(url) {
+        let end = url.len()
+        while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+        if url[0..end] != AU_DEVIN_ORIGIN { return RawUsageProvider.unavailable("Devin", "Custom Devin API server URL is not supported") }
+    }
+    let body = SVal.Obj([("metadata", SVal.Obj([
+        ("api_key", SVal.Str(login.api_key.clone())),
+        ("ide_name", SVal.Str("chisel")),
+        ("ide_version", SVal.Str("1.0.0")),
+        ("extension_name", SVal.Str("chisel")),
+        ("extension_version", SVal.Str("1.0.0")),
+    ]))])
+    au_devin_response(post_json(AU_DEVIN_URL, sval_encode(body)), now)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Grok Build (direct HTTPS with the CLI's stored session)
+// ---------------------------------------------------------------------------
+
+/// Seconds or milliseconds, as a number or digits.
+priv fn au_grok_epoch(v: SVal, key: str) -> Option<i64> {
+    let raw = au_present(v, key)?
+    let ts: i64 = 0
+    if raw is .Str(s) {
+        let text = std.text.trim(s)
+        if text.len() > 16 { return .None }
+        let n = au_digits(text, 0, text.len())?
+        ts = n.to_i64()
+    } else {
+        ts = std.f64.round(au_num(raw)?).to_i64()
+    }
+    if ts <= 0 { return .None }
+    .Some(if ts >= 100000000000 { ts / 1000 } else { ts })
+}
+
+pub fn parse_grok_usage(current: SVal, plan_info: Option<SVal>, now: i64) -> Option<RawUsageProvider> {
+    if !au_is_obj(current) { return .None }
+    let .Some(usage) = au_obj(current, "planUsage") else {
+        return .Some(RawUsageProvider.issue("Grok Build", "no plan", "No personal Grok Build usage limit data"))
+    }
+    let used: f64 = 0.0
+    if au_field_num(usage, "totalPercentUsed") is .Some(pct) {
+        used = pct
+    } else {
+        let spend = au_field_num(usage, "includedSpend")?
+        let limit = au_field_num(usage, "limit")?
+        if limit <= 0.0 { return .None }
+        used = spend / limit * 100.0
+    }
+    if !au_percent_ok(used) { return .None }
+    let plan = au_obj(plan_info ?? SVal.Null, "planInfo") ?? SVal.Null
+    let monthly = (plan.str_field("includedUsagePeriod") ?? "") == "INCLUDED_USAGE_PERIOD_MONTHLY"
+    let reset = if monthly { au_grok_epoch(current, "billingCycleEnd") } else { au_grok_epoch(plan, "includedUsageResetsAt") }
+    if reset.is_none() {
+        reset = if monthly { au_grok_epoch(plan, "billingCycleEnd") } else { au_grok_epoch(current, "billingCycleEnd") }
+    }
+    let ts = reset ?? 0
+    let window = RawUsageWindow {
+        name: if monthly { "monthly" } else { "weekly" },
+        used_exact: used,
+        reset_epoch: if ts > now { .Some(ts) } else { .None },
+        exhausted: used >= 100.0,
+    }
+    .Some(RawUsageProvider.known("Grok Build", [window]))
+}
+
+pub fn grok_usage(home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let missing = RawUsageProvider.sign_in("Grok Build", "Not signed in — run `grok login`")
+    let expired = RawUsageProvider.sign_in("Grok Build", "Login expired — run `grok login`")
+    let invalid = RawUsageProvider.unavailable("Grok Build", "Grok Build returned invalid data")
+    let root = if home is .Some(base) { "$base\\.grok" } else { "" }
+    if root.is_empty() || !au_is_file("$root\\auth.json") {
+        let installed = au_find_on_path("grok").is_some() || (!root.is_empty() && au_is_file("$root\\bin\\grok.exe"))
+        return if installed { missing } else { RawUsageProvider.not_installed("Grok Build", "grok") }
+    }
+    let raw = std.sys.Fs.read_text("$root\\auth.json") catch {
+        _ => return RawUsageProvider.unavailable("Grok Build", "Grok Build credentials could not be read")
+    }
+    let .Some(doc) = sval_parse_str(raw) else {
+        return RawUsageProvider.sign_in("Grok Build", "Stored login unreadable — run `grok login`")
+    }
+    let .Some(session) = au_obj(doc, "cursor::session") else { return missing }
+    let .Some(token) = au_token(session, "key") else { return missing }
+    if au_iso_epoch(session.str_field("expires_at") ?? "") is .Some(ends) && ends <= now { return expired }
+
+    let headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer $token"),
+        ("Connect-Protocol-Version", "1"),
+        ("User-Agent", AU_GROK_AGENT),
+    ]
+    let .Some(usage) = au_http("POST", AU_GROK_USAGE_URL, headers, "{}") else {
+        return RawUsageProvider.unavailable("Grok Build", "Grok Build usage request failed")
+    }
+    if au_denied(usage.status) { return expired }
+    if au_limited(usage.status) { return RawUsageProvider.unavailable("Grok Build", "Grok Build API rate limited — retry later") }
+    if usage.status != 200 { return RawUsageProvider.unavailable("Grok Build", "Grok Build usage request failed") }
+    let .Some(current) = sval_parse_str(usage.body) else { return invalid }
+
+    // The plan only names the period and its reset, so it may fail without losing the usage.
+    let plan: Option<SVal> = .None
+    if au_http("POST", AU_GROK_PLAN_URL, headers, "{}") is .Some(r) {
+        if au_denied(r.status) { return expired }
+        if r.status == 200 { plan = sval_parse_str(r.body) }
+    }
+    parse_grok_usage(current, plan, now) ?? invalid
+}
+
+// ---------------------------------------------------------------------------
+// All providers
+// ---------------------------------------------------------------------------
+
+/// Checks every provider and returns display rows. This blocks on network and child processes
+/// for up to a few minutes in the worst case, so call it from a worker.
+pub fn query_ai_usage(mut pace: PaceTracker, today: BarClock) -> Vec<AiProvider> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let home = au_home()
+    let raw: Vec<RawUsageProvider> = []
+    raw.push(claude_usage(home, au_now()))
+    raw.push(codex_usage(au_now()))
+    raw.push(pace.antigravity_usage(home, au_now()))
+    raw.push(opencode_usage(home, au_now()))
+    raw.push(devin_usage(home, au_now()))
+    raw.push(grok_usage(home, au_now()))
+    pace.apply_and_record(raw, au_now(), today)
+}
+
+// ---------------------------------------------------------------------------
+// Tests. All logins, tokens and accounts below are made up.
+// ---------------------------------------------------------------------------
+
+priv fn aut_json(text: str) -> SVal {
+    sval_parse_str(text) ?? SVal.Null
+}
+
+priv fn aut_parse(text: str) -> Option<Vec<AiProvider>> {
+    let raw = std.bytes.of_str(text)
+    parse_ai_usage(raw.view_of(), BarClock { hour: 14, minute: 38, day: 16, month: 12, year: 2026 })
+}
+
+priv fn aut_rows(text: str) -> Vec<AiProvider> {
+    aut_parse(text) ?? []
+}
+
+priv fn aut_window(name: str, used: u32, remaining: Option<u64>) -> AiWindow {
+    AiWindow { name: name.clone(), used: used, remaining_seconds: remaining }
+}
+
+priv fn aut_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.000001
+}
+
+priv fn aut_has(vars: Vec<(str, str)>, key: str) -> bool {
+    for p in vars {
+        if p.0 == key { return true }
+    }
+    false
+}
+
+priv fn aut_reason(p: RawUsageProvider) -> str {
+    p.reason.clone() ?? ""
+}
+
+test "ai usage known and stale rows feed the bars" {
+    let rows = aut_rows(r#"[
+        {"provider":"codex","status":"known","windows":[
+        {"window":"5h","status":"KNOWN","used_percent":42.5,"reset_local":"2026-12-16T16:30:00+01:00"},
+        {"window":"7d","status":"stale","used_percent":79,"reset_local":"2026-12-18T09:00:00+01:00"},
+        {"status":"unknown","used_percent":100}]},
+        {"provider":"claude","status":"Stale","windows":[
+        {"status":"ok","used_percent":94},{"status":null,"used_percent":0},{"used_percent":55},
+        {"used_percent":"NaN"},{"used_percent":"inf"}]},
+        {"provider":"devin","status":"unknown","windows":[{"used_percent":99}]}]"#)
+    assert rows.len() == 3
+    let w = rows[0].windows.clone()
+    assert w.len() == 2
+    assert w[0].used == 43 && w[0].reset_local == "16:30"
+    assert w[1].used == 79 && w[1].reset_local == "Dec 18 09:00"
+    assert rows[1].windows.len() == 3
+    assert rows[2].windows.is_empty()
+    assert AiUsage { providers: rows.clone() }.active().len() == 2
+    assert ai_tier(rows[1].windows[0].used) == 2
+}
+
+test "ai usage keeps short and invalid resets as they are" {
+    let values: [str; 4] = ["16:30", "Fri 09:00", "2026-02-31T12:30:00Z", "2026-12-16T25:30:00Z"]
+    for value in values { assert au_reset_label(value, BarClock {}) == value }
+}
+
+test "ai usage handles partial and error rows" {
+    let rows = aut_rows(r#"[null,{"provider":"claude","status":"ok","windows":[{"used_percent":"42.5","pace":null,"remaining_seconds":5400},{"used_percent":null},{"status":"error","used_percent":99}]},{"provider":"codex","windows":[{"used_percent":55}]},{"provider":"devin","status":"unconfigured","windows":[{"used_percent":100}]},{"provider":"unknown","windows":null}]"#)
+    assert rows.len() == 4
+    assert AiUsage { providers: rows.clone() }.active().len() == 2
+    assert rows[0].windows.len() == 1
+    assert rows[0].windows[0].reset(0) == "Resets in 1h 30m"
+    assert rows[2].status == "unconfigured"
+    assert rows[3].windows.is_empty()
+}
+
+test "ai usage bounds percentages and ignores unknown providers" {
+    let rows = aut_rows(r#"[{"provider":"unknown","windows":[{"used_percent":47}]},
+        {"provider":"other","windows":[{"used_percent":23}]},
+        {"provider":"antigravity","windows":[{"model":"gemini-3-pro","used_percent":"102.5%"}]}]"#)
+    assert AiUsage { providers: rows.clone() }.active().len() == 1
+    let w = rows[0].windows[0].clone()
+    assert w.name == "Gemini 3 Pro"
+    assert w.used == 100 && w.percent(true) == 0
+}
+
+test "ai usage rejects malformed documents" {
+    assert aut_parse("[]") == .Some([])
+    assert aut_parse("{}").is_none()
+    assert aut_parse("[invalid").is_none()
+    assert AiUsage {}.active().is_empty()
+}
+
+test "ai usage fixture order and tiers" {
+    let u = AiUsage.fixture()
+    let names: Vec<str> = []
+    for p in u.active() { names.push(p.name.clone()) }
+    assert names == ["Codex", "Antigravity", "OpenCode Go", "Devin"]
+    assert u.providers.len() == 5 && u.providers[4].name == "Claude"
+    assert ai_tier(0) == 0 && ai_tier(59) == 0
+    assert ai_tier(60) == 1 && ai_tier(84) == 1
+    assert ai_tier(85) == 2 && ai_tier(100) == 2
+}
+
+test "ai usage window names and aliases" {
+    let pairs: Vec<(str, str)> = [
+        ("10080 min", "Weekly"),
+        ("session", "5h Session"),
+        ("weekly all models", "Weekly (All)"),
+        ("weekly Fable", "Weekly (Fable)"),
+        ("300m", "5h Session"),
+        ("5h", "5h Session"),
+        ("5h_window", "5h Session"),
+        ("1440m", "Daily"),
+        ("24h", "Daily"),
+        ("daily", "Daily"),
+        ("10080m", "Weekly"),
+        ("7d", "Weekly"),
+        ("weekly", "Weekly"),
+        ("monthly", "Monthly"),
+        ("30d", "Monthly"),
+        ("cycle", "Monthly"),
+        ("Claude Sonnet / Opus", "Claude Sonnet / Opus"),
+    ]
+    for p in pairs { assert au_window_name(p.0) == p.1 }
+}
+
+test "ai usage percentages and reset text" {
+    let w = AiUsage.fixture().providers[1].windows.clone()
+    assert w[0].percent(false) == 28 && w[0].percent(true) == 72
+    assert w[1].used == 6
+    assert w[2].percent(true) == 0
+    assert w[2].reset(0) == "Resets in 5d 23h · Dec 22 00:53"
+    assert w[1].reset(60) == "Resets in 43m · 01:49"
+    assert au_countdown(6660) == "1h 51m"
+    assert au_countdown(2640) == "44m"
+    assert au_countdown(59) == "<1m"
+    assert au_countdown(0) == "0m"
+    assert aut_window("Weekly", 0, .None).reset(0) == "Not started"
+    assert aut_window("Weekly", 1, .None).reset(0) == "Reset unavailable"
+    assert AiWindow { reset_local: "09:00" }.reset(0) == "Resets 09:00"
+}
+
+test "ai usage picks the longest window and orders rings" {
+    let u = AiUsage.fixture()
+    // Codex: 5h Session, Weekly.
+    assert u.providers[0].longest_window_index() == .Some(1)
+    assert u.providers[0].selected_window_index(.None) == .Some(1)
+    assert u.providers[0].selected_window_index(.Some("5h session")) == .Some(0)
+    assert u.providers[0].selected_window_index(.Some("missing")) == .Some(1)
+    assert u.providers[0].concentric_order() == [1, 0]
+    // Antigravity windows have no named length, so the remaining time ranks them.
+    assert u.providers[1].longest_window_index() == .Some(2)
+    assert u.providers[1].concentric_order() == [2, 0, 1]
+    assert u.providers[2].concentric_order() == [1, 0]
+    assert u.providers[3].concentric_order() == [0]
+    assert AiProvider {}.longest_window_index().is_none()
+    let grok = aut_rows(r#"[{"provider":"grok-build","status":"known","windows":[{"window":"weekly","used_percent":45.135,"remaining_seconds":114975,"reset_local":"2026-12-18T17:44:40+01:00"}]}]"#)
+    assert grok[0].name == "Grok Build"
+    assert grok[0].windows[0].name == "Weekly" && grok[0].windows[0].used == 45
+}
+
+test "ai usage even pace follows window length and mode" {
+    let weekly = aut_window("Weekly", 78, .Some(223200))
+    assert weekly.even_pace_percent(0, true) == .Some(37)
+    assert weekly.even_pace_percent(0, false) == .Some(63)
+    let agy_weekly = aut_window("Gemini Models (weekly)", 72, .Some(46380))
+    assert agy_weekly.duration_seconds() == .Some(604800)
+    assert agy_weekly.even_pace_percent(0, true) == .Some(8)
+    assert agy_weekly.even_pace_percent(0, false) == .Some(92)
+    let agy_5h = aut_window("Gemini Models (5h)", 3, .Some(14940))
+    assert agy_5h.duration_seconds() == .Some(18000)
+    assert agy_5h.even_pace_percent(0, true) == .Some(83)
+    assert agy_5h.even_pace_percent(0, false) == .Some(17)
+    assert agy_5h.even_pace_percent(18000, true).is_none()
+    assert aut_window("5h Session", 0, .None).even_pace_percent(0, true).is_none()
+    assert aut_window("Model 90m", 0, .None).duration_seconds() == .Some(5400)
+    assert aut_window("Gemini 3 Pro", 0, .None).duration_seconds().is_none()
+}
+
+test "ai usage failed checks do not extend the sample lifetime" {
+    let u = AiUsage {}
+    let base: u64 = 5000000000
+    u.accept(aut_rows(r#"[{"provider":"claude","windows":[{"used_percent":0}]}]"#), base)
+    assert u.providers[0].windows[0].reset(0) == "Not started"
+    let times: [u64; 3] = [100, 899, 900]
+    for seconds in times {
+        let at = base + seconds * AU_SECOND_NS
+        u.accept(aut_rows(r#"[{"provider":"claude","status":"unknown"},{"provider":"codex","windows":[{"used_percent":42}]}]"#), at)
+        let found = u.providers.find { p => p.name == "Claude" }
+        let claude = found ?? AiProvider {}
+        assert claude.status == (if seconds < 900 { "stale" } else { "unknown" })
+        assert claude.windows.is_empty() == (seconds == 900)
+        assert u.elapsed("Claude", at) == seconds
+        assert u.elapsed("Codex", at) == 0
+    }
+}
+
+test "ai usage panel loads, refreshes and reports failures" {
+    let u = AiUsage {}
+    let clock = BarClock { hour: 9, minute: 5 }
+    assert !u.refresh() && u.start() && !u.start() && u.loading
+    u.apply(aut_rows(r#"[{"provider":"codex","windows":[{"used_percent":42}]}]"#), clock, 10)
+    assert !u.loading && !u.failed && u.updated == .Some("09:05")
+    assert !u.is_due(10) && u.is_due(10 + AI_USAGE_REFRESH_NS)
+    assert u.refresh() && !u.refresh()
+    // A row that is missing from a failed answer stays as a stale one.
+    u.apply([], BarClock { hour: 10 }, 20)
+    assert u.failed && u.updated == .Some("09:05")
+    assert u.providers.len() == 1 && u.providers[0].status == "stale"
+    assert u.stop() && u.providers.is_empty() && !u.stop()
+}
+
+test "ai usage reads ISO times with offsets" {
+    provide { win32.Kernel32Time } {
+        assert au_iso_epoch("2026-12-20T02:00:00Z") == .Some(1797732000)
+        assert au_iso_epoch(" 2026-12-20T03:00:00.250+01:00 ") == .Some(1797732000)
+        assert au_iso_epoch("2026-12-19T20:30:00-0530") == .Some(1797732000)
+        assert au_iso_epoch("2026-12-20T02:00:00").is_none()
+        assert au_iso_epoch("2026-12-20T02:00:00+25:00").is_none()
+        assert au_iso_epoch("2026-12-20T02:00:00+1").is_none()
+        assert au_iso_epoch("").is_none()
+        assert au_format_reset(0, BarClock {}) == ""
+        if time(1797732000, true) is .Some(t) {
+            let same = BarClock { day: t.day, month: t.month, year: t.year }
+            assert au_format_reset(1797732000, same) == "${pad2(t.hour)}:${pad2(t.minute)}"
+            assert au_format_reset(1797732000, BarClock {}).starts_with("Dec ")
+        }
+    }
+}
+
+test "ai usage claude api windows" {
+    provide { win32.Kernel32Time } {
+        let now: i64 = 1798372800
+        let p = parse_claude_usage(aut_json(r#"{
+            "five_hour": null,
+            "seven_day": {"utilization": 5.0, "utilization_precise": 4.5, "resets_at": "2026-12-31T09:00:00+00:00"},
+            "limits": [
+                {"kind": "weekly_all", "group": "weekly", "percent": 5, "percent_precise": 4.5, "resets_at": "2026-12-31T09:00:00+00:00", "scope": null},
+                {"kind": "weekly_scoped", "group": "weekly", "percent": 0, "percent_precise": 0.0, "resets_at": "2026-12-31T09:00:00+00:00", "scope": {"model": {"display_name": "Fable"}, "surface": null}},
+                {"kind": "weekly_scoped", "group": "weekly", "percent": 15, "resets_at": "2026-12-31T09:00:00+00:00", "scope": {"model": null, "surface": "cowork"}}]}"#), now) ?? RawUsageProvider {}
+        assert p.name == "Claude" && p.status == "known" && p.windows.len() == 3
+        assert p.windows[0].name == "session" && p.windows[0].used_exact == 0.0
+        assert p.windows[0].reset_epoch.is_none()
+        assert p.windows[1].name == "weekly all models" && aut_close(p.windows[1].used_exact, 4.5)
+        assert p.windows[1].reset_epoch == .Some(1798707600)
+        assert p.windows[2].name == "weekly Fable" && p.windows[2].used_exact == 0.0
+
+        let older = parse_claude_usage(aut_json(r#"{"five_hour":{"utilization":100,"resets_at":"2026-12-31T09:00:00Z"},"seven_day_opus":{"utilization":7}}"#), now) ?? RawUsageProvider {}
+        assert older.windows.len() == 2 && older.windows[0].exhausted
+        assert older.windows[1].name == "weekly Opus"
+        assert parse_claude_usage(aut_json(r#"{"five_hour":{"utilization":101}}"#), now).is_none()
+        assert parse_claude_usage(aut_json(r#"{"five_hour":{"utilization":5,"resets_at":"2026-01-01T00:00:00Z"}}"#), now).is_none()
+        assert parse_claude_usage(aut_json("{}"), now).is_none()
+        assert au_claude_response(.Some(Response { status: 401 }), now).status == "sign in"
+        assert aut_reason(au_claude_response(.Some(Response { status: 429 }), now)).contains("rate limited")
+        assert au_claude_response(.None, now).status == "unavailable"
+    }
+}
+
+test "ai usage claude login diagnostic" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let home: Option<str> = .Some(r"C:\home")
+        let path = r"C:\home\.claude\.credentials.json"
+        assert au_claude_file(home) == .Some(path.clone())
+        std.sys.Fs.make_dir_all(r"C:\home\.claude")?
+        let missing = au_claude_diagnostic(home, 2000) ?? RawUsageProvider {}
+        assert missing.status == "sign in" && aut_reason(missing).contains("Not signed in")
+        std.sys.Fs.write(path, std.bytes.of_str(r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1000000}}"#))?
+        let expired = au_claude_diagnostic(home, 2000) ?? RawUsageProvider {}
+        assert expired.status == "sign in" && aut_reason(expired).contains("Login expired")
+        std.sys.Fs.write(path, std.bytes.of_str(r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":9000000}}"#))?
+        assert au_claude_diagnostic(home, 2000).is_none()
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", r"D:\claude")
+        assert au_claude_file(home) == .Some(r"D:\claude\.credentials.json")
+    }
+}
+
+test "ai usage codex limits fail closed" {
+    let now: i64 = 2000
+    let p = parse_codex_usage(aut_json(r#"{"accountId":"made-up","rateLimits":{
+        "primary":{"usedPercent":18.4,"windowDurationMins":300,"resetsAt":4000},
+        "secondary":{"usedPercent":73,"windowDurationMins":10080,"resetsAt":8000}}}"#), now) ?? RawUsageProvider {}
+    assert p.windows.len() == 2
+    assert p.windows[0].name == "300 min" && p.windows[1].name == "10080 min"
+    assert p.windows[1].reset_epoch == .Some(8000)
+    assert parse_codex_usage(aut_json(r#"{"rateLimits":{"primary":{"usedPercent":101,"windowDurationMins":300,"resetsAt":4000}}}"#), now).is_none()
+    assert parse_codex_usage(aut_json(r#"{"rateLimits":{"primary":{"usedPercent":1,"windowDurationMins":300,"resetsAt":1999}}}"#), now).is_none()
+    assert parse_codex_usage(aut_json(r#"{"rateLimits":{}}"#), now).is_none()
+    assert au_codex_auth_error(aut_json(r#"{"message":"Login required"}"#))
+    assert !au_codex_auth_error(aut_json(r#"{"message":"Server busy"}"#))
+}
+
+test "ai usage antigravity groups" {
+    provide { win32.Kernel32Time } {
+        let now: i64 = 1795345200
+        let p = parse_antigravity_usage(aut_json(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"window":"5h","remaining_fraction":0.875,"reset_time":"2026-11-22T12:00:00Z"},
+                {"window":"weekly","remaining_fraction":1.0},
+                {"window":"hourly","remaining_fraction":0.5}]},
+            {"name":"Gemini 4 Argon","buckets":[
+                {"window":"weekly","remaining_fraction":0.0,"reset_time":"2026-11-26T12:00:00Z"}]}]}}}"#), now) ?? RawUsageProvider {}
+        assert p.windows.len() == 3
+        assert p.windows[0].name == "Gemini Models (5h)" && aut_close(p.windows[0].used_exact, 12.5)
+        assert p.windows[1].reset_epoch.is_none()
+        assert p.windows[2].exhausted
+        assert parse_antigravity_usage(aut_json(r#"{"status":"SUCCESS","response":"100%"}"#), now).is_none()
+    }
+    assert au_agy_supported("1.5.14\n") && au_agy_supported("1.6.0") && au_agy_supported("2.0.0")
+    assert !au_agy_supported("1.5.13") && !au_agy_supported("1.4.99") && !au_agy_supported("1.5") && !au_agy_supported("1.5.14-rc")
+}
+
+test "ai usage antigravity environment is scrubbed" {
+    provide { std.sys.MemFs } {
+        let vars = au_agy_env([
+            ("PATH", r"C:\Windows"),
+            ("=C:", r"C:\work"),
+            ("ANTIGRAVITY_TOKEN", "made-up"),
+            ("agy_acp_port", "1234"),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+            ("ANTIGRAVITY_APP_DATA_DIR", r"C:\acp\app"),
+            ("GEMINI_HOME", r"C:\acp"),
+        ])
+        assert vars.len() == 1 && aut_has(vars, "PATH")
+        let own = au_agy_env([("GEMINI_HOME", r"C:\own")])
+        assert aut_has(own, "GEMINI_HOME")
+        std.sys.Fs.make_dir_all(r"C:\own\antigravity-acp")?
+        assert au_agy_env([("GEMINI_HOME", r"C:\own")]).is_empty()
+        std.sys.Fs.make_dir_all(r"C:\own\antigravity-cli")?
+        assert aut_has(au_agy_env([("GEMINI_HOME", r"C:\own")]), "GEMINI_HOME")
+    }
+}
+
+test "ai usage opencode windows and responses" {
+    provide { win32.Kernel32Time } {
+        let now: i64 = 1797732000
+        let body = r#"{"usage":{
+            "rolling":{"status":"ok","percent":4,"resetsAt":"2026-12-20T03:23:20.000Z"},
+            "weekly":{"status":"ok","percent":63,"resetsAt":1797818400000},
+            "monthly":{"status":"rate-limited","percent":92,"resetsAt":"2027-01-06T02:23:50.000Z"}}}"#
+        let p = parse_opencode_usage(aut_json(body), now) ?? RawUsageProvider {}
+        assert p.windows.len() == 3
+        assert p.windows[0].name == "5h" && p.windows[0].used_exact == 4.0 && !p.windows[0].exhausted
+        assert p.windows[0].reset_epoch == .Some(1797737000)
+        assert p.windows[1].name == "weekly" && p.windows[1].reset_epoch == .Some(1797818400)
+        assert p.windows[2].name == "monthly" && p.windows[2].exhausted
+        assert parse_opencode_usage(aut_json(r#"{"usage":{"rolling":{"percent":4}}}"#), now).is_none()
+
+        let denied = au_opencode_response(.Some(Response { status: 401 }), now)
+        assert denied.status == "sign in" && denied.windows.is_empty()
+        assert aut_reason(denied).contains("opencode auth login")
+        assert au_opencode_response(.Some(Response { status: 403 }), now).status == "no plan"
+        let good = au_opencode_response(.Some(Response { status: 200, body: body }), now)
+        assert good.status == "known" && good.windows.len() == 3
+    }
+}
+
+test "ai usage opencode login, origin and path" {
+    let now: i64 = 1797700000
+    let origin: Option<str> = .Some("https://opencode.ai")
+    assert au_opencode_origin(.Some("https://opencode.ai/console")) == origin
+    assert au_opencode_origin(.Some("https://opencode.ai:443")) == origin
+    assert au_opencode_origin(.None) == origin
+    assert au_opencode_origin(.Some("http://opencode.ai/console")).is_none()
+    assert au_opencode_origin(.Some("https://user@opencode.ai")).is_none()
+    assert au_opencode_origin(.Some("https://opencode.ai:8443/console")).is_none()
+    assert au_opencode_db(.Some(r"D:\xdg"), .Some(r"C:\home")) == .Some(r"D:\xdg\opencode\opencode.db")
+    assert au_opencode_db(.None, .Some(r"C:\home")) == .Some(r"C:\home\.local\share\opencode\opencode.db")
+
+    let ready = au_opencode_login(aut_json(r#"{"type":"oauth","access":"tok","expires":1797703600000,"metadata":{"server":"https://opencode.ai/console","orgID":"org_123"}}"#), now)
+    assert ready == AuOpenCodeCred.Ready(AuOpenCodeLogin { token: "tok", org_id: .Some("org_123"), origin: "https://opencode.ai" })
+    assert au_opencode_login(aut_json(r#"{"type":"oauth","access":"tok","expires":1797699990000}"#), now) == AuOpenCodeCred.Expired
+    let key = au_opencode_login(aut_json(r#"{"type":"key","key":"made-up","metadata":{"orgID":"org_key"}}"#), now)
+    assert key == AuOpenCodeCred.Ready(AuOpenCodeLogin { token: "made-up", org_id: .Some("org_key"), origin: "https://opencode.ai" })
+    assert au_opencode_login(aut_json(r#"{"type":"key","key":"two words"}"#), now) == AuOpenCodeCred.Invalid
+}
+
+test "ai usage opencode reads the active database row" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let before = au_opencode_row(mut db)?
+        assert before is .Missing
+        let _ = db.exec("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL, value TEXT NOT NULL, active INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)")?
+        let empty = au_opencode_row(mut db)?
+        assert empty is .Missing
+        let _ = db.exec(r#"INSERT INTO credential VALUES ('other', 'anthropic', 'a', '{"type":"key","key":"nope"}', 1, 1, 500)"#)?
+        let _ = db.exec(r#"INSERT INTO credential VALUES ('inactive', 'opencode', 'old', '{"type":"key","key":"old"}', 0, 1, 900)"#)?
+        let _ = db.exec(r#"INSERT INTO credential VALUES ('active', 'opencode', 'me', '{"type":"oauth","access":"tok_db","expires":9999999999999,"metadata":{"server":"https://opencode.ai/console","orgID":"org_db"}}', 1, 1, 200)"#)?
+        let stored = SVal.Null
+        let row = au_opencode_row(mut db)?
+        if row is .Found(v) { stored = v.clone() }
+        assert au_opencode_login(stored, 1797700000) == AuOpenCodeCred.Ready(AuOpenCodeLogin { token: "tok_db", org_id: .Some("org_db"), origin: "https://opencode.ai" })
+    }
+}
+
+test "ai usage devin login and quotas" {
+    let now: i64 = 1797732000
+    let login = au_devin_toml("# comment\nwindsurf_api_key = \"made-up\"\napi_server_url = 'https://server.codeium.com/'\n[other]\nwindsurf_api_key = \"ignored\"\n")
+    assert login == .Some(AuDevinLogin { api_key: "made-up", server_url: .Some("https://server.codeium.com/") })
+    assert au_devin_toml("windsurf_api_key = bare").is_none()
+    assert au_toml_string(r#""a\"b\\c""#) == .Some(r#"a"b\c"#)
+    assert au_toml_string(r#""open"#).is_none()
+
+    // A quota plan leaves out a remaining value of 0.
+    let p = parse_devin_usage(aut_json(r#"{"userStatus":{"planStatus":{
+        "planInfo":{"billingStrategy":"BILLING_STRATEGY_QUOTA","hideDailyQuota":false,"hideWeeklyQuota":false},
+        "dailyQuotaResetAtUnix":"1797739200","weeklyQuotaRemainingPercent":50,"weeklyQuotaResetAtUnix":1797832000}}}"#), now) ?? RawUsageProvider {}
+    assert p.windows.len() == 2
+    assert p.windows[0].used_exact == 100.0 && p.windows[0].exhausted
+    assert p.windows[0].reset_epoch == .Some(1797739200)
+    assert p.windows[1].used_exact == 50.0
+    let other = parse_devin_usage(aut_json(r#"{"userStatus":{"planStatus":{"planInfo":{"billingStrategy":"BILLING_STRATEGY_CREDITS"}}}}"#), now) ?? RawUsageProvider {}
+    assert other.status == "no plan"
+    assert au_devin_response(.Ok(aut_json(r#"{"userStatus":{"planStatus":null}}"#)), now).status == "no plan"
+    assert au_devin_response(.Err(.Reauth), now).status == "sign in"
+    assert au_devin_response(.Err(.Throttle(.None)), now).status == "unavailable"
+}
+
+test "ai usage grok period and reset" {
+    let now: i64 = 1798372800
+    let usage = aut_json(r#"{"billingCycleEnd":"1798812800000","planUsage":{"totalPercentUsed":81.300108}}"#)
+    let plan = aut_json(r#"{"planInfo":{"includedUsagePeriod":"INCLUDED_USAGE_PERIOD_WEEKLY","includedUsageResetsAt":"1798800000000"}}"#)
+    let p = parse_grok_usage(usage, .Some(plan), now) ?? RawUsageProvider {}
+    assert p.name == "Grok Build" && p.windows.len() == 1
+    assert p.windows[0].name == "weekly" && aut_close(p.windows[0].used_exact, 81.300108)
+    assert p.windows[0].reset_epoch == .Some(1798800000)
+    let month = aut_json(r#"{"planInfo":{"includedUsagePeriod":"INCLUDED_USAGE_PERIOD_MONTHLY"}}"#)
+    let m = parse_grok_usage(usage, .Some(month), now) ?? RawUsageProvider {}
+    assert m.windows[0].name == "monthly" && m.windows[0].reset_epoch == .Some(1798812800)
+    let spend = parse_grok_usage(aut_json(r#"{"planUsage":{"includedSpend":5,"limit":20}}"#), .None, now) ?? RawUsageProvider {}
+    assert spend.windows[0].used_exact == 25.0 && spend.windows[0].reset_epoch.is_none()
+    let none = parse_grok_usage(aut_json("{}"), .None, now) ?? RawUsageProvider {}
+    assert none.status == "no plan"
+    assert parse_grok_usage(aut_json(r#"{"planUsage":{"includedSpend":5,"limit":0}}"#), .None, now).is_none()
+}
+
+priv fn aut_codex(used: f64, reset: i64) -> Vec<RawUsageProvider> {
+    [RawUsageProvider.known("Codex", [RawUsageWindow { name: "300 min", used_exact: used, reset_epoch: .Some(reset) }])]
+}
+
+test "ai usage pace tracker compares with the last hour" {
+    provide { std.sys.MemFs, win32.Kernel32Time } {
+        let t = PaceTracker {}
+        let start: i64 = 1797000000
+        let reset = start + 3600
+        let today = BarClock { hour: 12, day: 18, month: 12, year: 2026 }
+        let first = t.apply_and_record(aut_codex(20.0, reset), start, today)
+        assert first[0].windows[0].name == "5h Session" && first[0].windows[0].pace == ""
+        assert first[0].windows[0].remaining_seconds == .Some(3600)
+        // 5% in 10 minutes leaves room until the reset.
+        let second = t.apply_and_record(aut_codex(25.0, reset), start + 600, today)
+        assert second[0].windows[0].pace == "lasts until reset"
+        // 50% in 20 minutes runs out 28 minutes early.
+        let third = t.apply_and_record(aut_codex(70.0, reset), start + 1200, today)
+        assert third[0].windows[0].pace == "runs out before reset"
+        let full = t.apply_and_record(aut_codex(100.0, reset), start + 1300, today)
+        assert full[0].windows[0].pace == "exhausted"
+        assert t.history.len() == 4
+        // Samples older than an hour are dropped.
+        let late = t.apply_and_record([RawUsageProvider.not_installed("Devin", "devin")], start + 9000, today)
+        assert late[0].status == "not installed" && t.history.is_empty()
+    }
+}
+
+test "ai usage pace history survives a restart" {
+    provide { std.sys.MemFs } {
+        let path = r"C:\cache\WindowSill\usage_observations.json"
+        let rows: Vec<UsageObservation> = [
+            UsageObservation { provider: "Codex", window: "Weekly", reset_epoch: 9000, observed_at: 5000, used: 20.0 },
+            UsageObservation { provider: "Claude", window: "5h Session", reset_epoch: 8000, observed_at: 5001, used: 6.25 },
+        ]
+        au_save_observations(path, rows)
+        let back = au_load_observations(path) ?? []
+        assert back.len() == 2
+        assert back[0].provider == "Codex" && back[0].used == 20.0
+        assert back[1].window == "5h Session" && back[1].used == 6.25 && back[1].observed_at == 5001
+        assert au_load_observations(r"C:\cache\missing.json").is_none()
+    }
+}

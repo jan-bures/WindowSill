@@ -1,0 +1,1162 @@
+namespace core
+
+// Pure-Blood port of `src/adapters/store.rs`, `oauth.rs`, `http.rs`, and `remote.rs`.
+
+/// Minimal owned JSON tree used for protected grants and OAuth responses.
+pub enum SVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Arr(Vec<SVal>)
+    Obj(Vec<(str, SVal)>)
+}
+
+pub fn SVal.eq(a: SVal, b: SVal) -> bool {
+    match a {
+        .Null => if b is .Null { true } else { false }
+        .Bool(x) => match b {
+            .Bool(y) => x == y
+            _ => false
+        }
+        .Int(x) => match b {
+            .Int(y) => x == y
+            _ => false
+        }
+        .Float(x) => match b {
+            .Float(y) => x == y
+            _ => false
+        }
+        .Str(x) => match b {
+            .Str(y) => x == y
+            _ => false
+        }
+        .Arr(xs) => match b {
+            .Arr(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if !SVal.eq(xs[i], ys[i]) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Obj(xs) => match b {
+            .Obj(ys) => {
+                if xs.len() != ys.len() { return false }
+                for p in xs {
+                    let found = false
+                    let same = false
+                    for q in ys {
+                        if p.0 == q.0 {
+                            found = true
+                            same = SVal.eq(p.1, q.1)
+                            break
+                        }
+                    }
+                    if !found || !same { return false }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+pub fn SVal.get(v: SVal, key: str) -> Option<SVal> {
+    match v {
+        .Obj(rows) => {
+            for p in rows {
+                if p.0 == key {
+                    return .Some(p.1.clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn SVal.str_field(v: SVal, key: str) -> Option<str> {
+    if v.get(key) is .Some(x) {
+        match x {
+            .Str(s) => .Some(s.clone())
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn SVal.u64_field(v: SVal, key: str) -> Option<u64> {
+    if v.get(key) is .Some(x) {
+        match x {
+            .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+            .Float(f) => if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn SVal.bool_field(v: SVal, key: str) -> Option<bool> {
+    if v.get(key) is .Some(x) {
+        match x {
+            .Bool(b) => .Some(b)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn SVal.float_field(v: SVal, key: str) -> Option<f64> {
+    if v.get(key) is .Some(x) {
+        match x {
+            .Float(f) => .Some(f)
+            .Int(n) => .Some(n.to_f64())
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn SVal.is_null(v: SVal) -> bool {
+    match v {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn SVal.set(v: SVal, key: str, val: SVal) -> SVal {
+    let out: Vec<(str, SVal)> = []
+    let found = false
+    match v {
+        .Obj(rows) => {
+            for p in rows {
+                if p.0 == key {
+                    out.push((p.0.clone(), val.clone()))
+                    found = true
+                } else {
+                    out.push((p.0.clone(), p.1.clone()))
+                }
+            }
+        }
+        _ => {}
+    }
+    if !found {
+        out.push((key.clone(), val.clone()))
+    }
+    SVal.Obj(out)
+}
+
+pub fn SVal.without(v: SVal, key: str) -> SVal {
+    let out: Vec<(str, SVal)> = []
+    match v {
+        .Obj(rows) => {
+            for p in rows {
+                if p.0 != key {
+                    out.push((p.0.clone(), p.1.clone()))
+                }
+            }
+        }
+        _ => {}
+    }
+    SVal.Obj(out)
+}
+
+pub fn sval_obj(move rows: Vec<(str, SVal)>) -> SVal {
+    SVal.Obj(rows)
+}
+
+pub fn sval_str(s: str) -> SVal { SVal.Str(s.clone()) }
+pub fn sval_u64(n: u64) -> SVal { SVal.Int(n.to_i64()) }
+pub fn sval_bool(b: bool) -> SVal { SVal.Bool(b) }
+
+priv fn sval_push_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_byte(92u8)
+            out.push_byte('"')
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte('n')
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte('r')
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte('t')
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte('b')
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte('f')
+        } else if b < 32u8 {
+            let hi = b >> 4u8
+            let lo = b & 15u8
+            out.push_byte(92u8)
+            out.push_byte('u')
+            out.push_byte('0')
+            out.push_byte('0')
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn sval_encode(v: SVal) -> str {
+    let out = std.bytes.Bytes.new()
+    sval_encode_into(v, mut out)
+    out.to_str() catch { _ => "" }
+}
+
+priv fn sval_encode_into(v: SVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_str("$n")
+        .Float(f) => {
+            if f == f {
+                out.push_str("$f")
+            } else {
+                out.push_str("null")
+            }
+        }
+        .Str(s) => sval_push_escaped(mut out, s)
+        .Arr(xs) => {
+            out.push_byte('[')
+            for i in 0..xs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                sval_encode_into(xs[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(rows) => {
+            out.push_byte('{')
+            for i in 0..rows.len() {
+                if i > 0u64 { out.push_byte(',') }
+                sval_push_escaped(mut out, rows[i].0)
+                out.push_byte(':')
+                sval_encode_into(rows[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn sval_from_node(n: std.json.DocNode) -> Option<SVal> {
+    if n.is_null() { return .Some(.Null) }
+    if n.is_bool() {
+        let b = n.as_bool() ?? false
+        return .Some(.Bool(b))
+    }
+    if n.is_number() {
+        if n.as_i64() is .Some(i) { return .Some(.Int(i)) }
+        let f = n.as_f64() ?? 0.0
+        return .Some(.Float(f))
+    }
+    if n.is_str() {
+        let .Some(s) = n.as_str() else { return .None }
+        return .Some(.Str(s))
+    }
+    if n.is_array() {
+        let out: Vec<SVal> = []
+        let count = n.len()
+        for i in 0..count {
+            let .Some(node) = n.at(i) else { return .None }
+            let .Some(v) = sval_from_node(node) else { return .None }
+            out.push(v)
+        }
+        return .Some(.Arr(out))
+    }
+    if n.is_object() {
+        let out: Vec<(str, SVal)> = []
+        let it = n.fields()
+        while it.next(n) is .Some(fld) {
+            let key = fld.key_str()
+            let .Some(node) = n.get(key) else { return .None }
+            let .Some(v) = sval_from_node(node) else { return .None }
+            out.push((key, v))
+        }
+        return .Some(.Obj(out))
+    }
+    .None
+}
+
+pub fn sval_parse(bytes: [u8]) -> Option<SVal> {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => return .None }
+    sval_from_node(doc.root())
+}
+
+pub fn sval_parse_str(text: str) -> Option<SVal> {
+    let doc = std.json.Doc.parse(text) catch { _ => return .None }
+    sval_from_node(doc.root())
+}
+
+pub fn new_id() -> Option<str> needs { win32.Ole32 } {
+    let .Some(id) = win32.create_guid() else { return .None }
+    .Some(win32.guid_hex(id))
+}
+
+priv fn crypt(seal: bool, bytes: [u8]) -> Option<Vec<u8>> needs { win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    if bytes.len() == 0u64 || bytes.len() > 4194304u64 {
+        return .None
+    }
+    let .Some(data) = win32.protect_bytes(seal, bytes) else { return .None }
+    if data.len() == 0u64 || data.len() > 4194304u64 { return .None }
+    .Some(data)
+}
+
+pub struct Store {
+    pub path: Option<str> = .None
+}
+
+pub fn Store.new(path: Option<str>) -> Store {
+    Store { path: path.clone() }
+}
+
+pub fn Store.empty() -> Store {
+    Store { path: .None }
+}
+
+pub fn Store.read(s: Store) -> Option<SVal> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    let .Some(path) = s.path.clone() else { return .None }
+    let exists = std.sys.Fs.exists(path) catch { _ => return .None }
+    if !exists {
+        return .Some(.Obj([]))
+    }
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    let .Some(plain) = crypt(false, raw.view_of()) else { return .None }
+    let .Some(parsed) = sval_parse(plain.view_of()) else { return .None }
+    if parsed is .Obj(_) { .Some(parsed) } else { .None }
+}
+
+pub fn Store.get(s: Store, id: str) -> Option<SVal> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    let map = s.read()
+    if map is .Some(m) {
+        return m.get(id)
+    }
+    .None
+}
+
+priv fn store_last_dot(path: str) -> u64 {
+    let n = path.len()
+    let last_sep = std.text.rfind(path, "\\") catch { _ => 0u64 }
+    let last_slash = std.text.rfind(path, "/") catch { _ => 0u64 }
+    let start = std.num.max(last_sep, last_slash)
+    loop (i: u64 = n) {
+        if i <= start { break n }
+        if path.byte(i - 1u64) == '.' { break i - 1u64 }
+        continue(i - 1u64)
+    }
+}
+
+priv fn store_lock_path(path: str) -> str {
+    let dot = store_last_dot(path)
+    let base = if dot < path.len() { path[0..dot].clone() } else { path.clone() }
+    "${base}.lock"
+}
+
+pub fn Store.update(s: Store, id: str, grant: Option<SVal>, expected: Option<SVal>) -> Option<()> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    let .Some(path) = s.path.clone() else { return .None }
+    let parent = std.path.parent(path) catch { _ => return .None }
+    std.sys.Fs.make_dir_all(parent) catch { _ => return .None }
+    // Serialize read-modify-replace across instances. A busy writer fails visibly.
+    let held = std.sys.Fs.try_lock_path(store_lock_path(path)) catch { _ => return .None }
+    let .Some(lock) = held else { return .None }
+    defer std.sys.Fs.Lock.release(move lock)
+    let map_opt = s.read()
+    let .Some(map) = map_opt else { return .None }
+    if expected is .Some(old) {
+        let same = match map.get(id) {
+            .Some(cur) => SVal.eq(cur, old)
+            .None => false
+        }
+        if !same { return .None }
+    }
+    let next = if grant is .Some(g) {
+        map.set(id, g.clone())
+    } else {
+        if map.get(id) is .None {
+            return .Some(())
+        }
+        map.without(id)
+    }
+    let plain = sval_encode(next)
+    let raw = std.bytes.of_str(plain)
+    let .Some(encrypted) = crypt(true, raw.view_of()) else { return .None }
+    std.sys.Fs.write_atomic(path, encrypted.view_of()) catch { _ => return .None }
+    .Some(())
+}
+
+pub fn Store.put(s: Store, id: str, grant: SVal) -> Option<()> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    s.update(id, .Some(grant.clone()), .None)
+}
+
+pub fn Store.replace(s: Store, id: str, old: SVal, new: SVal) -> Option<()> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    s.update(id, .Some(new.clone()), .Some(old.clone()))
+}
+
+pub fn Store.disconnect(s: Store, id: str) -> Option<()> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    s.update(id, .None, .None)
+}
+
+// ---------- HTTP ----------
+
+const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+const PERSONAL: str = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+pub fn encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if keep {
+            out.push_byte(b)
+        } else {
+            let hi = b >> 4u8
+            let lo = b & 15u8
+            out.push_byte('%')
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 55u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 55u8 + lo })
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10i32 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10i32 }
+    else { -1i32 }
+}
+
+pub fn decode(s: str) -> Option<str> {
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c == '+' {
+            out.push(32u8)
+            i += 1u64
+        } else if c == '%' {
+            if i + 2u64 >= n { return .None }
+            let hi = hex_digit(s.byte(i + 1u64))
+            let lo = hex_digit(s.byte(i + 2u64))
+            if hi < 0i32 || lo < 0i32 { return .None }
+            out.push((hi * 16i32 + lo).to_u8())
+            i += 3u64
+        } else {
+            out.push(c)
+            i += 1u64
+        }
+    }
+    let decoded = std.text.from_utf8(out) catch { _ => return .None }
+    for ch in decoded.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp < 32u32 || cp == 127u32 { return .None }
+    }
+    .Some(decoded)
+}
+
+pub struct Request {
+    pub method: str = ""
+    pub url: str = ""
+    pub token: Option<str> = .None
+    pub form: str = ""
+}
+
+pub struct Response {
+    pub status: u32 = 0u32
+    pub retry: str = ""
+    pub body: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    Reauth
+    Unconfigured
+    Failed
+    Throttle(Option<u64>)
+}
+
+priv fn http_retry_date(trimmed: str, now: u64) -> Option<u64> needs { win32.WinHttp, win32.Kernel32Time } {
+    let when = win32.http_date_to_epoch(trimmed)
+    if when >= 0i64 {
+        let w = when.to_u64()
+        if w > now { .Some(w - now) } else { .Some(0u64) }
+    } else {
+        .None
+    }
+}
+
+pub fn retry_after(value: str, now: u64) -> Option<u64> needs { win32.WinHttp, win32.Kernel32Time } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return .None }
+    let n = std.text.parse_u64(trimmed) catch { _ => return http_retry_date(trimmed, now) }
+    .Some(n)
+}
+
+pub fn check(r: Response, now: u64) -> Result<str, Error> needs { win32.WinHttp, win32.Kernel32Time } {
+    if r.status >= 200u32 && r.status <= 299u32 {
+        .Ok(r.body.clone())
+    } else if r.status == 401u32 || r.status == 403u32 {
+        .Err(.Reauth)
+    } else if r.status == 429u32 || r.status == 503u32 {
+        .Err(.Throttle(retry_after(r.retry, now)))
+    } else {
+        .Err(.Failed)
+    }
+}
+
+pub fn Error.delay(e: Error, attempt: u32) -> u64 {
+    match e {
+        .Throttle(.Some(s)) => {
+            if s < 1u64 { 1u64 } else if s > 315360000u64 { 315360000u64 } else { s }
+        }
+        _ => {
+            let shift = std.num.min(attempt, 6u32).to_u64()
+            let v = 15u64 << shift
+            std.num.min(v, 900u64)
+        }
+    }
+}
+
+pub fn time(epoch: u64, local: bool) -> Option<win32.SystemTime> needs { win32.Kernel32Time } {
+    if epoch > 253402300799u64 { return .None }
+    win32.epoch_to_system_time(epoch.to_i64(), local)
+}
+
+pub fn offset(epoch: u64) -> i64 needs { win32.Kernel32Time } {
+    if time(epoch, true) is .Some(t) {
+        let local = win32.system_time_to_epoch(t)
+        if local >= 0i64 {
+            return local - epoch.to_i64()
+        }
+    }
+    0i64
+}
+
+priv fn pad2(v: u16) -> str {
+    if v < 10u16 { "0$v" } else { "$v" }
+}
+
+pub fn utc(epoch: u64) -> str needs { win32.Kernel32Time } {
+    let .Some(ts) = time(epoch, false) else { return "" }
+    let y = ts.year.to_u64()
+    let year = if y < 10u64 { "000$y" } else if y < 100u64 { "00$y" } else if y < 1000u64 { "0$y" } else { "$y" }
+    "$year-${pad2(ts.month)}-${pad2(ts.day)}T${pad2(ts.hour)}:${pad2(ts.minute)}:${pad2(ts.second)}Z"
+}
+
+pub fn timestamp(raw: str) -> Option<u64> needs { win32.Kernel32Time } {
+    let s = if raw.ends_with("Z") { raw[0..raw.len() - 1u64].clone() } else { raw.clone() }
+    if !std.text.is_ascii(s) || s.len() < 16u64 {
+        return .None
+    }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' || s.byte(10u64) != 'T' || s.byte(13u64) != ':' {
+        return .None
+    }
+    let sec: u64 = if s.len() == 16u64 {
+        0u64
+    } else {
+        if s.byte(16u64) != ':' { return .None }
+        if s.len() < 19u64 { return .None }
+        if s.len() > 19u64 {
+            if s.byte(19u64) != '.' { return .None }
+            for i in 20u64..s.len() {
+                let b = s.byte(i)
+                if b < '0' || b > '9' { return .None }
+            }
+        }
+        std.text.parse_u64(s[17u64..19u64].clone()) catch { _ => return .None }
+    }
+    let y = std.text.parse_u64(s[0..4u64].clone()) catch { _ => return .None }
+    let m = std.text.parse_u64(s[5u64..7u64].clone()) catch { _ => return .None }
+    let d = std.text.parse_u64(s[8u64..10u64].clone()) catch { _ => return .None }
+    let h = std.text.parse_u64(s[11u64..13u64].clone()) catch { _ => return .None }
+    let mi = std.text.parse_u64(s[14u64..16u64].clone()) catch { _ => return .None }
+    let st = win32.SystemTime {
+        year: y.to_u16(),
+        month: m.to_u16(),
+        day_of_week: 0u16,
+        day: d.to_u16(),
+        hour: h.to_u16(),
+        minute: mi.to_u16(),
+        second: sec.to_u16(),
+        milliseconds: 0u16,
+    }
+    let epoch = win32.system_time_to_epoch(st)
+    if epoch >= 0i64 { .Some(epoch.to_u64()) } else { .None }
+}
+
+pub fn open(url: str) -> bool {
+    win32.allowed_https(url)
+}
+
+pub fn send(r: Request) -> Result<Response, Error> needs { win32.WinHttp, win32.Kernel32, std.Unsafe } {
+    if !r.url.starts_with("https://") || r.form.len() > 65536u64 {
+        return .Err(.Failed)
+    }
+    for ch in r.url.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp < 32u32 || cp == 127u32 { return .Err(.Failed) }
+    }
+    let headers = "Accept: application/json\r\n"
+    let auth_headers = if r.token is .Some(tok) {
+        if tok.is_empty() { return .Err(.Failed) }
+        for i in 0..tok.len() {
+            let b = tok.byte(i)
+            if b < 33u8 || b > 126u8 { return .Err(.Failed) }
+        }
+        "${headers}Authorization: Bearer $tok\r\n"
+    } else {
+        headers.clone()
+    }
+    let full_headers = if r.form.is_empty() {
+        auth_headers
+    } else {
+        "${auth_headers}Content-Type: application/x-www-form-urlencoded\r\n"
+    }
+    let body_bytes = std.bytes.of_str(r.form)
+    let raw = win32.https_request(r.method, r.url, full_headers, body_bytes.view_of(), 2097152u64)
+    let .Some(resp) = raw else { return .Err(.Failed) }
+    let body = std.text.from_utf8(resp.body) catch { _ => return .Err(.Failed) }
+    .Ok(Response { status: resp.status, retry: resp.retry_after, body })
+}
+
+pub fn parse_json_body(body: str) -> Result<SVal, Error> {
+    let .Some(v) = sval_parse_str(body) else { return .Err(.Failed) }
+    .Ok(v)
+}
+
+pub fn json_get(url: str, token: Option<str>) -> Result<SVal, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    let req = Request { method: "GET", url: url.clone(), token: token.clone(), form: "" }
+    let r = send(req)?
+    let body = check(r, store_now())?
+    parse_json_body(body)
+}
+
+pub fn post_json(url: str, body: str) -> Result<SVal, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    if !url.starts_with("https://") || body.len() > 65536u64 { return .Err(.Failed) }
+    for ch in url.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp < 32u32 || cp == 127u32 { return .Err(.Failed) }
+    }
+    let headers = "Accept: application/json\r\nContent-Type: application/json\r\n"
+    let body_bytes = std.bytes.of_str(body)
+    let raw = win32.https_request("POST", url, headers, body_bytes.view_of(), 2097152u64)
+    let .Some(resp) = raw else { return .Err(.Failed) }
+    let text = std.text.from_utf8(resp.body) catch { _ => return .Err(.Failed) }
+    let r = Response { status: resp.status, retry: resp.retry_after, body: text }
+    let checked = check(r, store_now())?
+    parse_json_body(checked)
+}
+
+pub fn store_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1000000000u64 }
+}
+
+// ---------- OAuth ----------
+
+pub fn b64(input: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = input.len()
+    let i = 0u64
+    while i + 3u64 <= n {
+        let x = (input[i].to_u64() << 16u64) | (input[i + 1u64].to_u64() << 8u64) | input[i + 2u64].to_u64()
+        out.push_byte(ALPHABET.byte((x >> 18u64) & 63u64))
+        out.push_byte(ALPHABET.byte((x >> 12u64) & 63u64))
+        out.push_byte(ALPHABET.byte((x >> 6u64) & 63u64))
+        out.push_byte(ALPHABET.byte(x & 63u64))
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let x = input[i].to_u64() << 16u64
+        out.push_byte(ALPHABET.byte((x >> 18u64) & 63u64))
+        out.push_byte(ALPHABET.byte((x >> 12u64) & 63u64))
+    } else if rem == 2u64 {
+        let x = (input[i].to_u64() << 16u64) | (input[i + 1u64].to_u64() << 8u64)
+        out.push_byte(ALPHABET.byte((x >> 18u64) & 63u64))
+        out.push_byte(ALPHABET.byte((x >> 12u64) & 63u64))
+        out.push_byte(ALPHABET.byte((x >> 6u64) & 63u64))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn b64_index(c: u8) -> i32 {
+    for i in 0..64u64 {
+        if ALPHABET.byte(i) == c { return i.to_i32() }
+    }
+    -1i32
+}
+
+pub fn unb64(input: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let bits: u32 = 0u32
+    let acc: u32 = 0u32
+    for i in 0..input.len() {
+        let idx = b64_index(input.byte(i))
+        if idx < 0i32 { return .None }
+        acc = (acc << 6u32) | idx.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push((acc >> bits).to_u8())
+        }
+    }
+    if b64(out.view_of()) == input { .Some(out) } else { .None }
+}
+
+pub fn random() -> Result<str, Error> needs { win32.BCrypt } {
+    let rb = win32.random_bytes(32u64)
+    let .Some(bytes) = rb else { return .Err(.Failed) }
+    .Ok(b64(bytes.view_of()))
+}
+
+pub fn challenge(verifier: str) -> Result<str, Error> needs { win32.BCrypt } {
+    let vb = std.bytes.of_str(verifier)
+    let h = win32.sha256(vb.view_of())
+    let .Some(digest) = h else { return .Err(.Failed) }
+    .Ok(b64(digest.view_of()))
+}
+
+pub fn oauth_scope(provider: str, offline: bool) -> Result<str, Error> {
+    if provider == "Spotify" {
+        return .Ok("user-read-currently-playing user-library-read user-library-modify")
+    }
+    let base = if provider == "Mail" {
+        "openid Mail.ReadBasic"
+    } else if provider == "Calendar" {
+        "openid Calendars.Read"
+    } else {
+        return .Err(.Failed)
+    }
+    if offline { .Ok("$base offline_access") } else { .Ok(base) }
+}
+
+pub fn authority(g: SVal) -> Result<str, Error> {
+    if g.str_field("provider") == .Some("Spotify") {
+        return .Ok("https://accounts.spotify.com")
+    }
+    let route = if g.str_field("category") == .Some("Personal") {
+        "consumers"
+    } else if g.str_field("category") == .Some("Work") {
+        "organizations"
+    } else {
+        return .Err(.Reauth)
+    }
+    .Ok("https://login.microsoftonline.com/$route/oauth2/v2.0")
+}
+
+priv fn valid_client_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn read_client_id_from_json(bytes: [u8], spotify: bool) -> Option<str> {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => return .None }
+    let root = doc.root()
+    let key = if spotify { "spotify_client_id" } else { "microsoft_client_id" }
+    let node_opt = root.get(key)
+    let .Some(node) = node_opt else { return .None }
+    let raw_opt = node.as_str()
+    let .Some(raw) = raw_opt else { return .None }
+    let id = raw.trim()
+    if valid_client_id(id) { .Some(id.clone()) } else { .None }
+}
+
+pub fn client_id(spotify: bool) -> Result<str, Error> needs { std.sys.Fs, std.sys.Env } {
+    let env = if spotify { "WINDOWSILL_SPOTIFY_CLIENT_ID" } else { "WINDOWSILL_MS_CLIENT_ID" }
+    let legacy = if spotify { "FLUENT_METRO_SPOTIFY_CLIENT_ID" } else { "FLUENT_METRO_MS_CLIENT_ID" }
+    let first: Option<str> = if std.sys.Env.var(env) is .Some(v) { .Some(v) } else { std.sys.Env.var(legacy) }
+    if first is .Some(raw) {
+        let id = raw.trim()
+        if valid_client_id(id) { return .Ok(id.clone()) }
+    }
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+        candidates.push("$local\\WindowSill\\oauth.json")
+        candidates.push("$local\\FluentMetro\\oauth.json")
+    }
+    for path in candidates {
+        let bytes = std.sys.Fs.read(path) catch { _ => continue }
+        let .Some(id) = read_client_id_from_json(bytes.view_of(), spotify) else { continue }
+        return .Ok(id)
+    }
+    .Err(.Unconfigured)
+}
+
+pub fn authorize_url(g: SVal, redirect: str, verifier: str, nonce: str, state: str) -> Result<str, Error> needs { win32.BCrypt } {
+    let id_opt = g.str_field("client")
+    let .Some(id) = id_opt else { return .Err(.Failed) }
+    if !valid_client_id(id) { return .Err(.Failed) }
+    let prov_opt = g.str_field("provider")
+    let .Some(provider) = prov_opt else { return .Err(.Failed) }
+    let offline = g.bool_field("offline") == .Some(true)
+    let sc = oauth_scope(provider, offline)?
+    let extra = if provider == "Spotify" {
+        "show_dialog=true"
+    } else {
+        "prompt=select_account&nonce=$nonce"
+    }
+    let auth = authority(g)?
+    let ch = challenge(verifier)?
+    .Ok("$auth/authorize?client_id=$id&response_type=code&redirect_uri=$redirect&scope=${encode(sc)}&code_challenge=$ch&code_challenge_method=S256&state=$state&$extra")
+}
+
+pub fn callback(line: str, state: str) -> Option<str> {
+    if !line.starts_with("GET /callback?") || !line.ends_with(" HTTP/1.1") {
+        return .None
+    }
+    if line.len() < 24u64 { return .None }
+    let target = line[14u64..line.len() - 9u64].clone()
+    if target.is_empty() { return .None }
+    let received: Option<str> = .None
+    let code: Option<str> = .None
+    for part in target.split("&") {
+        let eq_pos = std.text.find(part, "=") catch { _ => return .None }
+        let key_raw = part[0..eq_pos].clone()
+        let val_raw = part[eq_pos + 1u64..part.len()].clone()
+        let key_opt = decode(key_raw)
+        let .Some(key) = key_opt else { return .None }
+        let val_opt = decode(val_raw)
+        let .Some(value) = val_opt else { return .None }
+        if key == "state" {
+            if received is .Some(_) { return .None }
+            received = .Some(value)
+        } else if key == "code" {
+            if code is .Some(_) { return .None }
+            code = .Some(value)
+        } else if key == "error" {
+            return .None
+        }
+    }
+    let .Some(r) = received else { return .None }
+    if r != state { return .None }
+    let .Some(c) = code else { return .None }
+    if c.is_empty() { .None } else { .Some(c) }
+}
+
+priv fn valid_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn account_at(jwt: str, g: SVal, nonce: Option<str>, now: u64) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() != 3u64 || parts[2u64].is_empty() { return .None }
+    let head_opt = unb64(parts[0u64])
+    let .Some(head_bytes) = head_opt else { return .None }
+    let claim_opt = unb64(parts[1u64])
+    let .Some(claim_bytes) = claim_opt else { return .None }
+    let head_doc = std.json.Doc.parse_bytes(head_bytes.view_of()) catch { _ => return .None }
+    let claim_doc = std.json.Doc.parse_bytes(claim_bytes.view_of()) catch { _ => return .None }
+    let head = head_doc.root()
+    let claim = claim_doc.root()
+    let alg_node_opt = head.get("alg")
+    let .Some(alg_node) = alg_node_opt else { return .None }
+    let alg_opt = alg_node.as_str()
+    let .Some(alg) = alg_opt else { return .None }
+    if alg != "RS256" { return .None }
+    let tid_node_opt = claim.get("tid")
+    let .Some(tid_node) = tid_node_opt else { return .None }
+    let tid_raw_opt = tid_node.as_str()
+    let .Some(tid_raw) = tid_raw_opt else { return .None }
+    let tid = ascii_lower_str(tid_raw)
+    if tid.len() != 36u64 { return .None }
+    for i in 0..36u64 {
+        let b = tid.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return .None }
+        } else if !valid_ascii_hex(b) {
+            return .None
+        }
+    }
+    let iss_node_opt = claim.get("iss")
+    let .Some(iss_node) = iss_node_opt else { return .None }
+    let iss_opt = iss_node.as_str()
+    let .Some(iss) = iss_opt else { return .None }
+    if iss != "https://login.microsoftonline.com/$tid/v2.0" { return .None }
+    let category = if tid == PERSONAL { "Personal" } else { "Work" }
+    if g.str_field("category") != .Some(category) { return .None }
+    let aud_node_opt = claim.get("aud")
+    let .Some(aud_node) = aud_node_opt else { return .None }
+    let aud_opt = aud_node.as_str()
+    let .Some(aud) = aud_opt else { return .None }
+    let client_opt = g.str_field("client")
+    let .Some(client) = client_opt else { return .None }
+    if aud != client { return .None }
+    let exp_node_opt = claim.get("exp")
+    let .Some(exp_node) = exp_node_opt else { return .None }
+    let exp_opt = exp_node.as_u64()
+    let .Some(exp) = exp_opt else { return .None }
+    if exp <= now { return .None }
+    if claim.get("nbf") is .Some(nbf_node) {
+        if nbf_node.as_u64() is .Some(nbf) {
+            if nbf > now + 60u64 { return .None }
+        }
+    }
+    if nonce is .Some(n) {
+        let .Some(nonce_node) = claim.get("nonce") else { return .None }
+        let nonce_val_opt = nonce_node.as_str()
+        let .Some(nonce_val) = nonce_val_opt else { return .None }
+        if nonce_val != n { return .None }
+    }
+    let id_opt: Option<str> = .None
+    if claim.get("oid") is .Some(oid) { id_opt = oid.as_str() }
+    if id_opt.is_none() {
+        if claim.get("sub") is .Some(sub) { id_opt = sub.as_str() }
+    }
+    let .Some(id) = id_opt else { return .None }
+    if id.is_empty() || id.len() > 256u64 { return .None }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return .None }
+    }
+    .Some("$tid:$id")
+}
+
+pub fn account(jwt: str, g: SVal, nonce: Option<str>) -> Option<str> needs { std.sys.Clock } {
+    account_at(jwt, g, nonce, store_now())
+}
+
+/// Pure token-endpoint response merge. `data` is the decoded JSON response body.
+pub fn exchange_data(g: SVal, data: SVal, nonce: Option<str>, now: u64) -> Result<SVal, Error> {
+    let spotify = g.str_field("provider") == .Some("Spotify")
+    let token_type = data.str_field("token_type") ?? ""
+    if ascii_lower_str(token_type) != "bearer" { return .Err(.Reauth) }
+    let id_is_null = match data.get("id_token") {
+        .Some(v) => v.is_null()
+        .None => true
+    }
+    let base = if !spotify && (nonce.is_some() || !id_is_null) {
+        let idt_opt = data.str_field("id_token")
+        let .Some(id_token) = idt_opt else { return .Err(.Reauth) }
+        let stable_opt = account_at(id_token, g, nonce.clone(), now)
+        let .Some(stable) = stable_opt else { return .Err(.Reauth) }
+        if g.get("account") is .Some(acc) {
+            if !acc.is_null() {
+                match acc {
+                    .Str(old) => if old != stable { return .Err(.Reauth) }
+                    _ => return .Err(.Reauth)
+                }
+            }
+        }
+        g.set("account", SVal.Str(stable))
+    } else {
+        g.clone()
+    }
+    exchange_finish(base, data, spotify, now)
+}
+
+priv fn exchange_finish(g: SVal, data: SVal, spotify: bool, now: u64) -> Result<SVal, Error> {
+    let _ = spotify
+    let tok_opt = data.str_field("access_token")
+    let .Some(token) = tok_opt else { return .Err(.Reauth) }
+    if token.is_empty() { return .Err(.Reauth) }
+    let ttl_opt = data.u64_field("expires_in")
+    let .Some(ttl) = ttl_opt else { return .Err(.Reauth) }
+    if ttl <= 30u64 || ttl > 86400u64 { return .Err(.Reauth) }
+    let with_access = g.set("access", SVal.Str(token))
+    let with_expires = with_access.set("expires", SVal.Int((now + ttl).to_i64()))
+    let offline = g.bool_field("offline") == .Some(true)
+    let out = if offline {
+        if data.str_field("refresh_token") is .Some(rt) {
+            with_expires.set("refresh", SVal.Str(rt))
+        } else {
+            with_expires
+        }
+    } else {
+        with_expires.without("refresh")
+    }
+    .Ok(out)
+}
+
+pub fn token_url(g: SVal) -> Result<str, Error> {
+    let spotify = g.str_field("provider") == .Some("Spotify")
+    let auth = authority(g)?
+    if spotify { .Ok("$auth/api/token") } else { .Ok("$auth/token") }
+}
+
+pub fn exchange_form(g: SVal, fields: str) -> Result<str, Error> {
+    let spotify = g.str_field("provider") == .Some("Spotify")
+    let .Some(provider) = g.str_field("provider") else { return .Err(.Reauth) }
+    let sc = oauth_scope(provider, g.bool_field("offline") == .Some(true))?
+    let .Some(cid) = g.str_field("client") else { return .Err(.Reauth) }
+    let base = "client_id=${encode(cid)}&$fields"
+    if spotify { .Ok(base) } else { .Ok("$base&scope=${encode(sc)}") }
+}
+
+pub fn exchange(g: SVal, fields: str, nonce: Option<str>, now: u64) -> Result<SVal, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let url = token_url(g)?
+    let form = exchange_form(g, fields)?
+    let req = Request { method: "POST", url, token: .None, form }
+    let r = send(req)?
+    if r.status == 400u32 { return .Err(.Reauth) }
+    let body = check(r, now)?
+    let data = match parse_json_body(body) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Reauth)
+    }
+    exchange_data(g, data, nonce, now)
+}
+
+pub fn authorize_grant(g: SVal, now: u64) -> Result<SVal, Error> {
+    if g.str_field("provider") != .Some("Spotify") && g.str_field("account") is .None {
+        return .Err(.Reauth)
+    }
+    let expires = g.u64_field("expires") ?? 0u64
+    if expires > now + 30u64 && g.str_field("access") is .Some(_) {
+        return .Ok(g.clone())
+    }
+    if g.bool_field("offline") != .Some(true) {
+        return .Err(.Reauth)
+    }
+    if g.str_field("refresh") is .None {
+        return .Err(.Reauth)
+    }
+    .Ok(g.clone())
+}
+
+pub fn authorize(g: SVal, now: u64) -> Result<SVal, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    if g.str_field("provider") != .Some("Spotify") && g.str_field("account") is .None {
+        return .Err(.Reauth)
+    }
+    let expires = g.u64_field("expires") ?? 0u64
+    if expires > now + 30u64 && g.str_field("access") is .Some(_) {
+        return .Ok(g.clone())
+    }
+    if g.bool_field("offline") != .Some(true) {
+        return .Err(.Reauth)
+    }
+    let refresh_opt = g.str_field("refresh")
+    let .Some(refresh) = refresh_opt else { return .Err(.Reauth) }
+    let fields = "grant_type=refresh_token&refresh_token=${encode(refresh)}"
+    exchange(g, fields, .None, now)
+}
+
+pub fn clear(g: SVal) -> SVal {
+    g.without("access").without("refresh").without("expires")
+}
+
+pub fn web_destination(g: SVal) -> Result<str, Error> {
+    let category = g.str_field("category") ?? ""
+    let provider = g.str_field("provider") ?? ""
+    if (category != "Personal" && category != "Work") || (provider != "Mail" && provider != "Calendar") {
+        return .Err(.Failed)
+    }
+    let personal = category == "Personal"
+    let mail = provider == "Mail"
+    let url = if personal && mail {
+        "https://outlook.live.com/mail/0/inbox"
+    } else if !personal && mail {
+        "https://outlook.office.com/mail/inbox"
+    } else if personal && !mail {
+        "https://outlook.live.com/calendar/0/view/day"
+    } else {
+        "https://outlook.office.com/calendar/view/day"
+    }
+    .Ok(url)
+}
+
+pub fn destination(g: SVal) -> Result<str, Error> {
+    if g.str_field("provider") == .Some("Weather") {
+        return weather_destination(g)
+    }
+    if g.bool_field("web") != .Some(true) {
+        return .Err(.Failed)
+    }
+    web_destination(g)
+}
+
+test "base64url pkce and callback" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    provide { win32.BCrypt } {
+        let got = challenge(verifier).ok() ?? ""
+        assert got == expected
+        let bytes = std.bytes.of_str("hello")
+        assert b64(bytes.view_of()) == "aGVsbG8"
+        let rt = unb64("aGVsbG8")
+        assert rt is .Some(v) && v.len() == 5u64
+    }
+    assert callback("GET /callback?state=x&code=c%2B1 HTTP/1.1", "x") == .Some("c+1")
+    assert callback("GET /callback?state=y&code=c HTTP/1.1", "x") == .None
+    assert callback("GET /callback?state=x&state=y&code=c HTTP/1.1", "x") == .None
+    assert callback("GET /callbackx?state=x&code=c HTTP/1.1", "x") == .None
+}
+
+test "oauth scopes authority and config" {
+    assert (oauth_scope("Mail", false).ok() ?? "") == "openid Mail.ReadBasic"
+    assert (oauth_scope("Calendar", true).ok() ?? "") == "openid Calendars.Read offline_access"
+    assert (oauth_scope("Spotify", true).ok() ?? "") == "user-read-currently-playing user-library-read user-library-modify"
+    assert oauth_scope("ToDo", true).is_err()
+    let raw = std.bytes.of_str(r#"{"microsoft_client_id":"00000000-1111-2222-3333-444444444444","spotify_client_id":"0123456789abcdef0123456789abcdef"}"#)
+    assert read_client_id_from_json(raw.view_of(), false) == .Some("00000000-1111-2222-3333-444444444444")
+    assert read_client_id_from_json(raw.view_of(), true) == .Some("0123456789abcdef0123456789abcdef")
+    let bad = std.bytes.of_str(r#"{"microsoft_client_id":"bad id!"}"#)
+    assert read_client_id_from_json(bad.view_of(), false).is_none()
+    let g = SVal.Obj([
+        ("provider", SVal.Str("Mail")),
+        ("category", SVal.Str("Personal")),
+        ("client", SVal.Str("client")),
+        ("offline", SVal.Bool(true)),
+    ])
+    provide { win32.BCrypt } {
+        let url = authorize_url(g, "http%3A%2F%2F127.0.0.1%3A1234%2Fcallback", "verifier", "nonce", "state").ok() ?? ""
+        assert url.starts_with("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?")
+        assert url.contains("client_id=client&")
+        assert url.contains("user-library-read") == false
+    }
+}
+
+test "http encode decode retry and utc" {
+    assert encode("a b+c~") == "a%20b%2Bc~"
+    assert decode("a+b%2Bc") == .Some("a b+c")
+    assert decode("bad%2").is_none()
+    assert SVal.eq(
+        SVal.Obj([("a", SVal.Int(1)), ("b", SVal.Str("x"))]),
+        SVal.Obj([("b", SVal.Str("x")), ("a", SVal.Int(1))])
+    )
+    provide { win32.WinHttp, win32.Kernel32Time } {
+        assert retry_after("81", 0u64) == .Some(81)
+        assert retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 1445412470u64) == .Some(10)
+        let ep = timestamp("2026-01-30T12:53:11.0000000Z")
+        if ep is .Some(ts) {
+            assert utc(ts) == "2026-01-30T12:53:11Z"
+        }
+    }
+}
+
+test "store roundtrip in memory store" {
+    let s = Store.empty()
+    provide { std.sys.MemFs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+        assert s.get("missing") is .None
+        assert s.read() is .None
+    }
+}

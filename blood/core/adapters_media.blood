@@ -1,0 +1,2323 @@
+namespace core
+
+// Live tile registry and the Spotify, Microsoft Graph and Photos sources. Port of
+// `src/adapters/mod.rs`, `remote.rs`, `spotify.rs`, `graph.rs` and `photos.rs`.
+//
+// Which catalog apps can carry which provider lives in `prefs.blood` (`provider_supports`).
+//
+// Times ending in `_ns` are monotonic nanoseconds, as in `AttentionRecord`. `now` is epoch
+// seconds. Both are passed in, so the rules here can be tested without a clock.
+
+priv const TILE_SECOND: u64 = 1000000000u64
+priv const TILE_HOLD_NS: u64 = 40000000000u64
+
+/// Drop control characters and keep at most `max` characters.
+pub fn tile_clean(s: str, max: u64) -> str {
+    let out = ""
+    let n = 0u64
+    for ch in s.chars() {
+        if n >= max { break }
+        if tile_is_control(ch.to_u64()) { continue }
+        out.push_char(ch)
+        n += 1u64
+    }
+    out
+}
+
+pub fn tile_is_control(cp: u64) -> bool {
+    cp < 32u64 || (cp >= 127u64 && cp < 160u64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tile vocabulary
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TileAction {
+    OpenApp
+    SpotifySave
+    SpotifyUnsave
+    SpotifySeek(f32)
+    OpenWeb
+    OpenForecast
+    SpotifyPlay
+    SpotifyPause
+    SpotifyPrevious
+    SpotifyNext
+    PhotoOpenCurrent
+    PhotoNext
+    PhotoOpenFolder
+    RefreshTile
+}
+
+@derive(Eq)
+pub enum TileStatus {
+    Inactive
+    Active
+    Stale
+    Error { message: str, retry_eligible: bool }
+    Locked
+}
+
+@derive(Copy, Eq)
+pub enum MediaSource {
+    Spotify
+    YouTubeMusic
+    YouTube
+    Browser
+}
+
+pub fn MediaSource.label(s: MediaSource) -> str {
+    match s {
+        .Spotify => "Spotify"
+        .YouTubeMusic => "YouTube Music"
+        .YouTube => "YouTube"
+        .Browser => "Browser"
+    }
+}
+
+/// The label of a source, naming the browser when that is all that is known.
+pub fn MediaSource.display_label(s: MediaSource, source_app: str) -> str {
+    if s != MediaSource.Browser { return s.label() }
+    let low = ascii_lower_str(source_app.trim())
+    if low == "msedge" || low.starts_with("msedge.") || low == "microsoftedge"
+        || low.starts_with("microsoftedge.") || low.starts_with("microsoft.microsoftedge")
+    {
+        return "Microsoft Edge"
+    }
+    if low == "chrome" || low.starts_with("chrome.") { return "Chrome" }
+    if low.starts_with("brave") { return "Brave" }
+    if low.starts_with("firefox") { return "Firefox" }
+    if low.starts_with("opera") { return "Opera" }
+    if low.starts_with("vivaldi") { return "Vivaldi" }
+    if low.starts_with("arc") { return "Arc" }
+    "Browser"
+}
+
+pub struct MediaTrack {
+    pub source: MediaSource = MediaSource.Spotify
+    pub source_app: str = ""
+    pub playing: bool = false
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub saved: Option<bool> = .None
+    pub can_seek: bool = false
+    pub duration_ms: u64 = 0u64
+    pub position_ms: u64 = 0u64
+    /// When this song was first seen. Commands name it, so a click cannot reach the next song.
+    pub track_ns: u64 = 0u64
+}
+
+pub enum LivePayload {
+    Empty
+    Media(MediaTrack)
+    /// True for the still image of a Small tile.
+    Photos(bool)
+    Weather(Forecast)
+    Mail(u32)
+    Calendar(Vec<GraphEvent>)
+    ToDo(TodoSummary)
+}
+
+/// What one source currently shows.
+pub struct TileSnapshot {
+    pub binding_id: str = ""
+    pub provider: str = ""
+    pub generation: u64 = 0u64
+    pub account: Option<str> = .None
+    pub subject_id: Option<str> = .None
+    pub views: Vec<(str, str)> = []
+    pub messages: Vec<GraphMessage> = []
+    pub next_ns: Option<u64> = .None
+    pub source_time: Option<u64> = .None
+    pub checked_ns: u64 = 0u64
+    pub expires_ns: u64 = 0u64
+    pub status: TileStatus = TileStatus.Inactive
+    pub payload: LivePayload = LivePayload.Empty
+    pub artwork: Option<Icon> = .None
+    pub actions: Vec<TileAction> = []
+}
+
+pub fn TileSnapshot.empty(binding: AdapterBinding, generation: u64, move status: TileStatus, now_ns: u64) -> TileSnapshot {
+    let (provider, id) = binding.parts() ?? ("", "")
+    TileSnapshot {
+        binding_id: id,
+        provider,
+        generation,
+        checked_ns: now_ns,
+        expires_ns: now_ns + TILE_HOLD_NS,
+        status,
+    }
+}
+
+pub fn TileSnapshot.is_empty(v: TileSnapshot) -> bool { v.payload is .Empty }
+
+pub fn TileSnapshot.clear(mut v: TileSnapshot, move status: TileStatus) {
+    v.status = status
+    v.next_ns = .None
+    v.payload = LivePayload.Empty
+    v.views = []
+    v.messages = []
+    v.artwork = .None
+    v.source_time = .None
+    v.actions = if v.provider == "ToDo" { [TileAction.OpenApp, TileAction.RefreshTile] } else { [] }
+}
+
+/// A transient failure keeps what is shown until it expires. Any other failure clears it.
+pub fn TileSnapshot.fail_update(mut v: TileSnapshot, now_ns: u64, transient: bool) {
+    let status = TileStatus.Error { message: "Update failed", retry_eligible: true }
+    if transient && now_ns < v.expires_ns && !v.is_empty() {
+        v.status = status
+        v.actions = []
+    } else {
+        v.clear(move status)
+    }
+}
+
+/// Clear content that is past its time. True when something was cleared.
+pub fn TileSnapshot.expire(mut v: TileSnapshot, now: u64, now_ns: u64) -> bool {
+    if v.is_empty() { return false }
+    let at = v.source_time ?? now
+    let outside = match v.payload {
+        .Weather(f) => now >= f.valid_until
+        .ToDo(_) => !todo_fresh(at, now)
+        _ => false
+    }
+    if !outside && now_ns < v.expires_ns { return false }
+    v.clear(TileStatus.Stale)
+    true
+}
+
+pub fn TileSnapshot.warning(v: TileSnapshot, now_ns: u64) -> Option<str> {
+    match v.status {
+        .Error { message, .. } => {
+            if v.is_empty() { return .Some(message.clone()) }
+            let age = if now_ns > v.checked_ns { (now_ns - v.checked_ns) / TILE_SECOND / 60u64 } else { 0u64 }
+            .Some("$message · ${age}m ago")
+        }
+        .Stale => .Some("Update expired")
+        _ => .None
+    }
+}
+
+// The media part of a snapshot.
+priv fn tile_media(v: TileSnapshot) -> Option<MediaTrack> {
+    match v.payload {
+        .Media(m) => .Some(m.clone())
+        _ => .None
+    }
+}
+
+/// RGBA pixels of a native decode, whose size is packed as `width << 16 | height`.
+pub fn tile_pixels(packed: i32, bytes: [u8]) -> Option<Icon> {
+    if packed <= 0i32 { return .None }
+    let size = packed.to_u32()
+    let w = size >> 16u32
+    let h = size & 65535u32
+    if w == 0u32 || h == 0u32 || w > 512u32 || h > 512u32 { return .None }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if bytes.len() < need { return .None }
+    let rgba: Vec<u8> = Vec.with_capacity(need)
+    for b in bytes[0u64..need] { rgba.push(b) }
+    .Some(Icon { w, h, rgba })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Demand: what the visible tiles need from a source
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TileDetail {
+    Still
+    Compact
+    Full
+}
+
+pub fn TileDetail.rank(d: TileDetail) -> u64 {
+    match d {
+        .Still => 0u64
+        .Compact => 1u64
+        .Full => 2u64
+    }
+}
+
+pub fn TileDetail.max(a: TileDetail, b: TileDetail) -> TileDetail {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+@derive(Eq)
+pub struct TileDemand {
+    pub calendar_range: Option<(u64, u64)> = .None
+    pub detail: TileDetail = TileDetail.Still
+    pub reduced: bool = false
+    pub views: Vec<(str, TileSize)> = []
+}
+
+/// How much a tile of this size shows. `.None` means the tile needs no live source.
+pub fn tile_detail(provider: str, size: TileSize, badge: BadgeMode, in_folder: bool) -> Option<TileDetail> {
+    let counts = provider == "Mail" || provider == "ToDo"
+    if in_folder {
+        // Inside a folder only the unread count is visible.
+        return if counts && badge != BadgeMode.Hidden { .Some(TileDetail.Still) } else { .None }
+    }
+    if size == TileSize.Medium { return .Some(TileDetail.Compact) }
+    if size != TileSize.Small { return .Some(TileDetail.Full) }
+    if counts && badge != BadgeMode.Hidden { return .Some(TileDetail.Still) }
+    let still = provider == "Photos" || provider == "Spotify" || provider == "YouTubeMusic" || provider == "ToDo"
+    if still { .Some(TileDetail.Still) } else { .None }
+}
+
+/// Add one visible tile. Tiles with the same binding share a source at the highest detail.
+pub fn tile_request(mut requests: Map<AdapterBinding, TileDemand>, binding: AdapterBinding, detail: TileDetail, reduced: bool, view: Option<(str, TileSize)>) {
+    let demand = requests.lookup(binding) ?? TileDemand { detail, reduced }
+    demand.detail = demand.detail.max(detail)
+    if view is .Some(at) {
+        if !demand.views.contains(at) { demand.views.push(at.clone()) }
+    }
+    requests.insert(binding.clone(), demand)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grants
+// ---------------------------------------------------------------------------------------------
+
+/// The grant of an automatic binding. Mail and Calendar always need a sign-in.
+pub fn tile_default_options(provider: str) -> Option<SVal> {
+    match provider {
+        "Weather" => .Some(default_grant())
+        "ToDo" => .Some(SVal.Obj([
+            ("provider", SVal.Str("ToDo")),
+            ("view_id", SVal.Str("my_day")),
+            ("show_titles", SVal.Bool(true)),
+        ]))
+        "Photos" | "Spotify" | "YouTubeMusic" | "NowPlaying" => .Some(SVal.Obj([("provider", sval_str(provider))]))
+        _ => .None
+    }
+}
+
+/// The grant a tile runs with. A source the user chose never falls back to a default when its
+/// protected grant cannot be read.
+pub fn tile_options(store: Store, key: AdapterBinding) -> Option<SVal> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    let .Some((provider, id)) = key.parts() else { return .None }
+    if provider == "NowPlaying" { return tile_default_options(provider) }
+    if store.get(id) is .Some(g) {
+        return if g.str_field("provider") == .Some(provider) { .Some(g.clone()) } else { .None }
+    }
+    if !id.starts_with("auto-") { return .None }
+    tile_default_options(provider)
+}
+
+/// Open a web address in the default browser. Only the addresses in the allow list pass.
+pub fn tile_open_url(url: str) -> bool needs { win32.Shell32 } {
+    open(url) && win32.shell_open("open", url, "", "")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Media sessions
+// ---------------------------------------------------------------------------------------------
+
+/// Which sessions a tile accepts.
+@derive(Copy, Eq)
+pub enum MediaFilter {
+    Any
+    Spotify
+    YouTubeMusic
+}
+
+pub fn MediaFilter.accepts(f: MediaFilter, source: MediaSource) -> bool {
+    match f {
+        .Any => true
+        .Spotify => source == MediaSource.Spotify
+        .YouTubeMusic => source == MediaSource.YouTubeMusic
+    }
+}
+
+pub fn MediaFilter.of(key: AdapterBinding) -> Option<MediaFilter> {
+    match key {
+        .Spotify(_) => .Some(MediaFilter.Spotify)
+        .YouTubeMusic(_) => .Some(MediaFilter.YouTubeMusic)
+        .NowPlaying(_) => .Some(MediaFilter.Any)
+        _ => .None
+    }
+}
+
+/// One Windows media session. `flags` are the operations it allows, as in `media_operation`.
+pub struct MediaSession {
+    pub source: MediaSource = MediaSource.Spotify
+    pub source_app: str = ""
+    pub identity: str = ""
+    pub playing: bool = false
+    pub flags: i32 = 0i32
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub position_ms: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub art: Option<Icon> = .None
+}
+
+pub fn media_operation(action: TileAction) -> i32 {
+    match action {
+        .SpotifyPlay => 1i32
+        .SpotifyPause => 2i32
+        .SpotifyPrevious => 4i32
+        .SpotifyNext => 8i32
+        .SpotifySeek(r) => if r.is_finite() { 16i32 } else { 0i32 }
+        _ => 0i32
+    }
+}
+
+priv fn media_identity(source: MediaSource) -> str {
+    match source {
+        .Spotify => AUMID_SPOTIFY.clone()
+        .YouTubeMusic => "YouTubeMusic"
+        .YouTube => "YouTube"
+        .Browser => "Browser"
+    }
+}
+
+pub fn MediaSession.valid_identity(s: MediaSession) -> bool {
+    s.identity == media_identity(s.source)
+}
+
+pub fn MediaSession.allows(s: MediaSession, action: TileAction) -> bool {
+    if !s.valid_identity() || (s.flags & media_operation(action)) == 0i32 { return false }
+    match action {
+        .SpotifyPlay => !s.playing
+        .SpotifyPause => s.playing
+        .SpotifySeek(_) => s.duration_ms > 0u64
+        _ => true
+    }
+}
+
+priv fn media_unit(ratio: f32) -> f64 {
+    let r = ratio.to_f64()
+    if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
+}
+
+/// The position a ratio of the track means, in milliseconds.
+pub fn media_seek_ms(duration_ms: u64, ratio: f32) -> u64 {
+    (duration_ms.to_f64() * media_unit(ratio)).round().to_u64()
+}
+
+/// The timeline position for a native seek, in 100 ns ticks.
+pub fn media_seek_ticks(start: i64, end: i64, ratio: f32) -> i64 {
+    if end <= start { return start }
+    start + ((end - start).to_f64() * media_unit(ratio)).round().to_i64()
+}
+
+priv fn media_ticks_ms(start: i64, at: i64) -> u64 {
+    if at <= start { 0u64 } else { (at - start).to_u64() / 10000u64 }
+}
+
+/// Convert a native reading. `.None` for a source this app does not know.
+pub fn media_session_from(r: win32.MediaReading, move art: Option<Icon>) -> Option<MediaSession> {
+    let source = match r.source {
+        1i32 => MediaSource.Spotify
+        2i32 => MediaSource.YouTubeMusic
+        3i32 => MediaSource.YouTube
+        4i32 => MediaSource.Browser
+        _ => return .None
+    }
+    .Some(MediaSession {
+        source,
+        source_app: tile_clean(win32.from_utf16(r.app_id), 256u64),
+        identity: media_identity(source),
+        playing: r.status == 1i32,
+        flags: r.flags,
+        title: tile_clean(win32.from_utf16(r.title), 256u64),
+        artist: tile_clean(win32.from_utf16(r.artist), 256u64),
+        album: tile_clean(win32.from_utf16(r.album), 256u64),
+        position_ms: media_ticks_ms(r.start, r.position),
+        duration_ms: media_ticks_ms(r.start, r.end),
+        art,
+    })
+}
+
+/// Fill a tile from a session. Detail 0 is a Small tile, 1 a playback change, 2 everything.
+pub fn media_show(session: Option<MediaSession>, detail: u64, move view: TileSnapshot) -> TileSnapshot {
+    let .Some(s) = session.clone() else { return view }
+    if !s.valid_identity() { return view }
+    view.status = TileStatus.Active
+    if detail != 0u64 {
+        let actions: Vec<TileAction> = []
+        for a in [TileAction.SpotifyPrevious, TileAction.SpotifyPlay, TileAction.SpotifyPause, TileAction.SpotifyNext] {
+            if s.allows(a) { actions.push(a) }
+        }
+        view.actions = actions
+    }
+    let track = MediaTrack {
+        source: s.source,
+        playing: s.playing,
+        can_seek: detail != 0u64 && s.allows(TileAction.SpotifySeek(0.0)),
+        duration_ms: s.duration_ms,
+        position_ms: std.num.min(s.position_ms, s.duration_ms),
+        track_ns: view.checked_ns,
+    }
+    if detail == 2u64 {
+        track.source_app = s.source_app.clone()
+        track.title = s.title.clone()
+        track.artist = s.artist.clone()
+        track.album = s.album.clone()
+        view.artwork = s.art.clone()
+    }
+    view.payload = LivePayload.Media(track)
+    view
+}
+
+/// Apply a command to a session value. The simulated player uses it. A real player must check
+/// the live session the same way before it acts.
+pub fn MediaSession.apply(mut s: MediaSession, action: TileAction) -> bool {
+    if media_operation(action) == 0i32 || !s.allows(action) { return false }
+    match action {
+        .SpotifySeek(r) => { s.position_ms = media_seek_ms(s.duration_ms, r) }
+        .SpotifyPlay => { s.playing = true }
+        .SpotifyPause => { s.playing = false }
+        .SpotifyNext | .SpotifyPrevious => { s.title = "Second Track" }
+        _ => return false
+    }
+    true
+}
+
+/// The simulated Spotify session.
+pub fn media_fake(move art: Option<Icon>) -> MediaSession {
+    MediaSession {
+        source: MediaSource.Spotify,
+        source_app: AUMID_SPOTIFY.clone(),
+        identity: AUMID_SPOTIFY.clone(),
+        playing: true,
+        flags: 31i32,
+        title: "Paper Planets",
+        artist: "Test Ensemble",
+        position_ms: 84000u64,
+        duration_ms: 200000u64,
+        art,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spotify library
+// ---------------------------------------------------------------------------------------------
+
+pub const SPOTIFY_PLAYING: str = "https://api.spotify.com/v1/me/player/currently-playing"
+priv const SPOTIFY_TRACK: str = "spotify:track:"
+
+/// Evidence that the account is playing the song the tile shows.
+@derive(Eq)
+pub struct SpotifyProof {
+    pub title: str = ""
+    pub artist: str = ""
+    pub uri: str = ""
+}
+
+pub fn spotify_normalize(s: str) -> str {
+    lower_unicode(std.text.join(std.text.split_whitespace(s), " "))
+}
+
+priv fn spotify_track_id(uri: str) -> Option<str> {
+    if !uri.starts_with(SPOTIFY_TRACK) { return .None }
+    let id = uri[SPOTIFY_TRACK.len()..uri.len()].clone()
+    if id.is_empty() || id.len() > 128u64 { return .None }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !ok { return .None }
+    }
+    .Some(id)
+}
+
+/// Check a currently-playing response against the song on the tile. Anything missing, local,
+/// paused, or on another device proves nothing.
+pub fn spotify_proof_from(data: SVal, title: str, artist: str) -> Result<SpotifyProof, Error> {
+    let want_title = spotify_normalize(title)
+    let want_artist = spotify_normalize(artist)
+    if want_title.is_empty() || want_artist.is_empty() { return .Err(.Failed) }
+    let item = data.get("item") ?? SVal.Null
+    let device = data.get("device") ?? SVal.Null
+    if data.str_field("currently_playing_type") != .Some("track") { return .Err(.Failed) }
+    if data.bool_field("is_playing") != .Some(true) { return .Err(.Failed) }
+    if item.bool_field("is_local") != .Some(false) { return .Err(.Failed) }
+    if device.bool_field("is_active") == .Some(false) { return .Err(.Failed) }
+    if device.str_field("type") is .Some(kind) {
+        if !std.text.eq_ignore_ascii_case(kind, "computer") { return .Err(.Failed) }
+    }
+    if spotify_normalize(item.str_field("name") ?? "") != want_title { return .Err(.Failed) }
+    let names: Vec<str> = []
+    for a in graph_rows(item, "artists")? {
+        let .Some(name) = a.str_field("name") else { return .Err(.Failed) }
+        names.push(name)
+    }
+    if spotify_normalize(std.text.join(names, ", ")) != want_artist { return .Err(.Failed) }
+    let uri = item.str_field("uri") ?? ""
+    if spotify_track_id(uri) is .None { return .Err(.Failed) }
+    .Ok(SpotifyProof { title: want_title, artist: want_artist, uri })
+}
+
+/// True while the player still shows the proven song.
+pub fn spotify_matches(session: Option<MediaSession>, p: SpotifyProof) -> bool {
+    let .Some(s) = session.clone() else { return false }
+    s.identity == AUMID_SPOTIFY && s.playing && spotify_normalize(s.title) == p.title && spotify_normalize(s.artist) == p.artist
+}
+
+pub fn spotify_library_url(p: SpotifyProof, method: str) -> str {
+    let suffix = if method == "GET" { "/contains" } else { "" }
+    "https://api.spotify.com/v1/me/library$suffix?uris=${encode(p.uri)}"
+}
+
+/// The older route for the same request, by track id.
+pub fn spotify_tracks_url(p: SpotifyProof, method: str) -> Option<str> {
+    let .Some(id) = spotify_track_id(p.uri) else { return .None }
+    let suffix = if method == "GET" { "/contains" } else { "" }
+    .Some("https://api.spotify.com/v1/me/tracks$suffix?ids=$id")
+}
+
+// Only a definitive missing route permits the older API. An ambiguous write is never repeated.
+priv fn spotify_library_call(token: str, p: SpotifyProof, method: str, transport: Request -> Result<Response, Error>) -> Result<Response, Error> {
+    let first = transport(Request { method: method.clone(), url: spotify_library_url(p, method), token: .Some(token.clone()) })?
+    if first.status != 404u32 && first.status != 405u32 { return .Ok(first) }
+    let .Some(url) = spotify_tracks_url(p, method) else { return .Err(.Failed) }
+    transport(Request { method: method.clone(), url, token: .Some(token.clone()) })
+}
+
+/// Read a contains response. A missing permission is unknown, not "not saved".
+pub fn spotify_contains_from(r: Response, now: u64) -> Result<Option<bool>, Error> needs { win32.WinHttp, win32.Kernel32Time } {
+    if r.status == 403u32 { return .Ok(.None) }
+    let data = parse_json_body(check(r, now)?)?
+    match data {
+        .Arr(rows) => {
+            if rows.len() != 1u64 { return .Err(.Failed) }
+            match rows[0] {
+                .Bool(b) => .Ok(.Some(b))
+                _ => .Err(.Failed)
+            }
+        }
+        _ => .Err(.Failed)
+    }
+}
+
+/// Save or remove a song: check the session, prove the song again, check the session once more,
+/// then write once. `session_matches` must read the live player each time.
+pub fn spotify_save_with(token: str, p: SpotifyProof, want: bool, now: u64, session_matches: () -> bool, transport: Request -> Result<Response, Error>) -> Result<(), Error> needs { win32.WinHttp, win32.Kernel32Time } {
+    if !session_matches() { return .Err(.Failed) }
+    let playing = transport(Request { method: "GET", url: SPOTIFY_PLAYING.clone(), token: .Some(token.clone()) })?
+    let again = spotify_proof_from(parse_json_body(check(playing, now)?)?, p.title, p.artist)?
+    if again != p || !session_matches() { return .Err(.Failed) }
+    let written = spotify_library_call(token, p, if want { "PUT" } else { "DELETE" }, transport)?
+    let _ = check(written, now)?
+    .Ok(())
+}
+
+pub fn spotify_save(token: str, p: SpotifyProof, want: bool, now: u64, session_matches: () -> bool) -> Result<(), Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    spotify_save_with(token, p, want, now, session_matches, { r => send(r) })
+}
+
+/// Prove the song on the tile and look up whether it is saved.
+pub fn spotify_lookup(token: str, title: str, artist: str, now: u64) -> Result<(SpotifyProof, Option<bool>), Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    let p = spotify_proof_from(json_get(SPOTIFY_PLAYING, .Some(token.clone()))?, title, artist)?
+    let saved = spotify_contains_from(spotify_library_call(token, p, "GET", { r => send(r) })?, now)?
+    .Ok((p, saved))
+}
+
+/// Add the library state to a tile. Only a proven, playing Spotify song offers Save.
+pub fn spotify_decorate(mut v: TileSnapshot, saved: Option<bool>, pending: Option<bool>, proven: bool) {
+    let .Some(track) = tile_media(v) else { return }
+    if track.source != MediaSource.Spotify { return }
+    track.saved = if pending.is_some() { pending } else { saved }
+    if track.playing && proven && pending.is_none() {
+        v.actions.push(if saved == .Some(true) { TileAction.SpotifyUnsave } else { TileAction.SpotifySave })
+    }
+    v.payload = LivePayload.Media(track)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Microsoft Graph: mail
+// ---------------------------------------------------------------------------------------------
+
+pub const GRAPH_MAIL: str = r"https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=unreadItemCount"
+// Graph requires the ordered properties first in the filter.
+pub const GRAPH_MESSAGES: str = r"https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$filter=receivedDateTime%20ge%201900-01-01T00:00:00Z%20and%20isRead%20eq%20false&$select=subject,from,receivedDateTime&$orderby=receivedDateTime%20desc&$top=3"
+pub const GRAPH_VIEW: str = "https://graph.microsoft.com/v1.0/me/calendarView?"
+pub const GRAPH_FIELDS: str = "start,end,isAllDay,isCancelled,responseStatus,sensitivity"
+
+@derive(Eq)
+pub struct GraphMessage {
+    pub sender: str = ""
+    pub subject: str = ""
+    pub received: Option<u64> = .None
+}
+
+priv fn graph_rows(v: SVal, key: str) -> Result<Vec<SVal>, Error> {
+    let .Some(x) = v.get(key) else { return .Err(.Failed) }
+    match x {
+        .Arr(rows) => .Ok(rows.clone())
+        _ => .Err(.Failed)
+    }
+}
+
+pub fn graph_unread_from(raw: SVal) -> Result<u32, Error> {
+    let .Some(x) = raw.get("unreadItemCount") else { return .Err(.Failed) }
+    match x {
+        .Int(n) => if n >= 0i64 && n <= 4294967295i64 { .Ok(n.to_u32()) } else { .Err(.Failed) }
+        _ => .Err(.Failed)
+    }
+}
+
+pub fn graph_messages_from(raw: SVal) -> Result<Vec<GraphMessage>, Error> needs { win32.Kernel32Time } {
+    let out: Vec<GraphMessage> = []
+    for m in graph_rows(raw, "value")? {
+        if out.len() == 3u64 { break }
+        let from = m.get("from") ?? SVal.Null
+        let address = from.get("emailAddress") ?? SVal.Null
+        let sender = tile_clean(address.str_field("name") ?? "", 120u64).trim()
+        out.push(GraphMessage {
+            sender: if sender.is_empty() { "Unknown sender" } else { sender.clone() },
+            subject: tile_clean(m.str_field("subject") ?? "", 120u64).trim().clone(),
+            received: timestamp(m.str_field("receivedDateTime") ?? ""),
+        })
+    }
+    .Ok(out)
+}
+
+pub fn graph_unread(token: str) -> Result<u32, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    graph_unread_from(json_get(GRAPH_MAIL, .Some(token.clone()))?)
+}
+
+pub fn graph_messages(token: str) -> Result<Vec<GraphMessage>, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    graph_messages_from(json_get(GRAPH_MESSAGES, .Some(token.clone()))?)
+}
+
+pub fn graph_summary(n: u32, mode: BadgeMode) -> str {
+    if n == 0u32 { return "No unread items" }
+    if mode == BadgeMode.Count { "$n unread" } else { "Unread items" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Microsoft Graph: calendar
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct GraphEvent {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub all_day: bool = false
+    /// Hidden unless titles are allowed and the event is not private.
+    pub title: Option<str> = .None
+}
+
+priv fn graph_instant(event: SVal, key: str) -> Result<u64, Error> needs { win32.Kernel32Time } {
+    let v = event.get(key) ?? SVal.Null
+    let zone = v.get("timeZone") ?? SVal.Null
+    if !zone.is_null() {
+        let name = v.str_field("timeZone") ?? ""
+        if name != "UTC" && name != "Etc/UTC" { return .Err(.Failed) }
+    }
+    let .Some(raw) = v.str_field("dateTime") else { return .Err(.Failed) }
+    let .Some(at) = timestamp(raw) else { return .Err(.Failed) }
+    .Ok(at)
+}
+
+/// Read one calendar row. `.Ok(.None)` for cancelled, declined and out-of-range events.
+pub fn graph_event_from(v: SVal, from: u64, until: u64, titles: bool) -> Result<Option<GraphEvent>, Error> needs { win32.Kernel32Time } {
+    if v.bool_field("isCancelled") == .Some(true) { return .Ok(.None) }
+    let response = v.get("responseStatus") ?? SVal.Null
+    if std.text.eq_ignore_ascii_case(response.str_field("response") ?? "", "declined") { return .Ok(.None) }
+    let start = graph_instant(v, "start")?
+    let end = graph_instant(v, "end")?
+    if end <= start || end <= from || start >= until { return .Ok(.None) }
+    let sensitivity = v.get("sensitivity") ?? SVal.Null
+    let shareable = sensitivity.is_null() || v.str_field("sensitivity") == .Some("normal")
+    let title: Option<str> = .None
+    if titles && shareable {
+        if v.str_field("subject") is .Some(s) { title = .Some(tile_clean(s, 100u64)) }
+    }
+    .Ok(.Some(GraphEvent { start, end, all_day: v.bool_field("isAllDay") ?? false, title }))
+}
+
+priv fn graph_fields(titles: bool) -> str {
+    if titles { "$GRAPH_FIELDS,subject" } else { GRAPH_FIELDS.clone() }
+}
+
+pub fn graph_window(from: u64, until: u64, titles: bool) -> str needs { win32.Kernel32Time } {
+    "${GRAPH_VIEW}startDateTime=${utc(from)}&endDateTime=${utc(until)}&$$select=${graph_fields(titles)}"
+}
+
+/// True when a next-page link asks for exactly what the first request asked for.
+pub fn graph_continuation(link: str, titles: bool, from: u64, until: u64) -> bool needs { win32.Kernel32Time } {
+    if !link.starts_with(GRAPH_VIEW) { return false }
+    let query = link[GRAPH_VIEW.len()..link.len()].clone()
+    if query.is_empty() { return false }
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if b < 33u8 || b > 126u8 || b == '#' || b == 92u8 { return false }
+    }
+    for part in query.split("&") {
+        let at = std.text.find(part, "=") catch { _ => return false }
+        let .Some(key) = decode(part[0u64..at].clone()) else { return false }
+        let raw = part[at + 1u64..part.len()].clone()
+        let page = key == r"$skip" || key == r"$skiptoken" || key == r"$skipToken" || key == r"$top"
+        if page {
+            if raw.is_empty() { return false }
+            continue
+        }
+        let .Some(value) = decode(raw) else { return false }
+        let same = if key == r"$select" { value == graph_fields(titles) }
+            else if key == "startDateTime" { value == utc(from) }
+            else if key == "endDateTime" { value == utc(until) }
+            else { false }
+        if !same { return false }
+    }
+    true
+}
+
+/// A calendar download, one page at a time. Fetch `url`, pass the response to `accept`, and
+/// repeat until it returns true.
+pub struct GraphCalendar {
+    pub url: str = ""
+    pub events: Vec<GraphEvent> = []
+    priv from: u64 = 0u64
+    priv until: u64 = 0u64
+    priv titles: bool = false
+    priv pages: u64 = 0u64
+}
+
+pub fn GraphCalendar.new(from: u64, until: u64, titles: bool) -> GraphCalendar needs { win32.Kernel32Time } {
+    let url = graph_window(from, until, titles)
+    if until > from + 86400u64 { url.push("&$$top=100") }
+    GraphCalendar { url, from, until, titles }
+}
+
+pub fn GraphCalendar.accept(mut c: GraphCalendar, raw: SVal) -> Result<bool, Error> needs { win32.Kernel32Time } {
+    c.pages += 1u64
+    for row in graph_rows(raw, "value")? {
+        if graph_event_from(row, c.from, c.until, c.titles)? is .Some(e) { c.events.push(e.clone()) }
+    }
+    let next = raw.get("@odata.nextLink") ?? SVal.Null
+    if next.is_null() {
+        c.events.sort_by { (a: GraphEvent, b: GraphEvent) -> Ordering =>
+            if a.start == b.start { a.end.cmp(b.end) } else { a.start.cmp(b.start) }
+        }
+        return .Ok(true)
+    }
+    let .Some(link) = raw.str_field("@odata.nextLink") else { return .Err(.Failed) }
+    if c.pages >= 5u64 || !graph_continuation(link, c.titles, c.from, c.until) { return .Err(.Failed) }
+    c.url = link
+    .Ok(false)
+}
+
+pub fn graph_calendar(token: str, from: u64, until: u64, titles: bool) -> Result<Vec<GraphEvent>, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    let c = GraphCalendar.new(from, until, titles)
+    let done = false
+    while !done {
+        let raw = json_get(c.url, .Some(token.clone()))?
+        done = c.accept(raw)?
+    }
+    .Ok(c.events.clone())
+}
+
+/// When the calendar next changes: the nearest start or end, or ten minutes from now.
+pub fn graph_next_boundary(events: [GraphEvent], now: u64) -> u64 {
+    let best: Option<u64> = .None
+    for e in events {
+        for t in [e.start, e.end] {
+            if t > now { best = .Some(std.num.min(best ?? t, t)) }
+        }
+    }
+    best ?? (now + 600u64)
+}
+
+/// When a shown countdown next changes. Follows the event's own minutes, not the clock's.
+pub fn graph_next_display(events: [GraphEvent], now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let shown = 0u64
+    for e in events {
+        if e.end <= now { continue }
+        if shown == 3u64 { break }
+        shown += 1u64
+        let boundary = if e.start > now { e.start } else { e.end }
+        let at = if e.all_day { boundary } else { now + 1u64 + (boundary - now - 1u64) % 60u64 }
+        best = .Some(std.num.min(best ?? at, at))
+    }
+    best
+}
+
+priv fn graph_clock(t: win32.SystemTime) -> str { "${pad2(t.hour)}:${pad2(t.minute)}" }
+
+priv fn graph_date(t: win32.SystemTime) -> str { "${pad2(t.day)}/${pad2(t.month)}" }
+
+priv fn graph_same_day(a: win32.SystemTime, b: win32.SystemTime) -> bool {
+    a.year == b.year && a.month == b.month && a.day == b.day
+}
+
+pub fn graph_local_clock(epoch: u64) -> str needs { win32.Kernel32Time } {
+    let .Some(t) = time(epoch, true) else { return "" }
+    graph_clock(t)
+}
+
+pub fn GraphEvent.countdown(e: GraphEvent, now: u64) -> str {
+    if e.all_day { return "All day" }
+    let ahead = e.start > now
+    let verb = if ahead { "Starts" } else { "Ends" }
+    let when = if ahead { e.start } else { e.end }
+    let minutes = if when > now { (when - now + 59u64) / 60u64 } else { 0u64 }
+    if minutes < 60u64 { return "$verb in ${minutes}m" }
+    let rest = minutes % 60u64
+    let pad = if rest < 10u64 { "0" } else { "" }
+    "$verb in ${minutes / 60u64}h $pad${rest}m"
+}
+
+/// The range text, from the local times of now, the start and the end.
+pub fn GraphEvent.range_at(e: GraphEvent, now: u64, today: win32.SystemTime, start: win32.SystemTime, end: win32.SystemTime) -> str {
+    if e.all_day { return if e.start <= now { "Today" } else { graph_date(start) } }
+    let prefix = if graph_same_day(today, start) { "Today" } else { graph_date(start) }
+    let last = if graph_same_day(start, end) { "" } else { "${graph_date(end)} " }
+    "$prefix ${graph_clock(start)}–$last${graph_clock(end)}"
+}
+
+pub fn GraphEvent.range(e: GraphEvent, now: u64) -> str needs { win32.Kernel32Time } {
+    let .Some(today) = time(now, true) else { return "" }
+    let .Some(start) = time(e.start, true) else { return "" }
+    let .Some(end) = time(e.end, true) else { return "" }
+    e.range_at(now, today, start, end)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote sources: Weather, Mail and Calendar
+// ---------------------------------------------------------------------------------------------
+
+/// Retry state of one binding. It outlives a resize, so resizing cannot skip a Retry-After.
+@derive(Copy, Eq)
+pub struct RemoteGate {
+    pub retry_ns: u64 = 0u64
+    pub attempts: u32 = 0u32
+}
+
+/// Nanoseconds until the next attempt, or `.None` when one is allowed.
+pub fn RemoteGate.remaining(g: RemoteGate, now_ns: u64) -> Option<u64> {
+    if g.retry_ns > now_ns { .Some(g.retry_ns - now_ns) } else { .None }
+}
+
+/// Record a failure. Returns when to try again.
+pub fn RemoteGate.fail_with(mut g: RemoteGate, e: Error, now_ns: u64) -> u64 {
+    g.retry_ns = now_ns + e.delay(g.attempts) * TILE_SECOND
+    if g.attempts < 1000u32 { g.attempts += 1u32 }
+    g.retry_ns
+}
+
+pub fn RemoteGate.reset(mut g: RemoteGate) {
+    g.retry_ns = 0u64
+    g.attempts = 0u32
+}
+
+/// The next tile, when to run again, and whether the source stopped until a new sign-in.
+pub struct RemoteStep {
+    pub view: TileSnapshot = TileSnapshot {}
+    pub due_ns: u64 = 0u64
+    pub done: bool = false
+}
+
+priv fn remote_open_action(g: SVal) -> TileAction {
+    if g.bool_field("web") == .Some(true) { TileAction.OpenWeb } else { TileAction.OpenApp }
+}
+
+/// A successful update. `ttl` and `interval` are seconds.
+pub fn remote_active(shown: TileSnapshot, g: SVal, move payload: LivePayload, ttl: u64, interval: u64, now_ns: u64) -> RemoteStep {
+    let wait = std.num.max(interval, 1u64)
+    let v = TileSnapshot {
+        binding_id: shown.binding_id.clone(),
+        provider: shown.provider.clone(),
+        generation: shown.generation,
+        status: TileStatus.Active,
+        checked_ns: now_ns,
+        expires_ns: now_ns + ttl * TILE_SECOND,
+        next_ns: .Some(now_ns + wait * TILE_SECOND),
+    }
+    if payload is .Weather(f) { v.source_time = .Some(f.model) }
+    let open_with = if v.provider == "Weather" { TileAction.OpenForecast } else { remote_open_action(g) }
+    v.actions = [TileAction.RefreshTile, open_with]
+    if v.provider == "Mail" { v.account = g.str_field("account") }
+    v.payload = payload
+    RemoteStep { view: v, due_ns: now_ns + wait * TILE_SECOND }
+}
+
+/// A failure that will be retried. An old mail count is never shown as current.
+pub fn remote_failed(shown: TileSnapshot, g: SVal, mut gate: RemoteGate, e: Error, now_ns: u64) -> RemoteStep {
+    let due = gate.fail_with(e, now_ns)
+    let v = shown.clone()
+    v.fail_update(now_ns, true)
+    v.status = TileStatus.Error { message: "Update failed", retry_eligible: false }
+    v.next_ns = .Some(due)
+    if v.provider == "Mail" {
+        v.messages = []
+        v.payload = LivePayload.Empty
+        v.actions = [remote_open_action(g)]
+        v.expires_ns = due
+        v.account = g.str_field("account")
+    }
+    RemoteStep { view: v, due_ns: due }
+}
+
+/// The account must sign in again. Nothing of the old content stays.
+pub fn remote_signed_out(shown: TileSnapshot, g: SVal) -> RemoteStep {
+    let v = shown.clone()
+    if v.provider == "Mail" { v.account = g.str_field("account") }
+    v.clear(TileStatus.Error { message: "Sign in again", retry_eligible: false })
+    RemoteStep { view: v, done: true }
+}
+
+/// True when the time zone or the wall clock moved, which makes shown event times wrong.
+pub fn remote_clock_moved(old_offset: i64, new_offset: i64, before: u64, now: u64) -> bool {
+    let gap = if now > before { now - before } else { before - now }
+    old_offset != new_offset || gap > 90u64
+}
+
+/// Refresh the tokens of `g` when needed, and store them. A grant that was revoked or replaced
+/// meanwhile is not brought back.
+pub fn remote_authorize(store: Store, id: str, mut g: SVal, now: u64) -> Result<(), Error> needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    let next = authorize(g, now)?
+    if !SVal.eq(next, g) {
+        if store.replace(id, g, next).is_none() { return .Err(.Reauth) }
+    }
+    g = next
+    .Ok(())
+}
+
+/// Remove the tokens of `g`, here and in the store.
+pub fn remote_revoke(store: Store, id: str, mut g: SVal) needs { std.sys.Fs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+    let next = clear(g)
+    if SVal.eq(next, g) { return }
+    if store.replace(id, g, next).is_none() {
+        // Another writer may only have held the lock. Try once more while the tokens are there.
+        if store.get(id) is .Some(kept) {
+            if SVal.eq(kept, g) { let _ = store.replace(id, g, next) }
+        }
+    }
+    g = next
+}
+
+priv fn remote_fetch(store: Store, shown: TileSnapshot, demand: TileDemand, mut g: SVal, now: u64, now_ns: u64) -> Result<RemoteStep, Error> needs { std.sys.Fs, std.sys.Clock, win32.Crypt32, win32.Kernel32Mem, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    if shown.provider == "Weather" {
+        let f = forecast(g, now)?
+        let ttl = if f.valid_until > now { std.num.min(f.valid_until - now, 7200u64) } else { 0u64 }
+        return .Ok(remote_active(shown, g, LivePayload.Weather(f), ttl, std.num.min(ttl, 1800u64), now_ns))
+    }
+    remote_authorize(store, shown.binding_id, mut g, now)?
+    let .Some(token) = g.str_field("access") else { return .Err(.Reauth) }
+    let titles = g.bool_field("titles") == .Some(true)
+    if shown.provider == "Mail" {
+        let n = graph_unread(token)?
+        let messages: Vec<GraphMessage> = []
+        if n > 0u32 && titles && demand.detail != TileDetail.Still { messages = graph_messages(token)? }
+        let step = remote_active(shown, g, LivePayload.Mail(n), 600u64, 300u64, now_ns)
+        step.view.messages = messages
+        return .Ok(step)
+    }
+    if shown.provider != "Calendar" { return .Err(.Failed) }
+    let (from, until) = demand.calendar_range ?? (now, now + 86400u64)
+    let events = graph_calendar(token, from, until, titles)?
+    let wait = std.num.min(graph_next_boundary(events.view_of(), now) - now, 600u64)
+    .Ok(remote_active(shown, g, LivePayload.Calendar(events), 900u64, wait, now_ns))
+}
+
+/// Run one update of a Weather, Mail or Calendar tile. `g` keeps refreshed tokens.
+pub fn remote_step(store: Store, shown: TileSnapshot, demand: TileDemand, mut g: SVal, mut gate: RemoteGate, now: u64, now_ns: u64) -> RemoteStep needs { std.sys.Fs, std.sys.Clock, win32.Crypt32, win32.Kernel32Mem, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+    if gate.remaining(now_ns) is .Some(wait) {
+        let v = shown.clone()
+        v.status = TileStatus.Error { message: "Waiting to retry", retry_eligible: false }
+        v.next_ns = .Some(now_ns + wait)
+        if v.provider == "Mail" { v.account = g.str_field("account") }
+        return RemoteStep { view: v, due_ns: now_ns + wait }
+    }
+    let fetched = remote_fetch(store, shown, demand, mut g, now, now_ns)
+    match move fetched {
+        .Ok(step) => {
+            gate.reset()
+            step
+        }
+        .Err(e) => {
+            if e == Error.Reauth && shown.provider != "Weather" {
+                let step = remote_signed_out(shown, g)
+                remote_revoke(store, shown.binding_id, mut g)
+                return step
+            }
+            remote_failed(shown, g, mut gate, e, now_ns)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Photos
+// ---------------------------------------------------------------------------------------------
+
+priv const PHOTO_MAX_FILES: u64 = 16384u64
+priv const PHOTO_MAX_BYTES: u64 = 67108864u64
+priv const PHOTO_MAX_PIXELS: u64 = 100000000u64
+/// Seconds between photos on a rotating tile.
+pub const PHOTO_INTERVAL: u64 = 60u64
+
+/// A plain file name: one path part, without a trailing dot or space.
+pub fn photo_component(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == '/' || b == 92u8 || b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' { return false }
+    }
+    true
+}
+
+/// A plain file name with a picture extension.
+pub fn photo_supported(name: str) -> bool {
+    if !photo_component(name) { return false }
+    let low = ascii_lower_str(name)
+    for ext in [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"] {
+        if low.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// The longest side to decode for a tile.
+pub fn photo_bound(detail: TileDetail) -> u32 {
+    match detail {
+        .Still => 104u32
+        .Compact => 220u32
+        .Full => 512u32
+    }
+}
+
+/// Scale a size so that its longest side is at most `bound`.
+pub fn photo_fit(w: u32, h: u32, bound: u32) -> (u32, u32) {
+    let longest = std.num.max(w, h).to_u64()
+    let limit = bound.to_u64()
+    if longest <= limit { return (w, h) }
+    let sw = (w.to_u64() * limit + longest / 2u64) / longest
+    let sh = (h.to_u64() * limit + longest / 2u64) / longest
+    (std.num.max(sw, 1u64).to_u32(), std.num.max(sh, 1u64).to_u32())
+}
+
+/// The order to try files in: from the current one, or from the one after it.
+pub fn photo_order(files: [str], current: Option<str>, next: bool) -> Vec<str> {
+    let n = files.len()
+    let start = 0u64
+    if current is .Some(name) {
+        for i in 0..n {
+            if files[i] == name { start = if next { i + 1u64 } else { i } }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..n { out.push(files[(start + i) % n].clone()) }
+    out
+}
+
+/// The EXIF orientation of a JPEG, 1 to 8. The decoder does not apply it.
+pub fn photo_orientation(b: [u8]) -> u32 {
+    let n = b.len()
+    if n < 4u64 || b[0] != 0xFFu8 || b[1] != 0xD8u8 { return 1u32 }
+    let at = 2u64
+    while at + 4u64 <= n && b[at] == 0xFFu8 {
+        let marker = b[at + 1u64]
+        if marker == 0xDAu8 || marker == 0xD9u8 { return 1u32 }
+        let size = b[at + 2u64].to_u64() * 256u64 + b[at + 3u64].to_u64()
+        let end = at + 2u64 + size
+        if size < 2u64 || end > n { return 1u32 }
+        // An APP1 segment that starts with "Exif", then two zero bytes.
+        if marker == 0xE1u8 && size >= 16u64 && b[at + 4u64] == 'E' && b[at + 5u64] == 'x' && b[at + 6u64] == 'i' && b[at + 7u64] == 'f' {
+            return photo_tiff_orientation(b[at + 10u64..end])
+        }
+        at = end
+    }
+    1u32
+}
+
+priv fn photo_tiff_orientation(b: [u8]) -> u32 {
+    let n = b.len()
+    if n < 14u64 { return 1u32 }
+    let little = b[0] == 'I'
+    let dir = photo_int(b, 4u64, 4u64, little)
+    if dir + 2u64 > n { return 1u32 }
+    for i in 0..photo_int(b, dir, 2u64, little) {
+        let row = dir + 2u64 + i * 12u64
+        if row + 12u64 > n { return 1u32 }
+        if photo_int(b, row, 2u64, little) == 274u64 {
+            let v = photo_int(b, row + 8u64, 2u64, little)
+            return if v >= 1u64 && v <= 8u64 { v.to_u32() } else { 1u32 }
+        }
+    }
+    1u32
+}
+
+priv fn photo_int(b: [u8], at: u64, size: u64, little: bool) -> u64 {
+    let v = 0u64
+    for i in 0..size {
+        let from = if little { at + size - 1u64 - i } else { at + i }
+        v = v * 256u64 + b[from].to_u64()
+    }
+    v
+}
+
+/// Turn an image upright.
+pub fn photo_upright(move im: Icon, orientation: u32) -> Icon {
+    if orientation < 2u32 || orientation > 8u32 { return im }
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    let turned = orientation >= 5u32
+    let ow = if turned { h } else { w }
+    let oh = if turned { w } else { h }
+    let rgba: Vec<u8> = Vec.with_capacity(ow * oh * 4u64)
+    for y in 0..oh {
+        for x in 0..ow {
+            // Where this output pixel comes from.
+            let (sx, sy) = match orientation {
+                2u32 => (w - 1u64 - x, y)
+                3u32 => (w - 1u64 - x, h - 1u64 - y)
+                4u32 => (x, h - 1u64 - y)
+                5u32 => (y, x)
+                6u32 => (y, h - 1u64 - x)
+                7u32 => (w - 1u64 - y, h - 1u64 - x)
+                _ => (w - 1u64 - y, x)
+            }
+            let from = (sy * w + sx) * 4u64
+            for c in 0..4u64 { rgba.push(im.rgba[from + c]) }
+        }
+    }
+    Icon { w: ow.to_u32(), h: oh.to_u32(), rgba }
+}
+
+/// Decode a picture, scaled so that its longest side is at most `bound`, and upright.
+pub fn photo_decode_bytes(bytes: [u8], bound: u32) -> Option<Icon> {
+    let caps = image.Caps { max_pixels: PHOTO_MAX_PIXELS }
+    let full = image.decode(bytes, caps) catch { _ => return .None }
+    let (w, h) = photo_fit(full.w, full.h, bound)
+    if w == full.w && h == full.h {
+        return .Some(photo_upright(Icon { w, h, rgba: full.pixels.clone() }, photo_orientation(bytes)))
+    }
+    let small = image.resize(full, w, h) catch { _ => return .None }
+    .Some(photo_upright(Icon { w, h, rgba: small.pixels.clone() }, photo_orientation(bytes)))
+}
+
+priv fn photo_zero_id() -> (u64, u64, u64) { (0u64, 0u64, 0u64) }
+
+/// A folder the user allowed, and the photo shown from it.
+pub struct PhotoFolder {
+    pub root: str = ""
+    pub current: Option<str> = .None
+    /// Identity, time and size of the current file.
+    priv current_id: str = ""
+    priv root_id: (u64, u64, u64) = photo_zero_id()
+    priv listed_ns: i64 = 0i64
+}
+
+pub struct PhotoPick {
+    pub art: Icon = Icon {}
+    /// True when there is another photo to go to.
+    pub multiple: bool = false
+}
+
+// Volume and file index of a folder, as stored in a grant: volume, index high, index low.
+priv fn photo_root_id(root: str) -> Option<(u64, u64, u64)> needs { std.sys.Fs, win32.Kernel32 } {
+    let attrs = win32.local_attrs(root)
+    if attrs == win32.INVALID_FILE_ATTRIBUTES || (attrs & win32.FILE_ATTRIBUTE_DIRECTORY) == 0u32 { return .None }
+    let st = std.sys.Fs.stat(root) catch { _ => return .None }
+    if !(st.kind is .Dir) { return .None }
+    .Some((st.dev & 4294967295u64, st.inode >> 32u64, st.inode & 4294967295u64))
+}
+
+/// Grant one folder, without its subfolders. It is tied to the folder itself, so a different
+/// folder that later takes the same path is refused.
+pub fn photo_grant(root: str) -> Option<SVal> needs { std.sys.Fs, win32.Kernel32 } {
+    let .Some(id) = photo_root_id(root) else { return .None }
+    let zero = SVal.Int(0)
+    let stamp: Vec<SVal> = [sval_u64(id.0), sval_u64(id.1), sval_u64(id.2), zero.clone(), zero.clone(), zero.clone()]
+    .Some(SVal.Obj([
+        ("provider", SVal.Str("Photos")),
+        ("root", sval_str(root)),
+        ("stamp", SVal.Arr(stamp)),
+        ("still", SVal.Bool(false)),
+        ("rotate", SVal.Bool(false)),
+    ]))
+}
+
+/// Give an automatic grant the user's Pictures folder. A grant with a folder is returned as is.
+pub fn photo_resolve(g: SVal, simulated: bool) -> Option<SVal> needs { std.sys.Fs, win32.Kernel32, win32.Shell32, win32.Ole32, std.Unsafe } {
+    if !(g.get("root") ?? SVal.Null).is_null() { return .Some(g.clone()) }
+    if simulated { return .None }
+    let root = win32.known_folder(win32.FOLDERID_PICTURES)
+    let .Some(found) = photo_grant(root) else { return .None }
+    .Some(g.set("root", found.get("root") ?? SVal.Null).set("stamp", found.get("stamp") ?? SVal.Null))
+}
+
+pub fn PhotoFolder.from_grant(g: SVal) -> Option<PhotoFolder> {
+    let .Some(root) = g.str_field("root") else { return .None }
+    let .Some(stamp) = g.get("stamp") else { return .None }
+    let ids: Vec<u64> = []
+    match stamp {
+        .Arr(rows) => {
+            for r in rows {
+                match r {
+                    .Int(n) => {
+                        if n < 0i64 { return .None }
+                        ids.push(n.to_u64())
+                    }
+                    _ => return .None
+                }
+            }
+        }
+        _ => return .None
+    }
+    if ids.len() != 6u64 { return .None }
+    .Some(PhotoFolder { root, root_id: (ids[0], ids[1], ids[2]) })
+}
+
+/// True while the granted folder is still the one at its path.
+pub fn PhotoFolder.available(f: PhotoFolder) -> bool needs { std.sys.Fs, win32.Kernel32 } {
+    let .Some(id) = photo_root_id(f.root) else { return false }
+    id.0 == f.root_id.0 && id.1 == f.root_id.1 && id.2 == f.root_id.2
+}
+
+/// True when files were added, removed or renamed since the last call.
+pub fn PhotoFolder.changed(mut f: PhotoFolder) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(f.root) catch { _ => return true }
+    let moved = st.modified.ns != f.listed_ns
+    f.listed_ns = st.modified.ns
+    moved
+}
+
+/// The picture files of the folder, sorted by name.
+pub fn PhotoFolder.files(f: PhotoFolder) -> Vec<str> needs { std.sys.Fs, win32.Kernel32 } {
+    let out: Vec<str> = []
+    if !f.available() { return out }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(f.root) catch { _ => [] }
+    for e in entries {
+        if out.len() >= PHOTO_MAX_FILES { break }
+        if e.kind is .File && photo_supported(e.name) { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn PhotoFolder.path_of(f: PhotoFolder, name: str) -> str {
+    if f.root.ends_with("\\") { "${f.root}$name" } else { "${f.root}\\$name" }
+}
+
+// Identity of a readable photo. Empty for links, cloud-only files and files that are too large.
+priv fn photo_file_id(path: str) -> str needs { std.sys.Fs, win32.Kernel32 } {
+    if !win32.local_file(path) { return "" }
+    let st = std.sys.Fs.stat(path) catch { _ => return "" }
+    if st.len == 0u64 || st.len > PHOTO_MAX_BYTES { return "" }
+    "${st.dev}:${st.inode_hi}:${st.inode}:${st.modified.ns}:${st.len}"
+}
+
+pub fn PhotoFolder.decode_file(f: PhotoFolder, name: str, bound: u32) -> Option<Icon> needs { std.sys.Fs, win32.Kernel32 } {
+    if !photo_supported(name) || !f.available() { return .None }
+    let path = f.path_of(name)
+    if photo_file_id(path).is_empty() { return .None }
+    let raw = std.sys.Fs.read_regular_bounded(path, PHOTO_MAX_BYTES) catch { _ => return .None }
+    photo_decode_bytes(raw.view_of(), bound)
+}
+
+/// True while the shown photo is unchanged on disk.
+pub fn PhotoFolder.check(f: PhotoFolder) -> bool needs { std.sys.Fs, win32.Kernel32 } {
+    let .Some(name) = f.current.clone() else { return false }
+    f.available() && !f.current_id.is_empty() && photo_file_id(f.path_of(name)) == f.current_id
+}
+
+/// Pick the photo to show. Files that do not decode are skipped. A second photo must decode too
+/// before Next is offered, because an extension proves nothing.
+pub fn PhotoFolder.select(mut f: PhotoFolder, next: bool, detail: TileDetail, rotate: bool) -> Option<PhotoPick> needs { std.sys.Fs, win32.Kernel32 } {
+    let order = photo_order(f.files().view_of(), f.current, next)
+    f.current = .None
+    f.current_id = ""
+    let picked: Option<Icon> = .None
+    let multiple = false
+    for name in order {
+        if picked.is_some() {
+            if f.decode_file(name, 32u32) is .Some(_) {
+                multiple = true
+                break
+            }
+            continue
+        }
+        let id = photo_file_id(f.path_of(name))
+        let .Some(art) = f.decode_file(name, photo_bound(detail)) else { continue }
+        picked = .Some(art)
+        f.current = .Some(name.clone())
+        f.current_id = id
+        if detail != TileDetail.Full && !rotate { break }
+    }
+    let .Some(art) = picked else { return .None }
+    .Some(PhotoPick { art, multiple })
+}
+
+/// Open the shown photo, or its folder with the photo selected.
+pub fn PhotoFolder.open_current(f: PhotoFolder, in_folder: bool) -> bool needs { std.sys.Fs, win32.Kernel32, win32.Shell32, win32.Ole32, std.Unsafe } {
+    if !f.check() { return false }
+    let path = f.path_of(f.current.clone() ?? "")
+    if in_folder { win32.reveal_file(path) } else { win32.shell_open("open", path, "", "") }
+}
+
+/// True when a tile may show photos at all. A Small tile needs its own permission.
+pub fn photo_allowed(g: SVal, detail: TileDetail) -> bool {
+    detail != TileDetail.Still || g.bool_field("still") == .Some(true)
+}
+
+pub fn photo_rotates(g: SVal, demand: TileDemand) -> bool {
+    demand.detail != TileDetail.Still && !demand.reduced && g.bool_field("rotate") == .Some(true)
+}
+
+/// Fill a tile from a picked photo. No name or path reaches the snapshot.
+pub fn photo_show(move pick: Option<PhotoPick>, detail: TileDetail, move view: TileSnapshot) -> TileSnapshot {
+    let .Some(p) = pick else { return view }
+    view.status = TileStatus.Active
+    view.payload = LivePayload.Photos(detail == TileDetail.Still)
+    if detail == TileDetail.Full {
+        view.actions = if p.multiple {
+            [TileAction.PhotoOpenCurrent, TileAction.PhotoNext, TileAction.PhotoOpenFolder]
+        } else {
+            [TileAction.PhotoOpenCurrent, TileAction.PhotoOpenFolder]
+        }
+    }
+    view.artwork = .Some(p.art.clone())
+    view
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live registry
+// ---------------------------------------------------------------------------------------------
+
+/// A message from a source.
+pub enum TileUpdate {
+    Replace(TileSnapshot)
+    /// Only playback or the timeline changed. The song and its artwork are kept.
+    Playback(TileSnapshot)
+    /// The shown content was checked and is still right.
+    Validated
+    Failed(bool)
+    ActionFailed
+    SignIn
+}
+
+/// A command waiting for its source, with the snapshot it was given on.
+@derive(Copy, Eq)
+pub struct TileCommand {
+    pub action: TileAction
+    pub checked_ns: u64
+}
+
+pub struct LiveSlot {
+    pub binding: AdapterBinding = AdapterBinding.None
+    pub demand: TileDemand = TileDemand {}
+    pub view: TileSnapshot = TileSnapshot {}
+    pub gate: RemoteGate = RemoteGate {}
+    pub pending: Option<TileCommand> = .None
+}
+
+/// Every running source. One source serves all tiles with the same binding.
+pub struct LiveTiles {
+    pub locked: bool = false
+    pub slots: Vec<LiveSlot> = []
+    pub blocked: Vec<AdapterBinding> = []
+    priv gates: Map<AdapterBinding, RemoteGate> = Map.new()
+    priv generation: u64 = 0u64
+}
+
+pub fn LiveTiles.new() -> LiveTiles { LiveTiles {} }
+
+pub fn LiveTiles.find(l: LiveTiles, binding: AdapterBinding) -> Option<u64> {
+    for i in 0..l.slots.len() {
+        if l.slots[i].binding == binding { return .Some(i) }
+    }
+    .None
+}
+
+// The badge of a source that stopped must not outlive it.
+priv fn tile_forget(v: TileSnapshot, now_ns: u64, mut feed: AttentionFeed) {
+    let gone = AttentionRecord { state: AttentionState.Unknown, checked_ns: now_ns, expires_ns: now_ns, disclosure_allowed: false }
+    if v.provider == "Mail" && v.account is .Some(account) { feed.inbox(v.binding_id, account, gone) }
+    if v.provider == "ToDo" && v.subject_id is .Some(id) {
+        let key = AttentionKey { provider: "ToDo", binding_id: v.binding_id.clone(), subject_id: id.clone() }
+        feed.publish(move key, gone)
+    }
+}
+
+/// Match the running sources to what is visible. Returns the bindings that need a new source.
+/// A source whose demand changed is replaced, but its retry state is kept.
+pub fn LiveTiles.sync(mut l: LiveTiles, requests: Map<AdapterBinding, TileDemand>, now_ns: u64, mut feed: AttentionFeed) -> Vec<AdapterBinding> {
+    let kept: Vec<LiveSlot> = []
+    for i in 0..l.slots.len() {
+        let slot = l.slots[i].clone()
+        let wanted = requests.lookup(slot.binding)
+        if !l.locked && wanted == .Some(slot.demand.clone()) {
+            kept.push(slot)
+        } else {
+            l.gates.insert(slot.binding.clone(), slot.gate)
+            tile_forget(slot.view, now_ns, mut feed)
+        }
+    }
+    l.slots = kept
+    let started: Vec<AdapterBinding> = []
+    if l.locked { return started }
+    for key in requests.keys_view() {
+        if l.find(key) is .Some(_) { continue }
+        let .Some(demand) = requests.lookup(key) else { continue }
+        l.generation += 1u64
+        l.slots.push(LiveSlot {
+            binding: key.clone(),
+            demand,
+            view: TileSnapshot.empty(key, l.generation, TileStatus.Inactive, now_ns),
+            gate: l.gates.lookup(key) ?? RemoteGate {},
+        })
+        started.push(key.clone())
+    }
+    started
+}
+
+priv fn tile_publish(v: TileSnapshot, previous: Option<str>, now_ns: u64, mut feed: AttentionFeed) {
+    if v.provider == "ToDo" { todo_publish(v, previous, mut feed) }
+    if v.account is .Some(account) {
+        let state = match v.payload {
+            .Mail(n) => if n == 0u32 { AttentionState.Clear } else { AttentionState.Count(n) }
+            _ => AttentionState.Unknown
+        }
+        let checked = if state == AttentionState.Unknown { now_ns } else { v.checked_ns }
+        feed.inbox(v.binding_id, account, AttentionRecord { state, checked_ns: checked, expires_ns: v.expires_ns, disclosure_allowed: true })
+    }
+}
+
+/// Take a message from a source. Messages from a source that was replaced are dropped. Returns a
+/// notice for the user, if there is one.
+pub fn LiveTiles.apply(mut l: LiveTiles, binding: AdapterBinding, generation: u64, move update: TileUpdate, now_ns: u64, mut feed: AttentionFeed) -> Option<str> {
+    if l.locked { return .None }
+    let .Some(i) = l.find(binding) else { return .None }
+    if l.slots[i].view.generation != generation { return .None }
+    match move update {
+        .Replace(next) => {
+            tile_publish(next, l.slots[i].view.subject_id, now_ns, mut feed)
+            l.slots[i].view = next
+        }
+        .Playback(next) => {
+            let v = next
+            if tile_media(v) is .Some(fresh) {
+                if tile_media(l.slots[i].view) is .Some(shown) {
+                    let merged = fresh.clone()
+                    merged.title = shown.title.clone()
+                    merged.artist = shown.artist.clone()
+                    merged.album = shown.album.clone()
+                    if merged.source_app.is_empty() { merged.source_app = shown.source_app.clone() }
+                    v.payload = LivePayload.Media(merged)
+                    v.artwork = l.slots[i].view.artwork.clone()
+                }
+            }
+            l.slots[i].view = v
+        }
+        .Validated => {
+            if l.slots[i].view.status == TileStatus.Active {
+                l.slots[i].view.checked_ns = now_ns
+                l.slots[i].view.expires_ns = now_ns + TILE_HOLD_NS
+                if l.slots[i].view.provider == "ToDo" { todo_publish(l.slots[i].view, .None, mut feed) }
+            }
+        }
+        .Failed(transient) => l.slots[i].view.fail_update(now_ns, transient)
+        .ActionFailed => return .Some("Couldn’t complete the tile action")
+        .SignIn => return .Some("Sign in again for Spotify Save")
+    }
+    .None
+}
+
+/// Clear expired content. True when a tile changed.
+pub fn LiveTiles.expire(mut l: LiveTiles, now: u64, now_ns: u64, mut feed: AttentionFeed) -> bool {
+    let dirty = false
+    for i in 0..l.slots.len() {
+        if !l.slots[i].view.expire(now, now_ns) { continue }
+        dirty = true
+        if l.slots[i].view.provider == "ToDo" { todo_publish(l.slots[i].view, .None, mut feed) }
+    }
+    dirty
+}
+
+/// The slot a tile may draw from. A Small tile shows live content only for photos and music.
+pub fn LiveTiles.visible(l: LiveTiles, tile: AppTile) -> Option<u64> {
+    let .Some(i) = l.find(tile.adapter) else { return .None }
+    if l.locked || tile.live_disabled { return .None }
+    if !l.slots[i].demand.views.contains((tile.layout.instance_id.clone(), tile.layout.size)) { return .None }
+    if tile.layout.size == TileSize.Small {
+        let small = match l.slots[i].view.payload {
+            .Photos(still) => still
+            .Media(_) => true
+            _ => false
+        }
+        if !small { return .None }
+    }
+    .Some(i)
+}
+
+/// The slot for a taskbar widget or a settings page, which have no tile size.
+pub fn LiveTiles.widget(l: LiveTiles, tile: AppTile) -> Option<u64> {
+    if l.locked || tile.live_disabled || l.blocked.contains(tile.adapter) { return .None }
+    l.find(tile.adapter)
+}
+
+/// The slot whose To Do views the user can choose from.
+pub fn LiveTiles.todo_views(l: LiveTiles, tile: AppTile) -> Option<u64> {
+    if l.locked || tile.live_disabled { return .None }
+    let .Some(i) = l.find(tile.adapter) else { return .None }
+    if l.slots[i].view.provider == "ToDo" { .Some(i) } else { .None }
+}
+
+/// The slot of the taskbar's now-playing source, while a named song is loaded.
+pub fn LiveTiles.now_playing(l: LiveTiles) -> Option<u64> {
+    if l.locked { return .None }
+    for i in 0..l.slots.len() {
+        if !(l.slots[i].binding is .NowPlaying(_)) || l.slots[i].view.status != TileStatus.Active { continue }
+        if tile_media(l.slots[i].view) is .Some(m) {
+            if !m.title.trim().is_empty() { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Queue an action the user chose. It is refused when the tile changed since it was drawn.
+pub fn LiveTiles.invoke(mut l: LiveTiles, key: AdapterBinding, generation: u64, checked_ns: u64, action: TileAction, now_ns: u64) -> bool {
+    if l.locked { return false }
+    let .Some(i) = l.find(key) else { return false }
+    let refresh = l.slots[i].view.provider == "ToDo" && action == TileAction.RefreshTile
+    if l.slots[i].view.generation != generation || l.slots[i].view.checked_ns != checked_ns { return false }
+    if l.slots[i].view.expires_ns <= now_ns && !refresh { return false }
+    if !l.slots[i].view.actions.contains(action) || l.slots[i].pending.is_some() { return false }
+    l.slots[i].pending = .Some(TileCommand { action, checked_ns })
+    true
+}
+
+/// Queue a player action for the song that was drawn, and show its result at once.
+pub fn LiveTiles.media_action(mut l: LiveTiles, key: AdapterBinding, generation: u64, track_ns: u64, action: TileAction, now_ns: u64) -> bool {
+    if l.locked { return false }
+    let .Some(i) = l.find(key) else { return false }
+    let .Some(track) = tile_media(l.slots[i].view) else { return false }
+    if l.slots[i].view.generation != generation || track.track_ns != track_ns { return false }
+    if now_ns >= l.slots[i].view.expires_ns || l.slots[i].view.status != TileStatus.Active { return false }
+    let seek = match action {
+        .SpotifySeek(r) => track.can_seek && r.is_finite()
+        _ => false
+    }
+    if !seek && !l.slots[i].view.actions.contains(action) { return false }
+    if l.slots[i].pending.is_some() { return false }
+    l.slots[i].pending = .Some(TileCommand { action, checked_ns: l.slots[i].view.checked_ns })
+    match action {
+        .SpotifySeek(r) => {
+            track.position_ms = media_seek_ms(track.duration_ms, r)
+            l.slots[i].view.checked_ns = now_ns
+        }
+        .SpotifySave | .SpotifyUnsave => {
+            track.saved = .Some(action == TileAction.SpotifySave)
+            l.slots[i].view.actions.retain { a => a != action }
+        }
+        _ => {}
+    }
+    l.slots[i].view.payload = LivePayload.Media(track)
+    true
+}
+
+/// Hand the waiting command to its source.
+pub fn LiveTiles.take_command(mut l: LiveTiles, slot: u64) -> Option<TileCommand> {
+    let command = l.slots[slot].pending
+    l.slots[slot].pending = .None
+    command
+}
+
+/// Stop a source, so that the next `sync` starts it again.
+pub fn LiveTiles.invalidate(mut l: LiveTiles, key: AdapterBinding, now_ns: u64, mut feed: AttentionFeed) {
+    let kept: Vec<LiveSlot> = []
+    for i in 0..l.slots.len() {
+        let slot = l.slots[i].clone()
+        if slot.binding == key {
+            l.gates.insert(key.clone(), slot.gate)
+            tile_forget(slot.view, now_ns, mut feed)
+        } else {
+            kept.push(slot)
+        }
+    }
+    l.slots = kept
+}
+
+/// Stop a source whose grant is gone, and forget its retry state.
+pub fn LiveTiles.disconnect(mut l: LiveTiles, key: AdapterBinding, now_ns: u64, mut feed: AttentionFeed) {
+    l.invalidate(key, now_ns, mut feed)
+    let _ = l.gates.remove(key)
+}
+
+/// Drop all content when the session locks. The caller also replaces its `AttentionFeed`.
+pub fn LiveTiles.lock(mut l: LiveTiles) {
+    l.locked = true
+    l.slots = []
+}
+
+pub fn LiveTiles.unlock(mut l: LiveTiles) { l.locked = false }
+
+// ---------------------------------------------------------------------------------------------
+// Tile text
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct TileLine {
+    pub primary: str = ""
+    pub secondary: str = ""
+}
+
+/// The text of a tile at one size, ready to draw or to read aloud.
+@derive(Eq)
+pub struct TileData {
+    pub provider: str = ""
+    pub heading: str = ""
+    pub detail: str = ""
+    pub lines: Vec<TileLine> = []
+    pub warning: Option<str> = .None
+    /// Played part of a song, 0 to 1.
+    pub progress: Option<f32> = .None
+}
+
+priv fn tile_media_data(mut out: TileData, m: MediaTrack) {
+    out.heading = m.title.clone()
+    out.detail = m.artist.clone()
+    out.lines.push(TileLine { primary: m.source.display_label(m.source_app), secondary: m.album.clone() })
+    if m.duration_ms > 0u64 {
+        out.progress = .Some((m.position_ms.to_f64() / m.duration_ms.to_f64()).to_f32())
+    }
+}
+
+priv fn tile_weather_data(mut out: TileData, f: Forecast, size: TileSize) {
+    out.heading = f.temp.clone()
+    out.detail = f.condition.clone()
+    out.lines.push(TileLine { primary: f.city.clone(), secondary: f.range.clone() })
+    if size == TileSize.Wide {
+        for h in f.hours { out.lines.push(TileLine { primary: h.0.clone(), secondary: h.1.clone() }) }
+    }
+    if size == TileSize.Large {
+        for d in f.days { out.lines.push(TileLine { primary: d.label.clone(), secondary: "${d.high} / ${d.low}" }) }
+    }
+}
+
+priv fn tile_calendar_data(mut out: TileData, events: [GraphEvent], size: TileSize, now: u64) needs { win32.Kernel32Time } {
+    let room = if size == TileSize.Large { 4u64 } else { 1u64 }
+    for e in events {
+        if e.end <= now { continue }
+        if out.lines.len() == room { break }
+        let title = e.title.clone() ?? "Busy"
+        if out.lines.is_empty() {
+            let left = e.countdown(now)
+            out.heading = title.clone()
+            out.detail = if left.starts_with("Starts in ") { "In ${left[10u64..left.len()]}" } else { left }
+        }
+        out.lines.push(TileLine { primary: title, secondary: e.range(now) })
+    }
+    if out.lines.is_empty() { out.heading = "No more events today" }
+}
+
+priv fn tile_todo_data(mut out: TileData, s: TodoSummary, size: TileSize, today: str) {
+    let compact = size == TileSize.Small || size == TileSize.Medium
+    out.heading = s.label.clone()
+    out.detail = s.signal(compact)
+    for t in s.upcoming {
+        let due = t.due_label.clone() ?? ""
+        out.lines.push(TileLine { primary: t.title.clone(), secondary: if due.is_empty() { "" } else { todo_due_label(due, today) } })
+    }
+}
+
+/// Format a snapshot for a tile of this size.
+pub fn tile_data(v: TileSnapshot, size: TileSize, mode: BadgeMode, now: u64, now_ns: u64) -> TileData needs { win32.Kernel32Time } {
+    let out = TileData { provider: v.provider.clone(), warning: v.warning(now_ns) }
+    match v.payload {
+        .Empty => {}
+        .Media(m) => tile_media_data(mut out, m)
+        .Photos(_) => { out.heading = "Photos" }
+        .Weather(f) => tile_weather_data(mut out, f, size)
+        .Mail(n) => {
+            out.heading = graph_summary(n, mode)
+            let room = if size == TileSize.Large { 3u64 } else { 1u64 }
+            if n > 0u32 {
+                for m in v.messages {
+                    if out.lines.len() == room { break }
+                    out.lines.push(TileLine { primary: m.sender.clone(), secondary: m.subject.clone() })
+                }
+            }
+        }
+        .Calendar(events) => tile_calendar_data(mut out, events.view_of(), size, now)
+        .ToDo(s) => tile_todo_data(mut out, s, size, todo_today())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+priv const MEDIA_T_NS: u64 = 5000000000u64
+
+priv fn media_t_json(raw: str) -> SVal { sval_parse_str(raw) ?? SVal.Null }
+
+priv fn media_t_view(key: AdapterBinding) -> TileSnapshot {
+    TileSnapshot.empty(key, 1u64, TileStatus.Inactive, MEDIA_T_NS)
+}
+
+priv fn media_t_art() -> Option<Icon> {
+    .Some(Icon { w: 1u32, h: 1u32, rgba: [1u8, 2u8, 3u8, 255u8] })
+}
+
+priv fn media_t_playing() -> TileSnapshot {
+    media_show(.Some(media_fake(media_t_art())), 2u64, media_t_view(AdapterBinding.Spotify("x")))
+}
+
+priv fn media_t_title(v: TileSnapshot) -> str {
+    let .Some(m) = tile_media(v) else { return "" }
+    m.title
+}
+
+test "media source labels tell browsers apart" {
+    assert MediaSource.Spotify.display_label(AUMID_SPOTIFY) == "Spotify"
+    assert MediaSource.YouTubeMusic.display_label("MSEdge") == "YouTube Music"
+    assert MediaSource.YouTube.display_label("MSEdge") == "YouTube"
+    let cases: [(str, str); 5] = [("MSEdge", "Microsoft Edge"), ("Chrome", "Chrome"), ("Firefox", "Firefox"), ("Brave.exe", "Brave"), ("Unknown", "Browser")]
+    for c in cases { assert MediaSource.Browser.display_label(c.0) == c.1 }
+}
+
+test "media tile shows only what its detail allows" {
+    let full = media_t_playing()
+    assert full.status == TileStatus.Active && full.artwork is .Some(_)
+    assert full.actions == [TileAction.SpotifyPrevious, TileAction.SpotifyPause, TileAction.SpotifyNext]
+    let s = media_fake(media_t_art())
+    assert s.apply(TileAction.SpotifySeek(0.25))
+    let change = media_show(.Some(s), 1u64, media_t_view(AdapterBinding.Spotify("x")))
+    assert change.artwork is .None && media_t_title(change) == ""
+    let .Some(m) = tile_media(change) else { fail std.NotFound {} }
+    assert m.can_seek && m.position_ms == 50000u64 && m.duration_ms == 200000u64
+    let gone = media_show(.None, 2u64, media_t_view(AdapterBinding.Spotify("x")))
+    assert gone.status == TileStatus.Inactive && gone.actions.is_empty()
+}
+
+test "media commands need the same capable session" {
+    let s = media_fake(.None)
+    let cases: [(f32, u64); 3] = [(-0.2, 0u64), (0.5, 100000u64), (1.2, 200000u64)]
+    for c in cases {
+        assert s.apply(TileAction.SpotifySeek(c.0))
+        assert s.position_ms == c.1
+    }
+    let zero: f32 = 0.0
+    assert !s.apply(TileAction.SpotifySeek(zero / zero))
+    assert !s.apply(TileAction.SpotifyPlay)
+    assert s.apply(TileAction.SpotifyPause) && !s.playing
+    s.flags = 1i32
+    assert !s.apply(TileAction.SpotifyNext) && !s.apply(TileAction.SpotifySeek(0.5))
+    assert s.apply(TileAction.SpotifyPlay)
+    s.flags = 31i32
+    s.identity = "unrelated"
+    assert !s.apply(TileAction.SpotifyPause) && s.playing
+    assert media_show(.Some(s), 2u64, media_t_view(AdapterBinding.Spotify("x"))).is_empty()
+}
+
+test "media native readings are converted and bounded" {
+    let r = win32.MediaReading { status: 1i32, flags: 31i32, source: 2i32, start: 10000i64, position: 420010000i64, end: 2400010000i64 }
+    r.title[0] = 83u16
+    r.title[1] = 10u16
+    r.title[2] = 103u16
+    let .Some(s) = media_session_from(r, .None) else { fail std.NotFound {} }
+    assert s.source == MediaSource.YouTubeMusic && s.title == "Sg" && s.playing
+    assert s.position_ms == 42000u64 && s.duration_ms == 240000u64
+    assert s.valid_identity()
+    r.source = 9i32
+    assert media_session_from(r, .None) is .None
+    assert media_seek_ticks(100i64, 300i64, 0.5) == 200i64
+    assert media_seek_ticks(300i64, 100i64, 0.5) == 300i64
+    assert MediaFilter.Any.accepts(MediaSource.YouTube) && !MediaFilter.Spotify.accepts(MediaSource.YouTube)
+    assert tile_pixels(65537i32, [1u8, 2u8, 3u8, 4u8]) is .Some(_)
+    assert tile_pixels(65537i32, [1u8, 2u8, 3u8]) is .None && tile_pixels(0i32, []) is .None
+}
+
+priv const SPOTIFY_T_TRACK: str = r#"{"currently_playing_type":"track","is_playing":true,"item":{"is_local":false,"uri":"spotify:track:aB12","name":"Paper Planets","artists":[{"name":"Test Ensemble"}]}}"#
+
+priv fn spotify_t_reply(status: u32, body: str) -> Result<Response, Error> {
+    .Ok(Response { status, body: body.clone() })
+}
+
+priv fn spotify_t_item(key: str, value: SVal) -> SVal {
+    let data = media_t_json(SPOTIFY_T_TRACK)
+    data.set("item", (data.get("item") ?? SVal.Null).set(key, value))
+}
+
+test "spotify proof accepts only the shown song on this computer" {
+    let data = media_t_json(SPOTIFY_T_TRACK)
+    let .Ok(p) = spotify_proof_from(data, "PAPER  PLANETS", " Test ensemble") else { fail std.NotFound {} }
+    assert p == SpotifyProof { title: "paper planets", artist: "test ensemble", uri: "spotify:track:aB12" }
+    assert spotify_proof_from(data, "", "Test Ensemble").is_err()
+    assert spotify_proof_from(data.set("device", media_t_json(r#"{"type":"Computer","is_active":true}"#)), "Paper Planets", "Test Ensemble").is_ok()
+    let bad = [
+        SVal.Null,
+        data.set("item", SVal.Null),
+        data.set("is_playing", SVal.Bool(false)),
+        data.set("is_playing", SVal.Null),
+        data.set("currently_playing_type", SVal.Str("ad")),
+        data.set("currently_playing_type", SVal.Str("episode")),
+        data.set("device", media_t_json(r#"{"type":"Smartphone"}"#)),
+        data.set("device", media_t_json(r#"{"is_active":false}"#)),
+        spotify_t_item("name", SVal.Str("Different")),
+        spotify_t_item("name", SVal.Null),
+        spotify_t_item("artists", SVal.Null),
+        spotify_t_item("is_local", SVal.Bool(true)),
+        spotify_t_item("is_local", SVal.Null),
+        spotify_t_item("uri", SVal.Str("spotify:track:a?x")),
+        spotify_t_item("uri", SVal.Null),
+    ]
+    for v in bad { assert spotify_proof_from(v, "Paper Planets", "Test Ensemble").is_err() }
+}
+
+test "spotify save proves the song again before it writes" {
+    let p = SpotifyProof { title: "paper planets", artist: "test ensemble", uri: "spotify:track:aB12" }
+    let other = sval_encode(spotify_t_item("uri", SVal.Str("spotify:track:other")))
+    provide { win32.WinHttp, win32.Kernel32Time } {
+        // Status of the write, response to the proof, session state, expected result.
+        let cases: [(u32, str, bool, bool); 4] = [
+            (204u32, SPOTIFY_T_TRACK, true, true),
+            (204u32, other, true, false),
+            (503u32, SPOTIFY_T_TRACK, true, false),
+            (204u32, SPOTIFY_T_TRACK, false, false),
+        ]
+        for c in cases {
+            let saved = spotify_save_with("token", p, true, 0u64, { => c.2 }, { r =>
+                if r.method == "GET" {
+                    assert r.url == SPOTIFY_PLAYING
+                    spotify_t_reply(200u32, c.1)
+                } else {
+                    // Reaching the write with a changed song or session is the failure.
+                    assert c.2 && c.1 == SPOTIFY_T_TRACK && r.method == "PUT"
+                    assert r.url == "https://api.spotify.com/v1/me/library?uris=spotify%3Atrack%3AaB12"
+                    spotify_t_reply(c.0, "")
+                }
+            })
+            assert saved.is_ok() == c.3
+        }
+    }
+    assert spotify_matches(.Some(media_fake(.None)), p)
+    let next = media_fake(.None)
+    assert next.apply(TileAction.SpotifyNext)
+    assert !spotify_matches(.Some(next), p) && !spotify_matches(.None, p)
+}
+
+test "spotify library routes and unknown state" {
+    let p = SpotifyProof { uri: "spotify:track:abc" }
+    assert spotify_library_url(p, "GET") == "https://api.spotify.com/v1/me/library/contains?uris=spotify%3Atrack%3Aabc"
+    assert spotify_tracks_url(p, "GET") == .Some("https://api.spotify.com/v1/me/tracks/contains?ids=abc")
+    assert spotify_tracks_url(p, "DELETE") == .Some("https://api.spotify.com/v1/me/tracks?ids=abc")
+    provide { win32.WinHttp, win32.Kernel32Time } {
+        assert spotify_contains_from(Response { status: 200u32, body: "[true]" }, 0u64) is .Ok(.Some(true))
+        assert spotify_contains_from(Response { status: 200u32, body: "[false]" }, 0u64) is .Ok(.Some(false))
+        assert spotify_contains_from(Response { status: 403u32 }, 0u64) is .Ok(.None)
+        assert spotify_contains_from(Response { status: 200u32, body: "[]" }, 0u64).is_err()
+        assert spotify_contains_from(Response { status: 401u32 }, 0u64) is .Err(.Reauth)
+    }
+    let v = media_t_playing()
+    spotify_decorate(mut v, .None, .None, false)
+    assert !v.actions.contains(TileAction.SpotifySave)
+    spotify_decorate(mut v, .Some(true), .None, true)
+    assert v.actions.contains(TileAction.SpotifyUnsave)
+}
+
+test "graph mail counts and messages" {
+    assert GRAPH_MAIL.ends_with(r"?$select=unreadItemCount")
+    assert graph_unread_from(media_t_json(r#"{"unreadItemCount":0,"subject":"ignored"}"#)) is .Ok(0)
+    assert graph_unread_from(media_t_json("{}")) is .Err(.Failed)
+    assert graph_unread_from(media_t_json(r#"{"unreadItemCount":-1}"#)) is .Err(.Failed)
+    assert graph_summary(812u32, BadgeMode.Dot) == "Unread items"
+    assert graph_summary(812u32, BadgeMode.Count) == "812 unread"
+    assert graph_summary(0u32, BadgeMode.Count) == "No unread items"
+    provide { win32.Kernel32Time } {
+        let raw = media_t_json(r#"{"value":[{"from":{"emailAddress":{"name":" Kim\n Lee "}},"subject":"Hi\r!","receivedDateTime":"2026-12-07T06:50:00Z"},{"subject":"Minimal"}]}"#)
+        let rows = graph_messages_from(raw).ok() ?? []
+        assert rows.len() == 2u64
+        assert rows[0] == GraphMessage { sender: "Kim Lee", subject: "Hi!", received: timestamp("2026-12-07T06:50:00Z") }
+        assert rows[0].received.is_some()
+        assert rows[1] == GraphMessage { sender: "Unknown sender", subject: "Minimal" }
+        assert graph_messages_from(media_t_json("{}")).is_err()
+    }
+}
+
+priv fn graph_t_page(value: str, next: str) -> SVal {
+    let page = SVal.Obj([("value", media_t_json(value))])
+    if next.is_empty() { page } else { page.set("@odata.nextLink", sval_str(next)) }
+}
+
+test "graph calendar paging stays on the same request" {
+    provide { win32.Kernel32Time } {
+        assert graph_window(0u64, 86400u64, false) == r"https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=1970-01-01T00:00:00Z&endDateTime=1970-01-02T00:00:00Z&$select=start,end,isAllDay,isCancelled,responseStatus,sensitivity"
+        assert graph_window(0u64, 86400u64, true).ends_with(",subject")
+        for url in [
+            "https://graph.microsoft.com.evil.test/",
+            "https://graph.microsoft.com@evil.test/",
+            "https://graph.microsoft.com/v1.0/me/calendarView?",
+            "https://graph.microsoft.com/v1.0/me/calendarView?%24select=subject",
+            "https://graph.microsoft.com/v1.0/me/calendarView?other=1",
+        ] {
+            let c = GraphCalendar.new(0u64, 86400u64, false)
+            assert c.accept(graph_t_page("[]", url)).is_err()
+        }
+        let link = "$GRAPH_VIEW$$skiptoken=a"
+        let c = GraphCalendar.new(0u64, 86400u64, false)
+        for _ in 0..4u64 { assert c.accept(graph_t_page("[]", link)) is .Ok(false) }
+        assert c.url == link
+        assert c.accept(graph_t_page("[]", link)).is_err()
+        let short = GraphCalendar.new(0u64, 86400u64, false)
+        assert short.accept(graph_t_page("[]", link)) is .Ok(false)
+        assert short.accept(graph_t_page("[]", "")) is .Ok(true)
+
+        // A month view asks for more rows and accepts only its own range.
+        let end = 44u64 * 86400u64
+        let month = GraphCalendar.new(0u64, end, false)
+        assert month.url.ends_with(r"&$top=100")
+        assert graph_continuation(graph_window(0u64, end, false), false, 0u64, end)
+        assert !graph_continuation(graph_window(0u64, 86400u64, false), false, 0u64, end)
+        let rows = r#"[{"start":{"dateTime":"1970-02-02T00:00:00Z"},"end":{"dateTime":"1970-02-02T00:01:00Z"},"subject":"Hidden"},{"start":{"dateTime":"1970-01-02T00:00:00Z"},"end":{"dateTime":"1970-01-02T00:01:00Z"}}]"#
+        assert month.accept(graph_t_page(rows, "")) is .Ok(true)
+        assert month.events.len() == 2u64 && month.events[0].start == 86400u64
+        assert month.events[1].title.is_none()
+    }
+}
+
+test "graph events hide private titles and skip declined ones" {
+    provide { win32.Kernel32Time } {
+        let now = timestamp("2026-12-16T13:00:00Z") ?? 0u64
+        // Extra fields of the event, and the title it may show.
+        let cases: [(str, str); 6] = [
+            (r#"{"subject":"Review"}"#, "Review"),
+            (r#"{"subject":"Lunch","responseStatus":null,"isCancelled":null,"isAllDay":null,"sensitivity":null}"#, "Lunch"),
+            (r#"{"subject":"Call","responseStatus":{"response":null}}"#, "Call"),
+            (r#"{"subject":"Secret","sensitivity":"private"}"#, ""),
+            (r#"{"subject":"Cancelled","isCancelled":true}"#, "skipped"),
+            (r#"{"subject":"Declined","responseStatus":{"response":"DeCLined"}}"#, "skipped"),
+        ]
+        for c in cases {
+            let from = media_t_json(r#"{"dateTime":"2026-12-16T14:00:00.0000000"}"#)
+            let until = media_t_json(r#"{"dateTime":"2026-12-16T15:00:00.1234567","timeZone":"Etc/UTC"}"#)
+            let row = media_t_json(c.0).set("start", from).set("end", until)
+            for titles in [true, false] {
+                let .Ok(found) = graph_event_from(row, now, now + 86400u64, titles) else { fail std.NotFound {} }
+                if c.1 == "skipped" {
+                    assert found is .None
+                    continue
+                }
+                let title: Option<str> = if titles && !c.1.is_empty() { .Some(c.1.clone()) } else { .None }
+                assert found == .Some(GraphEvent { start: now + 3600u64, end: now + 7200u64, title })
+            }
+        }
+        let zoned = media_t_json(r#"{"start":{"dateTime":"2026-12-16T14:00:00","timeZone":"Europe/Prague"},"end":{"dateTime":"2026-12-16T15:00:00"}}"#)
+        assert graph_event_from(zoned, now, now + 86400u64, true).is_err()
+        let bad = media_t_json(r#"{"start":{"dateTime":"2026-12-16T14:00:00.bad"},"end":{"dateTime":"2026-12-16T15:00:00"}}"#)
+        assert graph_event_from(bad, now, now + 86400u64, true).is_err()
+    }
+}
+
+test "graph event times" {
+    let e = GraphEvent { start: 80000u64, end: 91000u64 }
+    assert e.countdown(81000u64) == "Ends in 2h 47m"
+    assert e.countdown(79000u64) == "Starts in 17m"
+    assert e.countdown(76340u64) == "Starts in 1h 01m"
+    assert GraphEvent { start: 80000u64, end: 91000u64, all_day: true }.countdown(81000u64) == "All day"
+    let overlap = GraphEvent { start: 82000u64, end: 83000u64 }
+    assert graph_next_boundary([e.clone(), overlap], 81000u64) == 82000u64
+    assert graph_next_boundary([], 81000u64) == 81600u64
+    assert graph_next_display([e.clone()], 79870u64) == .Some(79880u64)
+    assert graph_next_display([e.clone()], 91000u64).is_none()
+    provide { win32.Kernel32Time } {
+        // The clock goes forward by an hour at midnight.
+        let .Some(today) = time(81000u64, false) else { fail std.NotFound {} }
+        let .Some(start) = time(80000u64, false) else { fail std.NotFound {} }
+        let .Some(end) = time(91000u64 + 3600u64, false) else { fail std.NotFound {} }
+        assert e.range_at(81000u64, today, start, end) == "Today 22:13–02/01 02:16"
+        assert e.range_at(81000u64, end, start, start) == "01/01 22:13–22:13"
+    }
+}
+
+test "remote failures keep, clear or sign out" {
+    let g = media_t_json(r#"{"provider":"Mail","account":"fixture","access":"private","web":true}"#)
+    let mail = media_t_view(AdapterBinding.Mail("m"))
+    let ok = remote_active(mail, g, LivePayload.Mail(3u32), 600u64, 300u64, MEDIA_T_NS)
+    assert ok.view.expires_ns - ok.view.checked_ns == 600u64 * TILE_SECOND
+    assert ok.due_ns - MEDIA_T_NS == 300u64 * TILE_SECOND
+    assert ok.view.actions == [TileAction.RefreshTile, TileAction.OpenWeb]
+
+    let gate = RemoteGate {}
+    let failed = remote_failed(ok.view, g, mut gate, Error.Throttle(.Some(47u64)), MEDIA_T_NS)
+    assert failed.view.is_empty() && !failed.view.actions.contains(TileAction.RefreshTile)
+    assert failed.due_ns == MEDIA_T_NS + 47u64 * TILE_SECOND
+    assert gate.remaining(MEDIA_T_NS) == .Some(47u64 * TILE_SECOND)
+    assert gate.remaining(failed.due_ns).is_none()
+    assert gate.fail_with(Error.Failed, 0u64) == 30u64 * TILE_SECOND
+    gate.reset()
+    assert gate == RemoteGate {}
+
+    let out = remote_signed_out(ok.view, g)
+    assert out.done && out.view.is_empty() && out.view.account == .Some("fixture")
+    assert out.view.warning(MEDIA_T_NS) == .Some("Sign in again")
+
+    // An unexpired forecast stays visible through a failure, with its age.
+    let weather = remote_active(media_t_view(AdapterBinding.Weather("w")), SVal.Null, LivePayload.Weather(Forecast { model: 7u64, valid_until: 9000u64 }), 7200u64, 1800u64, MEDIA_T_NS)
+    assert weather.view.source_time == .Some(7u64) && weather.view.account.is_none()
+    let late = remote_failed(weather.view, SVal.Null, mut gate, Error.Failed, MEDIA_T_NS + 120u64 * TILE_SECOND)
+    assert !late.view.is_empty()
+    assert late.view.warning(MEDIA_T_NS + 120u64 * TILE_SECOND) == .Some("Update failed · 2m ago")
+    assert late.view.expire(9000u64, MEDIA_T_NS + 121u64 * TILE_SECOND)
+    assert late.view.status == TileStatus.Stale
+
+    assert !remote_clock_moved(3600i64, 3600i64, 100u64, 190u64)
+    assert remote_clock_moved(3600i64, 3600i64, 100u64, 191u64) && remote_clock_moved(3600i64, 7200i64, 100u64, 101u64)
+}
+
+test "photo names, order and sizes" {
+    for name in ["a.png", "A.JPEG", "b.c.webp", "x.tif"] { assert photo_supported(name) }
+    for name in ["", "png", "a.txt", "..\\outside.png", "sub/a.png", "a.png.", "a.png ", "C:a.png", "a*.png"] { assert !photo_supported(name) }
+    let files: Vec<str> = ["a", "b", "c"]
+    assert photo_order(files.view_of(), .None, true) == ["a", "b", "c"]
+    assert photo_order(files.view_of(), .Some("b"), false) == ["b", "c", "a"]
+    assert photo_order(files.view_of(), .Some("c"), true) == ["a", "b", "c"]
+    assert photo_order(files.view_of(), .Some("gone"), true) == ["a", "b", "c"]
+    assert photo_order([], .Some("a"), true).is_empty()
+    assert photo_fit(800u32, 400u32, 512u32) == (512u32, 256u32)
+    assert photo_fit(100u32, 50u32, 512u32) == (100u32, 50u32)
+    assert photo_fit(10000u32, 1u32, 32u32) == (32u32, 1u32)
+}
+
+test "photo orientation is read and applied" {
+    // A JPEG start with one EXIF entry: tag 274, type SHORT, value 6.
+    let raw: Vec<u8> = [
+        0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8, 0u8, 34u8, 'E', 'x', 'i', 'f', 0u8, 0u8,
+        'M', 'M', 0u8, 42u8, 0u8, 0u8, 0u8, 8u8, 0u8, 1u8,
+        1u8, 18u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert photo_orientation(raw.view_of()) == 6u32
+    assert photo_orientation([0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8]) == 1u32
+    assert photo_orientation([137u8, 80u8, 78u8, 71u8]) == 1u32
+    // Two pixels side by side, 1 then 2. Turned right they stand with 1 on top.
+    let pair = Icon { w: 2u32, h: 1u32, rgba: [1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8] }
+    let right = photo_upright(pair.clone(), 6u32)
+    assert right.w == 1u32 && right.h == 2u32 && right.rgba[0] == 1u8 && right.rgba[4] == 2u8
+    let left = photo_upright(pair.clone(), 8u32)
+    assert left.h == 2u32 && left.rgba[0] == 2u8
+    assert photo_upright(pair.clone(), 3u32).rgba[0] == 2u8
+    assert photo_upright(pair, 1u32).rgba[0] == 1u8
+}
+
+priv fn photo_t_png(red: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.filled(1280000u64, 255u8)
+    for i in 0..320000u64 { pixels[i * 4u64] = red }
+    image.png_encode(image.Image { w: 800u32, h: 400u32, pixels })?
+}
+
+test "photo folder decodes, rotates and is revoked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, win32.Kernel32 } {
+        let tmp = std.r#test.TempDir.with_prefix("windowsill-photos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let root = "$dir\\private-folder"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$dir\\outside.png", photo_t_png(1u8)?)?
+        std.sys.Fs.write("$root\\a.png", photo_t_png(2u8)?)?
+        std.sys.Fs.write("$root\\b.png", std.bytes.of_str("invalid"))?
+        std.sys.Fs.write("$root\\c.png", photo_t_png(3u8)?)?
+        let .Some(g) = photo_grant(root) else { fail std.NotFound {} }
+        let .Some(folder) = PhotoFolder.from_grant(g) else { fail std.NotFound {} }
+        assert folder.decode_file("..\\outside.png", 512u32) is .None
+        assert folder.decode_file("b.png", 512u32) is .None
+        let steps: [(bool, u8); 3] = [(false, 2u8), (true, 3u8), (true, 2u8)]
+        for s in steps {
+            let .Some(pick) = folder.select(s.0, TileDetail.Full, false) else { fail std.NotFound {} }
+            assert pick.multiple && pick.art.w == 512u32 && pick.art.h == 256u32
+            assert pick.art.rgba[0] == s.1
+        }
+        assert folder.check()
+        for name in ["a.png", "b.png", "c.png"] { std.sys.Fs.remove("$root\\$name")? }
+        assert !folder.check()
+        assert folder.select(false, TileDetail.Full, false) is .None && folder.current.is_none()
+        // Another folder at the granted path is not the granted folder.
+        let moved = g.set("stamp", media_t_json("[1,2,3,0,0,0]"))
+        let .Some(stranger) = PhotoFolder.from_grant(moved) else { fail std.NotFound {} }
+        assert !stranger.available()
+    }
+}
+
+test "photo tile permissions and actions" {
+    let g = media_t_json(r#"{"provider":"Photos","still":false,"rotate":true}"#)
+    assert !photo_allowed(g, TileDetail.Still) && photo_allowed(g, TileDetail.Compact)
+    assert photo_rotates(g, TileDemand { detail: TileDetail.Full })
+    assert !photo_rotates(g, TileDemand { detail: TileDetail.Full, reduced: true })
+    let one = photo_show(.Some(PhotoPick {}), TileDetail.Full, media_t_view(AdapterBinding.Photos("p")))
+    assert one.actions == [TileAction.PhotoOpenCurrent, TileAction.PhotoOpenFolder]
+    let two = photo_show(.Some(PhotoPick { multiple: true }), TileDetail.Full, media_t_view(AdapterBinding.Photos("p")))
+    assert two.actions.contains(TileAction.PhotoNext)
+    assert photo_show(.Some(PhotoPick {}), TileDetail.Compact, media_t_view(AdapterBinding.Photos("p"))).actions.is_empty()
+    assert photo_show(.None, TileDetail.Full, media_t_view(AdapterBinding.Photos("p"))).is_empty()
+}
+
+test "tile defaults need no grant, chosen sources never fall back" {
+    for p in ["Spotify", "Weather", "Photos", "ToDo"] {
+        let g = tile_default_options(p) ?? SVal.Null
+        assert g.str_field("provider") == .Some(p.clone())
+    }
+    assert tile_default_options("Mail") is .None && tile_default_options("Calendar") is .None
+    provide { std.sys.MemFs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+        let store = Store.empty()
+        let todo = tile_options(store, AdapterBinding.ToDo("auto-1")) ?? SVal.Null
+        assert todo.str_field("view_id") == .Some("my_day") && todo.bool_field("show_titles") == .Some(true)
+        assert tile_options(store, AdapterBinding.ToDo("chosen")) is .None
+        assert tile_options(store, AdapterBinding.Mail("auto-1")) is .None
+        assert tile_options(store, AdapterBinding.NowPlaying("taskbar")) is .Some(_)
+        assert tile_options(store, AdapterBinding.None) is .None
+    }
+}
+
+test "tile demand is shared at the highest detail" {
+    let requests: Map<AdapterBinding, TileDemand> = Map.new()
+    let key = AdapterBinding.Spotify("shared")
+    for size in [TileSize.Small, TileSize.Medium, TileSize.Wide] {
+        let .Some(detail) = tile_detail("Spotify", size, BadgeMode.Dot, false) else { fail std.NotFound {} }
+        tile_request(mut requests, key, detail, false, .Some((size.name(), size)))
+    }
+    let .Some(d) = requests.lookup(key) else { fail std.NotFound {} }
+    assert requests.len() == 1u64 && d.views.len() == 3u64 && d.detail == TileDetail.Full
+    assert tile_detail("Weather", TileSize.Small, BadgeMode.Dot, false).is_none()
+    assert tile_detail("Mail", TileSize.Small, BadgeMode.Hidden, false).is_none()
+    assert tile_detail("Mail", TileSize.Large, BadgeMode.Dot, true) == .Some(TileDetail.Still)
+    assert tile_detail("Weather", TileSize.Large, BadgeMode.Dot, true).is_none()
+}
+
+priv fn media_t_live(mut feed: AttentionFeed) -> (LiveTiles, AppTile) {
+    let tile = AppTile.plain("0123456789abcdef", 0u64)
+    tile.layout.size = TileSize.Wide
+    tile.adapter = AdapterBinding.Spotify("x")
+    let requests: Map<AdapterBinding, TileDemand> = Map.new()
+    tile_request(mut requests, tile.adapter, TileDetail.Full, false, .Some((tile.layout.instance_id.clone(), TileSize.Wide)))
+    let live = LiveTiles.new()
+    let _ = live.sync(requests, MEDIA_T_NS, mut feed)
+    let _ = live.apply(tile.adapter, 1u64, TileUpdate.Replace(media_t_playing()), MEDIA_T_NS, mut feed)
+    (live, tile)
+}
+
+test "live locking drops content, late results and commands" {
+    let feed = AttentionFeed.new()
+    let (live, tile) = media_t_live(mut feed)
+    assert live.visible(tile) == .Some(0u64)
+    live.lock()
+    assert live.slots.is_empty() && live.visible(tile).is_none()
+    let _ = live.apply(tile.adapter, 1u64, TileUpdate.Replace(media_t_playing()), MEDIA_T_NS, mut feed)
+    live.unlock()
+    assert live.visible(tile).is_none()
+    assert !live.invoke(tile.adapter, 1u64, MEDIA_T_NS, TileAction.SpotifyPause, MEDIA_T_NS)
+}
+
+test "live sources restart on a new demand and ignore old results" {
+    let feed = AttentionFeed.new()
+    let (live, tile) = media_t_live(mut feed)
+    let requests: Map<AdapterBinding, TileDemand> = Map.new()
+    tile_request(mut requests, tile.adapter, TileDetail.Compact, false, .None)
+    live.slots[0].gate.attempts = 4u32
+    assert live.sync(requests, MEDIA_T_NS, mut feed) == [tile.adapter.clone()]
+    assert live.slots[0].gate.attempts == 4u32
+    assert live.sync(requests, MEDIA_T_NS, mut feed).is_empty()
+    let _ = live.apply(tile.adapter, 1u64, TileUpdate.Replace(media_t_playing()), MEDIA_T_NS, mut feed)
+    assert live.slots[0].view.is_empty()
+    live.disconnect(tile.adapter, MEDIA_T_NS, mut feed)
+    assert live.slots.is_empty()
+    let _ = live.sync(requests, MEDIA_T_NS, mut feed)
+    assert live.slots[0].gate == RemoteGate {}
+}
+
+test "live actions need the drawn snapshot" {
+    let feed = AttentionFeed.new()
+    let (live, tile) = media_t_live(mut feed)
+    let key = tile.adapter.clone()
+    assert !live.invoke(key, 2u64, MEDIA_T_NS, TileAction.SpotifyPause, MEDIA_T_NS)
+    assert !live.invoke(key, 1u64, 1u64, TileAction.SpotifyPause, MEDIA_T_NS)
+    assert !live.invoke(key, 1u64, MEDIA_T_NS, TileAction.SpotifyPlay, MEDIA_T_NS)
+    assert !live.invoke(key, 1u64, MEDIA_T_NS, TileAction.SpotifyPause, MEDIA_T_NS + TILE_HOLD_NS)
+    assert live.invoke(key, 1u64, MEDIA_T_NS, TileAction.SpotifyPause, MEDIA_T_NS)
+    assert !live.invoke(key, 1u64, MEDIA_T_NS, TileAction.SpotifyPause, MEDIA_T_NS)
+    assert live.take_command(0u64) == .Some(TileCommand { action: TileAction.SpotifyPause, checked_ns: MEDIA_T_NS })
+    assert live.take_command(0u64).is_none()
+
+    assert !live.media_action(key, 1u64, 1u64, TileAction.SpotifySeek(0.5), MEDIA_T_NS)
+    assert live.media_action(key, 1u64, MEDIA_T_NS, TileAction.SpotifySeek(0.5), MEDIA_T_NS + 1u64)
+    let .Some(m) = tile_media(live.slots[0].view) else { fail std.NotFound {} }
+    assert m.position_ms == 100000u64 && live.slots[0].view.checked_ns == MEDIA_T_NS + 1u64
+}
+
+test "live playback changes keep the song and artwork" {
+    let feed = AttentionFeed.new()
+    let (live, tile) = media_t_live(mut feed)
+    let s = media_fake(.None)
+    assert s.apply(TileAction.SpotifyPause)
+    let change = media_show(.Some(s), 1u64, media_t_view(tile.adapter))
+    assert live.apply(tile.adapter, 1u64, TileUpdate.Playback(change), MEDIA_T_NS, mut feed).is_none()
+    assert media_t_title(live.slots[0].view) == "Paper Planets"
+    assert live.slots[0].view.artwork is .Some(_)
+    assert live.slots[0].view.actions.contains(TileAction.SpotifyPlay)
+
+    // A transient failure keeps the content without actions until it expires.
+    let _ = live.apply(tile.adapter, 1u64, TileUpdate.Failed(true), MEDIA_T_NS, mut feed)
+    assert live.slots[0].view.actions.is_empty() && !live.slots[0].view.is_empty()
+    assert !live.expire(0u64, MEDIA_T_NS, mut feed)
+    assert live.expire(0u64, MEDIA_T_NS + TILE_HOLD_NS, mut feed)
+    assert live.slots[0].view.artwork is .None
+    assert live.apply(tile.adapter, 1u64, TileUpdate.ActionFailed, MEDIA_T_NS, mut feed).is_some()
+}
+
+test "live mail badge clears on failure and removal" {
+    let feed = AttentionFeed.new()
+    let tile = AppTile.plain("0123456789abcdef", 0u64)
+    tile.adapter = AdapterBinding.Mail("m")
+    tile.badge_mode = BadgeMode.Count
+    let requests: Map<AdapterBinding, TileDemand> = Map.new()
+    tile_request(mut requests, tile.adapter, TileDetail.Still, false, .None)
+    let live = LiveTiles.new()
+    let _ = live.sync(requests, MEDIA_T_NS, mut feed)
+    let g = media_t_json(r#"{"account":"fixture"}"#)
+    let ok = remote_active(live.slots[0].view, g, LivePayload.Mail(3u32), 600u64, 300u64, MEDIA_T_NS)
+    let _ = live.apply(tile.adapter, 1u64, TileUpdate.Replace(ok.view.clone()), MEDIA_T_NS, mut feed)
+    assert feed.mark(tile, MEDIA_T_NS) == .Some(Mark.Count(3u32))
+    let _ = live.apply(tile.adapter, 1u64, TileUpdate.Replace(remote_signed_out(ok.view, g).view.clone()), MEDIA_T_NS, mut feed)
+    assert feed.mark(tile, MEDIA_T_NS).is_none()
+    let _ = live.apply(tile.adapter, 1u64, TileUpdate.Replace(ok.view.clone()), MEDIA_T_NS, mut feed)
+    let none: Map<AdapterBinding, TileDemand> = Map.new()
+    let _ = live.sync(none, MEDIA_T_NS, mut feed)
+    assert feed.mark(tile, MEDIA_T_NS).is_none()
+}
+
+test "tile data formats each payload" {
+    provide { win32.Kernel32Time } {
+        let song = tile_data(media_t_playing(), TileSize.Wide, BadgeMode.Dot, 0u64, MEDIA_T_NS)
+        assert song.heading == "Paper Planets" && song.detail == "Test Ensemble"
+        assert song.lines[0].primary == "Spotify" && song.warning.is_none()
+        let played = song.progress ?? 0.0
+        assert played > 0.41 && played < 0.43
+
+        let mail = remote_active(media_t_view(AdapterBinding.Mail("m")), SVal.Null, LivePayload.Mail(2u32), 600u64, 300u64, MEDIA_T_NS).view.clone()
+        mail.messages = [GraphMessage { sender: "Kim", subject: "Hi" }, GraphMessage { sender: "Lee", subject: "Yo" }]
+        assert tile_data(mail, TileSize.Large, BadgeMode.Count, 0u64, MEDIA_T_NS).lines.len() == 2u64
+        let medium = tile_data(mail, TileSize.Medium, BadgeMode.Count, 0u64, MEDIA_T_NS)
+        assert medium.heading == "2 unread" && medium.lines == [TileLine { primary: "Kim", secondary: "Hi" }]
+
+        let forecast_view = media_t_view(AdapterBinding.Weather("w"))
+        forecast_view.payload = LivePayload.Weather(Forecast { city: "Prague", temp: "4°C", condition: "Clear", range: "H 6°   L 2°", days: [DayForecast { label: "Today", high: "6°", low: "2°" }] })
+        let sky = tile_data(forecast_view, TileSize.Large, BadgeMode.Dot, 0u64, MEDIA_T_NS)
+        assert sky.heading == "4°C" && sky.detail == "Clear"
+        assert sky.lines[1] == TileLine { primary: "Today", secondary: "6° / 2°" }
+
+        let agenda = media_t_view(AdapterBinding.Calendar("c"))
+        let past = GraphEvent { start: 1000u64, end: 2000u64, title: .Some("Past") }
+        agenda.payload = LivePayload.Calendar([past.clone(), GraphEvent { start: 80000u64, end: 91000u64 }])
+        let busy = tile_data(agenda, TileSize.Large, BadgeMode.Dot, 79000u64, MEDIA_T_NS)
+        assert busy.heading == "Busy" && busy.detail == "In 17m" && busy.lines.len() == 1u64
+        agenda.payload = LivePayload.Calendar([past])
+        assert tile_data(agenda, TileSize.Large, BadgeMode.Dot, 79000u64, MEDIA_T_NS).heading == "No more events today"
+
+        let list = media_t_view(AdapterBinding.ToDo("t"))
+        list.payload = LivePayload.ToDo(TodoSummary { label: "My Day", open_count: 3u32, overdue_count: 1u32, upcoming: [TodoTask { title: "Draw", due_label: .Some("14:00") }] })
+        let tasks = tile_data(list, TileSize.Wide, BadgeMode.Dot, 0u64, MEDIA_T_NS)
+        assert tasks.heading == "My Day" && tasks.detail == "3 open · 1 overdue"
+        assert tasks.lines == [TileLine { primary: "Draw", secondary: "14:00" }]
+        list.clear(TileStatus.Stale)
+        assert tile_data(list, TileSize.Wide, BadgeMode.Dot, 0u64, MEDIA_T_NS).warning == .Some("Update expired")
+    }
+}

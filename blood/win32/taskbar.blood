@@ -1,0 +1,381 @@
+namespace win32
+
+// Pure Blood Win32 Taskbar, AppBar, Acrylic, DWM Thumbnail, Window Enumeration,
+// System Controls (Battery, Audio, Brightness, Network), and Jump-List AppID CRC.
+// Direct 1:1 Blood port of `native/taskbar.cpp`, `shell_replace.cpp`, `dwm_preview.cpp`,
+// `system_controls.cpp`, and `jumplist.cpp`.
+
+pub const ABM_NEW: u32 = 0u32
+pub const ABM_REMOVE: u32 = 1u32
+pub const ABM_QUERYPOS: u32 = 2u32
+pub const ABM_SETPOS: u32 = 3u32
+pub const ABM_GETSTATE: u32 = 4u32
+pub const ABM_SETSTATE: u32 = 10u32
+pub const ABE_BOTTOM: u32 = 3u32
+pub const ABS_AUTOHIDE: i64 = 1i64
+
+pub const SW_HIDE: i32 = 0i32
+pub const SW_SHOW: i32 = 5i32
+pub const SW_MINIMIZE: i32 = 6i32
+pub const SW_RESTORE: i32 = 9i32
+
+pub const GWL_STYLE: i32 = -16i32
+pub const GWL_EXSTYLE: i32 = -20i32
+pub const WS_POPUP: i64 = 0x80000000i64
+pub const WS_CAPTION: i64 = 0x00C00000i64
+pub const WS_BORDER: i64 = 0x00800000i64
+pub const WS_THICKFRAME: i64 = 0x00040000i64
+pub const WS_SYSMENU: i64 = 0x00080000i64
+pub const WS_MINIMIZEBOX: i64 = 0x00020000i64
+pub const WS_MAXIMIZEBOX: i64 = 0x00010000i64
+pub const WS_EX_TOOLWINDOW: i64 = 0x00000080i64
+pub const WS_EX_WINDOWEDGE: i64 = 0x00000100i64
+pub const WS_EX_APPWINDOW: i64 = 0x00040000i64
+pub const WS_EX_NOACTIVATE: i64 = 0x08000000i64
+
+pub const HWND_TOPMOST: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const HWND_BOTTOM: u64 = 1u64
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+pub const SWP_SHOWWINDOW: u32 = 0x0040u32
+
+pub const DWMWA_NCRENDERING_POLICY: u32 = 2u32
+pub const DWMWA_EXCLUDED_FROM_PEEK: u32 = 12u32
+pub const DWMWA_CLOAKED: u32 = 14u32
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
+pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33u32
+pub const DWMWA_BORDER_COLOR: u32 = 34u32
+pub const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38u32
+pub const DWMSBT_TRANSIENTWINDOW: u32 = 3u32 // Acrylic
+pub const DWMSBT_MAINWINDOW: u32 = 2u32 // Mica
+
+pub const DWM_TNP_RECTDESTINATION: u32 = 0x00000001u32
+pub const DWM_TNP_OPACITY: u32 = 0x00000004u32
+pub const DWM_TNP_VISIBLE: u32 = 0x00000008u32
+pub const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x00000010u32
+
+pub const GW_HWNDNEXT: u32 = 2u32
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2u32
+pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1u32
+pub const MONITORINFOF_PRIMARY: u32 = 1u32
+pub const WM_CLOSE: u32 = 0x0010u32
+
+@repr(C) @derive(Copy)
+pub struct AppBarData {
+    pub cb_size: u32 = 48u32
+    pub _pad0: u32 = 0u32
+    pub hwnd: u64 = 0u64
+    pub callback_msg: u32 = 0u32
+    pub edge: u32 = 3u32
+    pub rc: Rect = Rect {}
+    pub lparam: i64 = 0i64
+}
+
+@repr(C) @derive(Copy)
+pub struct MonitorInfo {
+    pub cb_size: u32 = 40u32
+    pub rc_monitor: Rect = Rect {}
+    pub rc_work: Rect = Rect {}
+    pub flags: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct DwmThumbnailProperties {
+    pub flags: u32 = 0u32
+    pub rc_destination: Rect = Rect {}
+    pub rc_source: Rect = Rect {}
+    pub opacity: u8 = 255u8
+    pub _pad0: u8 = 0u8
+    pub _pad1: u16 = 0u16
+    pub visible: i32 = 1i32
+    pub source_client_area_only: i32 = 0i32
+}
+
+@repr(C) @derive(Copy)
+pub struct SystemPowerStatus {
+    pub ac_line_status: u8 = 255u8
+    pub battery_flag: u8 = 255u8
+    pub battery_life_percent: u8 = 255u8
+    pub system_status_flag: u8 = 0u8
+    pub battery_life_time: u32 = 0xFFFFFFFFu32
+    pub battery_full_life_time: u32 = 0xFFFFFFFFu32
+}
+
+@repr(C) @derive(Copy)
+pub struct AccentPolicy {
+    pub state: i32 = 0i32
+    pub flags: i32 = 0i32
+    pub tint: u32 = 0u32
+    pub animation: i32 = 0i32
+}
+
+@repr(C) @derive(Copy)
+pub struct WindowCompositionAttribData {
+    pub attrib: i32 = 19i32
+    pub _pad0: u32 = 0u32
+    pub data: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+pub shareable extern service User32Win {
+    fn find_window_w(@ptr cls: [u16], title: u64) -> u64 = "FindWindowW"
+    fn get_top_window(hwnd: u64) -> u64 = "GetTopWindow"
+    fn get_window(hwnd: u64, cmd: u32) -> u64 = "GetWindow"
+    fn get_shell_window() -> u64 = "GetShellWindow"
+    fn get_desktop_window() -> u64 = "GetDesktopWindow"
+    fn get_foreground_window() -> u64 = "GetForegroundWindow"
+    fn set_foreground_window(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn get_window_text_w(hwnd: u64, @ptr mut out: [u16], max_count: i32) -> i32 = "GetWindowTextW"
+    fn get_class_name_w(hwnd: u64, @ptr mut out: [u16], max_count: i32) -> i32 = "GetClassNameW"
+    fn get_window_rect(hwnd: u64, mut rc: Rect) -> i32 = "GetWindowRect"
+    fn get_window_long_ptr_w(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+    fn set_window_long_ptr_w(hwnd: u64, index: i32, val: i64) -> i64 = "SetWindowLongPtrW"
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn get_window_thread_process_id(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn monitor_from_point(move pt: Point, flags: u32) -> u64 = "MonitorFromPoint"
+    fn get_monitor_info_w(hmon: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn get_cursor_pos(mut pt: Point) -> i32 = "GetCursorPos"
+}
+
+pub shareable extern service Shell32Bar {
+    fn sh_app_bar_message(msg: u32, mut data: AppBarData) -> u64 = "SHAppBarMessage"
+}
+
+pub shareable extern service Kernel32Sys {
+    fn get_system_power_status(mut status: SystemPowerStatus) -> i32 = "GetSystemPowerStatus"
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn query_full_process_image_name_w(proc_h: u64, flags: u32, @ptr mut buf: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW"
+}
+
+pub shareable extern service DwmEx {
+    fn dwm_get_window_attribute_u32(hwnd: u64, attr: u32, mut val: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
+    fn dwm_set_window_attribute_u32(hwnd: u64, attr: u32, val: u32, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn dwm_update_thumbnail_properties(thumb: u64, props: DwmThumbnailProperties) -> i32 = "DwmUpdateThumbnailProperties"
+}
+
+pub struct LiveWindow {
+    pub hwnd: u64
+    pub pid: u32
+    pub title: str
+    pub exe_path: str
+    pub class_name: str
+    pub active: bool
+    pub minimized: bool
+    pub rect: Rect
+    pub monitor: u64
+}
+
+pub struct BatteryReading {
+    pub present: bool = false
+    pub percent: u8 = 0u8
+    pub charging: bool = false
+    pub saver: bool = false
+    pub minutes: i32 = -1i32
+}
+
+/// Read current system battery/power status (`GetSystemPowerStatus`).
+pub fn read_battery() -> BatteryReading needs { Kernel32Sys } {
+    let st = SystemPowerStatus {}
+    if Kernel32Sys.get_system_power_status(mut st) == 0i32
+        || st.battery_flag == 255u8
+        || (st.battery_flag & 128u8) != 0u8
+        || st.battery_life_percent > 100u8
+    {
+        return BatteryReading {}
+    }
+    BatteryReading {
+        present: true,
+        percent: st.battery_life_percent,
+        charging: (st.battery_flag & 8u8) != 0u8,
+        saver: st.system_status_flag != 0u8,
+        minutes: if st.battery_life_time != 0xFFFFFFFFu32 { (st.battery_life_time / 60u32).to_i32() } else { -1i32 },
+    }
+}
+
+/// Apply Windows 11 dark mode, rounded corners, and Acrylic/Mica backdrop to a window HWND.
+pub fn apply_window_chrome(hwnd: u64, dark: bool, corner_pref: u32, acrylic: bool) needs { DwmEx } {
+    if hwnd == 0u64 { return }
+    let dark_val: u32 = if dark { 1u32 } else { 0u32 }
+    let _ = DwmEx.dwm_set_window_attribute_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val, 4u32)
+    let _ = DwmEx.dwm_set_window_attribute_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corner_pref, 4u32)
+    let backdrop: u32 = if acrylic { DWMSBT_TRANSIENTWINDOW } else { 1u32 }
+    let _ = DwmEx.dwm_set_window_attribute_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop, 4u32)
+}
+
+/// Query primary monitor bounds & work area.
+pub fn primary_monitor_info() -> Option<MonitorInfo> needs { User32Win } {
+    let hmon = User32Win.monitor_from_point(Point { x: 0i32, y: 0i32 }, MONITOR_DEFAULTTOPRIMARY)
+    if hmon == 0u64 { return .None }
+    let info = MonitorInfo {}
+    if User32Win.get_monitor_info_w(hmon, mut info) != 0i32 {
+        .Some(info)
+    } else {
+        .None
+    }
+}
+
+/// Compute aspect-preserving DWM thumbnail fit rectangle (`native/dwm_preview.cpp::tb_dwm_fit_rect`).
+pub fn dwm_fit_rect(sw: i32, sh: i32, slot: Rect) -> Option<Rect> {
+    let w = (slot.right - slot.left).to_i64()
+    let h = (slot.bottom - slot.top).to_i64()
+    if sw <= 0i32 || sh <= 0i32 || w <= 0i64 || h <= 0i64 {
+        return .None
+    }
+    let a = std.num.clamp((h * sw.to_i64() + (sh / 2i32).to_i64()) / sh.to_i64(), 1i64, w)
+    let b = std.num.clamp((w * sh.to_i64() + (sw / 2i32).to_i64()) / sw.to_i64(), 1i64, h)
+    let x = slot.left.to_i64() + (w - a) / 2i64
+    let y = slot.top.to_i64() + (h - b) / 2i64
+    .Some(Rect {
+        left: x.to_i32(),
+        top: y.to_i32(),
+        right: (x + a).to_i32(),
+        bottom: (y + b).to_i32(),
+    })
+}
+
+/// Enumerate taskbar-eligible top-level desktop windows (skips cloaked/tool/shell windows).
+pub fn enumerate_taskbar_windows() -> Vec<LiveWindow> needs { User32Win, Kernel32, Kernel32Sys, DwmEx } {
+    let out: Vec<LiveWindow> = []
+    let self_pid = Kernel32.get_current_process_id()
+    let fg = User32Win.get_foreground_window()
+    let shell_w = User32Win.get_shell_window()
+    let desk_w = User32Win.get_desktop_window()
+    let title_buf = Vec.filled(256u64, 0u16)
+    let cls_buf = Vec.filled(128u64, 0u16)
+    let exe_buf = Vec.filled(512u64, 0u16)
+
+    let first = User32Win.get_top_window(0u64)
+    loop (h: u64 = first, steps: u64 = 0u64) {
+        if h == 0u64 || steps >= 2048u64 { break out }
+        let next = User32Win.get_window(h, GW_HWNDNEXT)
+        if h != shell_w && h != desk_w && User32Win.is_window_visible(h) != 0i32 {
+            let pid: u32 = 0u32
+            let _ = User32Win.get_window_thread_process_id(h, mut pid)
+            if pid != 0u32 && pid != self_pid {
+                let ex = User32Win.get_window_long_ptr_w(h, GWL_EXSTYLE)
+                let skip_ex = (ex & WS_EX_TOOLWINDOW) != 0i64
+                    || ((ex & WS_EX_NOACTIVATE) != 0i64 && (ex & WS_EX_APPWINDOW) == 0i64)
+                if !skip_ex {
+                    let cloaked: u32 = 0u32
+                    let _ = DwmEx.dwm_get_window_attribute_u32(h, DWMWA_CLOAKED, mut cloaked, 4u32)
+                    if cloaked == 0u32 {
+                        let tlen = User32Win.get_window_text_w(h, mut title_buf, 256i32)
+                        if tlen > 0i32 {
+                            let title = from_utf16(title_buf)
+                            let _ = User32Win.get_class_name_w(h, mut cls_buf, 128i32)
+                            let cls = from_utf16(cls_buf)
+                            if cls != "Progman" && cls != "WorkerW" && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
+                                let exe_path = query_process_exe(pid, mut exe_buf)
+                                let rc = Rect {}
+                                let _ = User32Win.get_window_rect(h, mut rc)
+                                let mon = User32Win.monitor_from_window(h, MONITOR_DEFAULTTONEAREST)
+                                out.push(LiveWindow {
+                                    hwnd: h,
+                                    pid,
+                                    title,
+                                    exe_path,
+                                    class_name: cls,
+                                    active: h == fg,
+                                    minimized: User32Win.is_iconic(h) != 0i32,
+                                    rect: rc,
+                                    monitor: mon,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        continue(next, steps + 1u64)
+    }
+}
+
+priv fn query_process_exe(pid: u32, mut buf: Vec<u16>) -> str needs { Kernel32, Kernel32Sys } {
+    // PROCESS_QUERY_LIMITED_INFORMATION == 0x1000
+    let ph = Kernel32Sys.open_process(0x1000u32, 0i32, pid)
+    if ph == 0u64 { return "" }
+    defer { let _ = Kernel32.close_handle(ph) }
+    let cap: u32 = buf.len().to_u32()
+    if Kernel32Sys.query_full_process_image_name_w(ph, 0u32, mut buf, mut cap) != 0i32 {
+        from_utf16(buf)
+    } else {
+        ""
+    }
+}
+
+/// Activate or restore a top-level desktop window, or minimize it if already foreground.
+pub fn focus_or_toggle_window(hwnd: u64, allow_minimize: bool) needs { User32Win } {
+    if hwnd == 0u64 { return }
+    if User32Win.is_iconic(hwnd) != 0i32 {
+        let _ = User32Win.show_window(hwnd, SW_RESTORE)
+        let _ = User32Win.set_foreground_window(hwnd)
+    } else if allow_minimize && User32Win.get_foreground_window() == hwnd {
+        let _ = User32Win.show_window(hwnd, SW_MINIMIZE)
+    } else {
+        let _ = User32Win.set_foreground_window(hwnd)
+    }
+}
+
+/// Request a window to close cleanly via `WM_CLOSE`.
+pub fn close_window(hwnd: u64) needs { User32Win } {
+    if hwnd != 0u64 {
+        let _ = User32Win.post_message_w(hwnd, WM_CLOSE, 0u64, 0i64)
+    }
+}
+
+/// Restore Explorer's native Windows taskbar (`--restore-taskbar`).
+pub fn restore_explorer_taskbar() needs { User32Win, Shell32Bar } {
+    let cls = to_utf16("Shell_TrayWnd")
+    let tray = User32Win.find_window_w(cls, 0u64)
+    if tray != 0u64 {
+        let abd = AppBarData { cb_size: 48u32, hwnd: tray }
+        let state = Shell32Bar.sh_app_bar_message(ABM_GETSTATE, mut abd).to_i64()
+        if (state & ABS_AUTOHIDE) != 0i64 {
+            abd.lparam = state & (~ABS_AUTOHIDE)
+            let _ = Shell32Bar.sh_app_bar_message(ABM_SETSTATE, mut abd)
+        }
+        let _ = User32Win.show_window(tray, SW_SHOW)
+        let _ = User32Win.set_window_pos(tray, HWND_TOPMOST, 0i32, 0i32, 0i32, 0i32, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE)
+    }
+}
+
+/// Explorer's reflected AppID CRC64 for Jump Lists (`native/jumplist.cpp::tb_app_hash`).
+@overflow(wrap)
+pub fn jumplist_app_hash(text: str) -> u64 {
+    let units = to_utf16(text)
+    let crc: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for u in units {
+        if u == 0u16 { break }
+        crc ^= u.to_u64()
+        for _bit in 0..16u64 {
+            let lsb = (crc & 1u64) != 0u64
+            crc = (crc >> 1u64) ^ if lsb { 0x92c64265d32139a4u64 } else { 0u64 }
+        }
+    }
+    crc
+}
+
+test "taskbar monitor, window enumeration, dwm fit, and jumplist hash" {
+    let fit = dwm_fit_rect(1920i32, 1080i32, Rect { left: 0i32, top: 0i32, right: 200i32, bottom: 200i32 })
+    assert fit.is_some()
+    if fit is .Some(r) {
+        assert r.right - r.left == 200i32
+        assert r.bottom - r.top == 113i32
+    }
+    assert jumplist_app_hash("C:\\WINDOWS\\EXPLORER.EXE") != 0u64
+    provide { User32Win, Kernel32, Kernel32Sys, DwmEx } {
+        let mon = primary_monitor_info()
+        assert mon.is_some()
+        let _bat = read_battery()
+        let _wins = enumerate_taskbar_windows()
+    }
+}

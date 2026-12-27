@@ -1,0 +1,139 @@
+namespace win32
+
+/// Win32 UTF-16 encoding helper (NUL-terminated).
+pub fn to_utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len() + 1)
+    for cp in s.chars() {
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000
+            out.push((0xD800 + (v >> 10)).to_u16())
+            out.push((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// Decode a NUL-terminated or bounded UTF-16 slice into a UTF-8 string.
+pub fn from_utf16(buf: [u16]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let n = buf.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let u = buf[i]
+        if u == 0u16 { break }
+        let cp: u32 = if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1 < n {
+            let lo = buf[i + 1]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let hi = (u - 0xD800u16).to_u32()
+                let low = (lo - 0xDC00u16).to_u32()
+                0x10000u32 + (hi << 10) + low
+            } else {
+                0xFFFDu32
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            0xFFFDu32
+        } else {
+            u.to_u32()
+        }
+        let step: u64 = if cp >= 0x10000u32 { 2 } else { 1 }
+        push_utf8(mut bytes, cp)
+        continue(i + step)
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct Guid {
+    pub data1: u32
+    pub data2: u16
+    pub data3: u16
+    pub data4: [u8; 8]
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct Point {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct Size {
+    pub cx: i32 = 0
+    pub cy: i32 = 0
+}
+
+pub shareable extern service Kernel32 {
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn get_drive_type_w(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn expand_environment_strings_w(@ptr src: [u16], @ptr mut dst: [u16], size: u32) -> u32 = "ExpandEnvironmentStringsW"
+    fn move_file_ex_w(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn set_thread_priority(thread: u64, prio: i32) -> i32 = "SetThreadPriority"
+    fn get_current_thread() -> u64 = "GetCurrentThread"
+    fn create_event_w(sec: u64, manual_reset: i32, initial_state: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(h: u64) -> i32 = "SetEvent"
+    fn wait_for_single_object(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn wait_for_multiple_objects(count: u32, @ptr handles: [u64], wait_all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    fn find_first_change_notification_w(@ptr path: [u16], watch_subtree: i32, filter: u32) -> u64 = "FindFirstChangeNotificationW"
+    fn find_next_change_notification(h: u64) -> i32 = "FindNextChangeNotification"
+    fn find_close_change_notification(h: u64) -> i32 = "FindCloseChangeNotification"
+}
+
+pub shareable extern service Dwmapi {
+    fn get_colorization_color(mut color: u32, mut opaque: i32) -> i32 = "DwmGetColorizationColor"
+    fn set_window_attribute(hwnd: u64, attr: u32, val: std.ffi.Ptr<u8>, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn register_thumbnail(dest: u64, src: u64, mut thumb: u64) -> i32 = "DwmRegisterThumbnail"
+    fn unregister_thumbnail(thumb: u64) -> i32 = "DwmUnregisterThumbnail"
+    fn query_thumbnail_source_size(thumb: u64, mut size: Size) -> i32 = "DwmQueryThumbnailSourceSize"
+}
+
+pub fn accent_color() -> u32 needs { Dwmapi } {
+    let color: u32 = 0
+    let opaque: i32 = 0
+    if Dwmapi.get_colorization_color(mut color, mut opaque) >= 0 {
+        color & 0xFFFFFFu32
+    } else {
+        0x0067C0u32
+    }
+}
+
+test "utf16 roundtrip and win32 pid" {
+    let w = to_utf16("Čas · YT-DLP GUI 🚀")
+    assert from_utf16(w) == "Čas · YT-DLP GUI 🚀"
+    provide { Kernel32, Dwmapi } {
+        assert Kernel32.get_current_process_id() > 0u32
+        let _c = accent_color()
+    }
+}

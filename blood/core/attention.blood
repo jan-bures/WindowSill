@@ -1,0 +1,162 @@
+namespace core
+
+// In-memory attention & unread badge tracking (1:1 port of `src/attention.rs`).
+
+@derive(Copy, Eq)
+pub enum AttentionState {
+    Unknown
+    Clear
+    Attention
+    Count(u32)
+}
+
+@derive(Eq, Hash)
+pub struct AttentionKey {
+    pub provider: str
+    pub binding_id: str
+    pub subject_id: str
+}
+
+@derive(Copy, Eq)
+pub struct AttentionRecord {
+    pub state: AttentionState
+    pub checked_ns: u64
+    pub expires_ns: u64
+    pub disclosure_allowed: bool
+}
+
+@derive(Copy, Eq)
+pub enum Mark {
+    Dot
+    Count(u32)
+}
+
+pub fn Mark.text(m: Mark) -> Option<str> {
+    match m {
+        .Dot => .None
+        .Count(n) => if n > 99u32 { .Some("99+") } else { .Some("$n") }
+    }
+}
+
+pub fn Mark.describe(m: Mark, name: str) -> str {
+    match m {
+        .Dot => "$name, unread items"
+        .Count(1u32) => "$name, 1 unread item"
+        .Count(n) => "$name, $n unread items"
+    }
+}
+
+pub struct AttentionFeed {
+    priv mail: Map<str, AttentionKey> = Map.new()
+    priv records: Map<AttentionKey, AttentionRecord> = Map.new()
+}
+
+pub fn AttentionFeed.new() -> AttentionFeed {
+    AttentionFeed {}
+}
+
+pub fn AttentionFeed.publish(mut f: AttentionFeed, move key: AttentionKey, rec: AttentionRecord) {
+    let should_write = match f.records.get_view(key) {
+        .Some(old) => old.checked_ns <= rec.checked_ns
+        .None => true
+    }
+    if should_write {
+        f.records.insert(move key, rec)
+    }
+}
+
+pub fn AttentionFeed.inbox(mut f: AttentionFeed, binding: str, account: str, rec: AttentionRecord) {
+    let key = AttentionKey {
+        provider: "Mail",
+        binding_id: account.clone(),
+        subject_id: "inbox",
+    }
+    f.mail.insert(binding.clone(), key.clone())
+    f.publish(move key, rec)
+}
+
+pub fn AttentionFeed.expire(mut f: AttentionFeed, now_ns: u64) -> bool {
+    let expired: Vec<AttentionKey> = []
+    for k in f.records.keys_view() {
+        if f.records.get_view(k) is .Some(r) {
+            if r.expires_ns <= now_ns && r.state != AttentionState.Unknown {
+                expired.push(k.clone())
+            }
+        }
+    }
+    let dirty = !expired.is_empty()
+    for k in move expired {
+        if f.records.get_view(k) is .Some(r) {
+            let updated = AttentionRecord {
+                state: AttentionState.Unknown,
+                checked_ns: r.checked_ns,
+                expires_ns: r.expires_ns,
+                disclosure_allowed: r.disclosure_allowed,
+            }
+            f.records.insert(move k, updated)
+        }
+    }
+    dirty
+}
+
+pub fn AttentionFeed.mark(f: AttentionFeed, tile: AppTile, now_ns: u64) -> Option<Mark> {
+    if tile.live_disabled || tile.badge_mode == BadgeMode.Hidden {
+        return .None
+    }
+    let .Some((provider, id)) = tile.adapter.parts() else { return .None }
+    let first: Option<Mark> = .None
+    let count_matches: u64 = 0u64
+    for key in f.records.keys_view() {
+        let matches = if provider == "Mail" {
+            match f.mail.get_view(id) {
+                .Some(mapped) => mapped.provider == key.provider && mapped.binding_id == key.binding_id && mapped.subject_id == key.subject_id
+                .None => provider == key.provider && id == key.binding_id
+            }
+        } else {
+            provider == key.provider && id == key.binding_id
+        }
+        if !matches { continue }
+        let .Some(r) = f.records.get_view(key) else { continue }
+        if !r.disclosure_allowed || now_ns < r.checked_ns || now_ns >= r.expires_ns { continue }
+        let mark_opt: Option<Mark> = match r.state {
+            .Unknown | .Clear | .Count(0u32) => .None
+            .Count(n) => if tile.badge_mode == BadgeMode.Count { .Some(.Count(n)) } else { .Some(.Dot) }
+            .Attention => .Some(.Dot)
+        }
+        if mark_opt is .Some(m) {
+            count_matches += 1u64
+            if count_matches == 1u64 {
+                first = .Some(m)
+            } else {
+                return .Some(.Dot)
+            }
+        }
+    }
+    first
+}
+
+test "attention feed respects disclosure, expiry, and badge mode" {
+    let feed = AttentionFeed.new()
+    let tile = AppTile.plain("0123456789abcdef", 0u64)
+    tile.adapter = AdapterBinding.Mail("one")
+    let now = 1000u64
+    let end = 4000u64
+    let rec = AttentionRecord {
+        state: AttentionState.Count(128u32),
+        checked_ns: now,
+        expires_ns: end,
+        disclosure_allowed: true,
+    }
+    feed.publish(AttentionKey { provider: "Mail", binding_id: "one", subject_id: "inbox" }, rec)
+    assert feed.mark(tile, now) == .Some(Mark.Dot)
+    tile.badge_mode = BadgeMode.Count
+    let m = feed.mark(tile, now)
+    assert m == .Some(Mark.Count(128u32))
+    if m is .Some(mk) {
+        assert mk.text() == .Some("99+")
+        assert mk.describe("Mail") == "Mail, 128 unread items"
+    }
+    assert feed.mark(tile, end).is_none()
+    assert feed.expire(end)
+    assert !feed.expire(end)
+}

@@ -1,0 +1,730 @@
+namespace core
+
+// Import the Windows Start pins into the board. Port of `src/import_start.rs`.
+//
+// The pin list comes from Windows itself through `Export-StartLayout`, which writes JSON.
+// `start2.bin` is an undocumented binary file, so it is recognized as unsupported and never
+// guessed at. Pins are matched only against the verified catalog, by package identity or by
+// shortcut path. A path from the export is never opened, and a pin is never matched by its
+// display name, because any app can carry any name.
+
+pub enum ImportedPin {
+    Link(str)
+    Package(str)
+    Folder(str, Vec<ImportedPin>)
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub struct ImportSummary {
+    pub imported: u64 = 0u64
+    pub preserved_adapters: u64 = 0u64
+    pub skipped_excluded: u64 = 0u64
+    pub skipped_missing: u64 = 0u64
+    pub skipped_duplicates: u64 = 0u64
+    /// The board was replaced. When false it is untouched.
+    pub valid: bool = false
+}
+
+pub const IMPORT_EXPORT_FAILED: str = "Couldn’t export Windows Start pins"
+pub const IMPORT_INVALID: str = "Invalid Start export"
+pub const IMPORT_NO_LIST: str = "Missing Start pin list"
+pub const IMPORT_BINARY: str = "Unsupported Start layout file"
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------------
+
+priv fn imp_label(raw: Option<str>) -> str {
+    let .Some(text) = raw else { return "New folder" }
+    let label = text.trim()
+    if label.is_empty() || label.contains("\\") || label.contains("/") || bo_has_control(label) {
+        return "New folder"
+    }
+    label
+}
+
+priv fn imp_parse_pin(item: SVal) -> ImportedPin {
+    if item.str_field("desktopAppLink") is .Some(link) { return ImportedPin.Link(link) }
+    if item.str_field("packagedAppId") is .Some(id) { return ImportedPin.Package(id) }
+    // Windows has written folders both inline and nested under `folder`.
+    let folder = item.clone()
+    let nested: Option<Vec<SVal>> = .None
+    let nested_name: Option<str> = .None
+    if item.get("folder") is .Some(f) {
+        match f {
+            .Obj(_) => { folder = f.clone() }
+            .Arr(xs) => { nested = .Some(xs.clone()) }
+            .Str(s) => { nested_name = .Some(s.clone()) }
+            _ => {}
+        }
+    }
+    let children: Option<Vec<SVal>> = .None
+    if folder.get("pinnedList") is .Some(list) { children = pf_arr(list) }
+    if children.is_none() { children = nested }
+    let .Some(rows) = children else { return ImportedPin.Unknown }
+    let name = folder.str_field("name")
+    if name.is_none() { name = nested_name }
+    let pins: Vec<ImportedPin> = []
+    for row in rows { pins.push(imp_parse_pin(row)) }
+    ImportedPin.Folder(imp_label(name), pins)
+}
+
+/// Parse the JSON of `Export-StartLayout`. Unrecognized pins become `Unknown`.
+pub fn parse_start_layout(json: str) -> Result<Vec<ImportedPin>, str> {
+    let from: u64 = 0u64
+    // Windows PowerShell writes a byte order mark.
+    while json.len() >= from + 3u64 && json.byte(from) == 0xEFu8 && json.byte(from + 1u64) == 0xBBu8 && json.byte(from + 2u64) == 0xBFu8 {
+        from += 3u64
+    }
+    let text = json[from..json.len()].clone()
+    let .Some(root) = sval_parse_str(text) else { return .Err(IMPORT_INVALID) }
+    let list: Option<Vec<SVal>> = .None
+    if root.get("pinnedList") is .Some(found) { list = pf_arr(found) }
+    let .Some(rows) = list else { return .Err(IMPORT_NO_LIST) }
+    let pins: Vec<ImportedPin> = []
+    for row in rows { pins.push(imp_parse_pin(row)) }
+    .Ok(pins)
+}
+
+/// Parse the bytes of an exported layout. Binary data such as `start2.bin` is refused.
+pub fn parse_start_bytes(bytes: [u8]) -> Result<Vec<ImportedPin>, str> {
+    for b in bytes {
+        if b == 0u8 { return .Err(IMPORT_BINARY) }
+    }
+    let text = std.text.from_utf8_slice(bytes) catch { _ => return .Err(IMPORT_BINARY) }
+    parse_start_layout(text)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Catalog matching
+// ---------------------------------------------------------------------------------------------
+
+// Expand `%NAME%`. Unknown names stay as they are.
+priv fn imp_expand(path: str) -> Option<str> needs { std.sys.Env } {
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 { return .None }
+    }
+    let out: str = ""
+    let rest = path.clone()
+    loop () {
+        let open_at = rest.find("%") catch { NotFound => rest.len() }
+        if open_at == rest.len() { break }
+        out.push(rest[0..open_at])
+        let after = rest[open_at + 1u64..rest.len()].clone()
+        let close_at = after.find("%") catch { NotFound => after.len() }
+        if close_at == after.len() {
+            out.push("%")
+            rest = after
+            break
+        }
+        let name = after[0..close_at].clone()
+        if std.sys.Env.var(name) is .Some(value) {
+            out.push(value)
+        } else {
+            out.push("%$name%")
+        }
+        rest = after[close_at + 1u64..after.len()].clone()
+        continue()
+    }
+    out.push(rest)
+    .Some(out)
+}
+
+// Lexical normalization of a drive path only. In particular, never resolve a UNC path through
+// the file system.
+priv fn imp_canonical(path: str) -> Option<str> {
+    let s = lower_unicode(path.replace("/", "\\"))
+    if s.len() < 3u64 || s.byte(1u64) != ':' || s.byte(2u64) != '\\' { return .None }
+    let drive = s.byte(0u64)
+    if drive < 'a' || drive > 'z' { return .None }
+    let tail = s[3u64..s.len()].clone()
+    if tail.contains(":") { return .None }
+    let parts: Vec<str> = []
+    for part in tail.split("\\") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.try_pop().is_none() { return .None }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let out = s[0u64..2u64].clone()
+    if parts.is_empty() { out.push("\\") }
+    for part in parts { out.push("\\$part") }
+    .Some(out)
+}
+
+// Catalog positions by canonical shortcut path and by package identity.
+priv struct ImportIndex {
+    paths: Map<str, u64>
+    packages: Map<str, u64>
+}
+
+priv fn imp_index(apps: [App]) -> ImportIndex {
+    let paths: Map<str, u64> = Map.new()
+    let packages: Map<str, u64> = Map.new()
+    for i in 0..apps.len() {
+        let kind = apps[i].source.kind
+        if kind == 2i32 {
+            packages.insert(lower_unicode(apps[i].source.identity), i)
+        } else if kind == 0i32 || kind == 1i32 {
+            if imp_canonical(apps[i].source.path) is .Some(key) { paths.insert(key, i) }
+            for alias in apps[i].source.aliases {
+                if imp_canonical(alias) is .Some(key) { paths.insert(key, i) }
+            }
+        }
+    }
+    ImportIndex { paths, packages }
+}
+
+priv fn imp_lookup(index: ImportIndex, pin: ImportedPin) -> Option<u64> needs { std.sys.Env } {
+    match pin {
+        .Package(id) => index.packages.lookup(lower_unicode(id))
+        .Link(path) => {
+            let .Some(full) = imp_expand(path) else { return .None }
+            let .Some(key) = imp_canonical(full) else { return .None }
+            index.paths.lookup(key)
+        }
+        _ => .None
+    }
+}
+
+// The board supports one level of folders. Deeper ones are flattened in source order.
+priv fn imp_leaves(pins: Vec<ImportedPin>, mut out: Vec<ImportedPin>) {
+    for pin in pins {
+        match pin {
+            .Folder(_, children) => imp_leaves(children, mut out)
+            _ => out.push(pin.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Applying
+// ---------------------------------------------------------------------------------------------
+
+priv struct ImportRun {
+    summary: ImportSummary
+    seen: Set<str>
+    used: Set<str>
+}
+
+// The tile for one pin. An app that is already on the board keeps its tile with its size,
+// color and binding.
+priv fn imp_resolve(mut run: ImportRun, board: BoardState, apps: [App], index: ImportIndex, pin: ImportedPin) -> Option<AppTile> needs { std.sys.Env } {
+    let .Some(at) = imp_lookup(index, pin) else {
+        run.summary.skipped_missing += 1u64
+        return .None
+    }
+    if apps[at].art_missing {
+        run.summary.skipped_missing += 1u64
+        return .None
+    }
+    let key = apps[at].key.clone()
+    if !run.seen.insert(key.clone()) {
+        run.summary.skipped_duplicates += 1u64
+        return .None
+    }
+    let tile = AppTile.plain(key, 0u64)
+    if board.pin_for(key) is .Some(pinned) {
+        tile = pinned.clone()
+    } else {
+        for a in board.apps() {
+            if a.key == key {
+                tile = a.clone()
+                break
+            }
+        }
+    }
+    let _ = run.used.insert(tile.layout.instance_id.clone())
+    run.summary.imported += 1u64
+    .Some(tile)
+}
+
+// Start supplies no stable folder ID. Match membership, not order, label or slot, so an
+// unrelated folder never inherits a color.
+priv fn imp_folder_color(board: BoardState, children: Vec<AppTile>) -> FolderColor {
+    for g in board.groups {
+        for item in g.items {
+            if item is .Folder(f) {
+                if f.children.len() != children.len() { continue }
+                let cells = bo_tile_cells(f.children)
+                let same = true
+                for a in children {
+                    if !bo_has_id(cells.view_of(), a.layout.instance_id) { same = false }
+                }
+                if same { return f.color }
+            }
+        }
+    }
+    FolderColor.Default
+}
+
+/// Replace the board's layout with the imported pins. Tiles bound to an account survive even
+/// when Start does not list them. Nothing changes unless `valid` is returned as true.
+pub fn apply_import(mut board: BoardState, apps: [App], imported: [ImportedPin]) -> ImportSummary needs { std.sys.Env, win32.Ole32 } {
+    let index = imp_index(apps)
+    let run = ImportRun { summary: ImportSummary {}, seen: Set.new(), used: Set.new() }
+    let next = board.clone()
+    next.groups = []
+    // Start does not describe the previous folders. Missing children must stay recoverable
+    // without pointing at a parent that is gone.
+    for i in 0..next.recovery.len() { next.recovery[i].parent = .None }
+    bo_first_group(mut next)
+    for i in 0..imported.len() {
+        match imported[i] {
+            .Folder(label, pins) => {
+                let list: Vec<ImportedPin> = []
+                imp_leaves(pins, mut list)
+                let inner = BoardState {}
+                bo_first_group(mut inner)
+                for pin in list {
+                    if imp_resolve(mut run, board, apps, index, pin) is .Some(tile) {
+                        inner.groups[0].items.push(BoardItem.App(tile))
+                    }
+                }
+                if inner.groups[0].items.is_empty() { continue }
+                if !inner.pack_in_order() { return run.summary }
+                let children = inner.apps()
+                let color = imp_folder_color(board, children)
+                next.groups[0].items.push(BoardItem.Folder(FolderTile {
+                    color,
+                    layout: Placement { instance_id: "start-folder-$i", size: TileSize.Medium },
+                    label: label.clone(),
+                    children,
+                    last_focused_child: .None,
+                }))
+            }
+            _ => {
+                if imp_resolve(mut run, board, apps, index, imported[i]) is .Some(tile) {
+                    next.groups[0].items.push(BoardItem.App(tile))
+                }
+            }
+        }
+    }
+    for tile in board.apps() {
+        if tile.adapter.parts().is_none() { continue }
+        run.summary.preserved_adapters += 1u64
+        if !run.used.contains(tile.layout.instance_id) {
+            next.groups[0].items.push(BoardItem.App(tile.clone()))
+        }
+    }
+    reconcile_adapters(mut next, apps)
+    if run.summary.imported > 0u64 && next.pack_in_order() && next.is_valid({ _ => true }) {
+        run.summary.valid = true
+        board = next
+    }
+    run.summary
+}
+
+/// Apply an export to the saved settings: reconcile in memory, back up, save, read back.
+pub fn import_pins(mut prefs: Prefs, apps: [App], pins: [ImportedPin]) -> Result<ImportSummary, str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, win32.Ole32
+} {
+    if prefs.damaged { return .Err("invalid_state") }
+    if !prefs.prepare_catalog(apps, false) { return .Err("invalid_layout") }
+    let next = prefs.board.clone()
+    let summary = apply_import(mut next, apps, pins)
+    if !summary.valid { return .Err("no_valid_layout") }
+    if prefs.save_import(next).is_none() { return .Err("save_failed") }
+    if !prefs.same_pins_on_disk() { return .Err("readback_failed") }
+    .Ok(summary)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows
+// ---------------------------------------------------------------------------------------------
+
+/// Ask Windows for the current Start pins through a private temporary file.
+pub fn run_export_start_layout() -> Result<Vec<ImportedPin>, str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, win32.Ole32
+} {
+    let .Some(id) = new_id() else { return .Err(IMPORT_EXPORT_FAILED) }
+    let .Some(root) = std.sys.Env.var("SystemRoot") else { return .Err(IMPORT_EXPORT_FAILED) }
+    let dir = std.path.join(std.sys.temp_dir(), "WindowSill-$id")
+    let file = std.path.join(dir, "pins.json")
+    let _ = std.sys.Fs.create_dir_mode(dir, 448u32) catch { _ => return .Err(IMPORT_EXPORT_FAILED) }
+    let cmd = std.sys.command("$root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-NonInteractive")
+    std.sys.arg(mut cmd, "-Command")
+    // The path travels as data and is never interpolated into the PowerShell command.
+    std.sys.arg(mut cmd, r"$ErrorActionPreference='Stop'; Export-StartLayout -LiteralPath $env:FM_START_EXPORT")
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() { env.push("${pair.0}=${pair.1}") }
+    env.push("FM_START_EXPORT=$file")
+    cmd.env = .Some(env)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let result = imp_run_export(cmd, file)
+    // A leftover export is a failure too, because it lists the user's apps.
+    let removed = true
+    let _ = std.sys.Fs.remove(file) catch { _ => { removed = false } }
+    let _ = std.sys.Fs.remove_tree(dir) catch { _ => { removed = false } }
+    if !removed { return .Err(IMPORT_EXPORT_FAILED) }
+    result
+}
+
+priv fn imp_run_export(cmd: std.sys.Command, file: str) -> Result<Vec<ImportedPin>, str> needs { std.sys.Fs, std.sys.Process } {
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .Err(IMPORT_EXPORT_FAILED) }
+    let ok = match out.status {
+        .Code(code) => code == 0u8
+        _ => false
+    }
+    if !ok { return .Err(IMPORT_EXPORT_FAILED) }
+    let bytes = std.sys.Fs.read(file) catch { _ => return .Err(IMPORT_EXPORT_FAILED) }
+    parse_start_bytes(bytes.view_of())
+}
+
+/// Import the current Windows Start pins into the state file at `path`. The caller holds a COM
+/// apartment. `.Ok` is a one-line report and `.Err` is a stable failure code.
+pub fn import_start_file(path: str) -> Result<str, str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    win32.Kernel32,
+    win32.Kernel32Fs,
+    win32.Shell32,
+    win32.Ole32,
+    win32.Gdi32,
+    win32.ComCall,
+    win32.ComShellCall,
+    win32.ComImageCall,
+    win32.Msi,
+    std.Unsafe,
+} {
+    let prefs = Prefs.load(.Some(path.clone()))
+    if prefs.damaged { return .Err("invalid_state") }
+    let exported = run_export_start_layout()
+    let .Ok(pins) = exported else { return .Err("export_failed") }
+    let (raw, status) = win32.enumerate_catalog()
+    if status != 0i32 { return .Err("catalog_incomplete") }
+    let (entries, _counts) = build_catalog_entries(move raw)
+    let apps: Vec<App> = []
+    for e in move entries { apps.push(App.new(move e)) }
+    let index = imp_index(apps.view_of())
+    let list: Vec<ImportedPin> = []
+    imp_leaves(pins, mut list)
+    let wanted: Set<u64> = Set.new()
+    for pin in list {
+        if imp_lookup(index, pin) is .Some(at) { let _ = wanted.insert(at) }
+    }
+    // An app whose icon cannot be read is probably broken, so it is not pinned.
+    let icons: u64 = 0u64
+    let urls: u64 = 0u64
+    let packages: u64 = 0u64
+    for i in 0..apps.len() {
+        if !wanted.contains(i) { continue }
+        if win32.extract_shell_icon(apps[i].source.kind, apps[i].source.path).is_some() {
+            icons += 1u64
+            if apps[i].source.identity.starts_with("url:") { urls += 1u64 }
+            if apps[i].source.kind == 2i32 { packages += 1u64 }
+        } else {
+            apps[i].art_missing = true
+        }
+    }
+    match import_pins(mut prefs, apps.view_of(), pins.view_of()) {
+        .Err(code) => .Err(code.clone())
+        .Ok(r) => .Ok("exported=${list.len()} imported=${r.imported} preserved_adapters=${r.preserved_adapters} skipped_excluded=${r.skipped_excluded} skipped_missing=${r.skipped_missing} skipped_duplicates=${r.skipped_duplicates} icons=$icons urls=$urls packages=$packages")
+    }
+}
+
+/// `--import-start`: run the import in its own COM apartment and print one line. Returns the
+/// process exit code.
+pub fn import_start_cli(path: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+    win32.Kernel32,
+    win32.Kernel32Fs,
+    win32.Shell32,
+    win32.Ole32,
+    win32.Gdi32,
+    win32.ComCall,
+    win32.ComShellCall,
+    win32.ComImageCall,
+    win32.Msi,
+    std.Unsafe,
+} {
+    let entered = win32.Ole32.co_initialize_ex(0u64, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE) >= 0i32
+    let result = import_start_file(path)
+    if entered { win32.Ole32.co_uninitialize() }
+    let line = match result {
+        .Ok(report) => "$report\n"
+        .Err(code) => "import_failed=$code\n"
+    }
+    let code: u8 = if result is .Ok(_) { 0u8 } else { 1u8 }
+    // The exit code carries the result when nobody reads the output.
+    let _ = std.sys.Stdio.write_out(line) catch { _ => return code }
+    code
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+priv fn imp_app(i: u64) -> App {
+    App.new(Entry { aliases: [], kind: 2i32, name: "Sample $i", path: "", identity: "Package_$i!Test" })
+}
+
+priv fn imp_apps(n: u64) -> Vec<App> {
+    let out: Vec<App> = []
+    for i in 0..n { out.push(imp_app(i)) }
+    out
+}
+
+priv fn imp_pin(a: App) -> ImportedPin {
+    ImportedPin.Package(ascii_lower_str(a.source.identity))
+}
+
+priv fn imp_parsed(text: str) -> Vec<ImportedPin> {
+    match parse_start_layout(text) {
+        .Ok(pins) => pins.clone()
+        .Err(_) => []
+    }
+}
+
+priv fn imp_error(r: Result<Vec<ImportedPin>, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn imp_same_keys(b: BoardState, apps: [App]) -> bool {
+    let tiles = b.apps()
+    if tiles.len() != apps.len() { return false }
+    for i in 0..tiles.len() {
+        if tiles[i].key != apps[i].key { return false }
+    }
+    true
+}
+
+test "start layout parsing covers links, packages, folders and unknown pins" {
+    let text = r#"{"pinnedList":[{"desktopAppLink":"C:\\One.lnk"},{"packagedAppId":"Two_x!App"},
+        {"name":" Tools ","pinnedList":[{"packagedAppId":"Three_x!App"}]},
+        {"folder":{"name":"a\\b","pinnedList":[]}},{"folder":[{"desktopAppLink":"C:\\Four.lnk"}]},
+        {"secondaryTile":{}}]}"#
+    let pins = imp_parsed(text)
+    assert pins.len() == 6u64
+    assert pins[0] is .Link(_)
+    assert pins[1] is .Package(_)
+    if pins[2] is .Folder(label, children) {
+        assert label == "Tools"
+        assert children.len() == 1u64
+    } else {
+        assert false
+    }
+    if pins[3] is .Folder(label, children) {
+        assert label == "New folder"
+        assert children.is_empty()
+    } else {
+        assert false
+    }
+    if pins[4] is .Folder(label, children) {
+        assert label == "New folder"
+        assert children.len() == 1u64
+    } else {
+        assert false
+    }
+    assert pins[5] is .Unknown
+}
+
+test "bad exports and binary layouts are refused" {
+    assert imp_error(parse_start_layout("{")) == IMPORT_INVALID
+    assert imp_error(parse_start_layout("{}")) == IMPORT_NO_LIST
+    assert imp_error(parse_start_layout(r#"{"pinnedList":null}"#)) == IMPORT_NO_LIST
+    assert imp_error(parse_start_bytes(b"\xE2\x7A\xE1\x4B\x00\x00")) == IMPORT_BINARY
+    assert imp_error(parse_start_bytes(b"\xFF\xFE\xFD")) == IMPORT_BINARY
+    let marked: Vec<u8> = b"\xEF\xBB\xBF{\"pinnedList\":[]}"
+    assert imp_error(parse_start_bytes(marked.view_of())) == ""
+}
+
+test "paths normalize lexically and only on a drive" {
+    assert imp_canonical("C:/Users/Me/./Links/../One.LNK") == .Some("c:\\users\\me\\one.lnk")
+    assert imp_canonical("C:\\") == .Some("c:\\")
+    assert imp_canonical("C:\\..\\One.lnk").is_none()
+    assert imp_canonical("\\\\server\\share\\One.lnk").is_none()
+    assert imp_canonical("C:\\One.lnk:stream").is_none()
+    assert imp_canonical("One.lnk").is_none()
+}
+
+test "environment names expand and unknown ones stay" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "C:\\Roaming")
+        assert imp_expand("%APPDATA%\\One.lnk") == .Some("C:\\Roaming\\One.lnk")
+        assert imp_expand("%NOPE%\\One.lnk") == .Some("%NOPE%\\One.lnk")
+        assert imp_expand("C:\\100%.lnk") == .Some("C:\\100%.lnk")
+    }
+}
+
+test "pins match by alias path and package, never by name" {
+    provide { std.sys.Env.Test, win32.Ole32 } {
+        std.sys.Env.Test.set("APPDATA", "C:\\Roaming")
+        std.sys.Env.Test.set("ALLUSERSPROFILE", "C:\\Shared")
+        let text = r#"{"pinnedList":[{"desktopAppLink":"%APPDATA%\\One.lnk"},
+            {"name":"Group","pinnedList":[{"desktopAppLink":"%ALLUSERSPROFILE%\\Two.url"},
+            {"folder":{"name":"Inner","pinnedList":[{"packagedAppId":"PACKAGE_2!TEST"}]}}]}]}"#
+        let apps = imp_apps(3u64)
+        apps[0].source.kind = 0i32
+        apps[0].source.path = "C:\\Other.lnk"
+        apps[0].source.aliases.push("C:\\Roaming\\.\\ONE.LNK")
+        apps[1].source.kind = 1i32
+        apps[1].source.path = "C:\\Shared/two.url"
+        let board = BoardState {}
+        let pins = imp_parsed(text)
+        let r = apply_import(mut board, apps.view_of(), pins.view_of())
+        assert r.valid
+        assert r.imported == 3u64
+        assert board.root_count() == 2u64
+        assert imp_same_keys(board, apps.view_of())
+        let f = board.folder("start-folder-1") ?? FolderTile { layout: Placement { instance_id: "" } }
+        assert f.label == "Group"
+        assert f.children.len() == 2u64
+        // The display name is not an identity.
+        let named: Vec<ImportedPin> = [ImportedPin.Package("Sample 0"), ImportedPin.Link("Sample 1")]
+        let before = board.clone()
+        let miss = apply_import(mut board, apps.view_of(), named.view_of())
+        assert !miss.valid
+        assert miss.skipped_missing == 2u64
+        assert board == before
+    }
+}
+
+test "duplicates and missing apps are counted and an empty import changes nothing" {
+    provide { std.sys.Env.Test, win32.Ole32 } {
+        let apps = imp_apps(2u64)
+        apps[1] = App.new(Entry { aliases: [], kind: 0i32, name: "Sample", path: "C:\\Sample.lnk", identity: "C:\\Sample\\Teams.exe\n" })
+        let pins: Vec<ImportedPin> = [
+            imp_pin(apps[0]),
+            imp_pin(apps[0]),
+            ImportedPin.Package("MSTeams_x!App"),
+            ImportedPin.Link("c:\\sample.lnk"),
+            imp_pin(imp_app(3u64)),
+            ImportedPin.Unknown,
+        ]
+        let board = BoardState {}
+        let r = apply_import(mut board, apps.view_of(), pins.view_of())
+        assert r.imported == 2u64
+        assert r.skipped_missing == 3u64
+        assert r.skipped_duplicates == 1u64
+        assert r.skipped_excluded == 0u64
+        let old = board.clone()
+        let none: Vec<ImportedPin> = [ImportedPin.Unknown]
+        assert !apply_import(mut board, apps.view_of(), none.view_of()).valid
+        assert board == old
+    }
+}
+
+test "a reimported folder keeps its color by membership" {
+    provide { std.sys.Env.Test, win32.Ole32 } {
+        let apps = imp_apps(3u64)
+        let board = BoardState {}
+        let first: Vec<ImportedPin> = [ImportedPin.Folder("Tools", [imp_pin(apps[0]), imp_pin(apps[1])])]
+        assert apply_import(mut board, apps.view_of(), first.view_of()).valid
+        assert board.set_folder_color("start-folder-0", FolderColor.Blue)
+        let again: Vec<ImportedPin> = [imp_pin(apps[2]), ImportedPin.Folder("Other", [imp_pin(apps[1]), imp_pin(apps[0])])]
+        assert apply_import(mut board, apps.view_of(), again.view_of()).valid
+        let blank = FolderTile { layout: Placement { instance_id: "" } }
+        assert (board.folder("start-folder-1") ?? blank.clone()).color == FolderColor.Blue
+        let changed: Vec<ImportedPin> = [imp_pin(apps[0]), ImportedPin.Folder("Tools", [imp_pin(apps[1]), imp_pin(apps[2])])]
+        assert apply_import(mut board, apps.view_of(), changed.view_of()).valid
+        assert (board.folder("start-folder-1") ?? blank).color == FolderColor.Default
+    }
+}
+
+test "bound and customized tiles survive an import" {
+    provide { std.sys.Env.Test, win32.Ole32 } {
+        let apps = imp_apps(5u64)
+        apps[0].source.path = AUMID_SPOTIFY
+        apps[0].source.identity = AUMID_SPOTIFY
+        apps[3].source.path = AUMID_MAIL
+        apps[3].source.identity = AUMID_MAIL
+        let board = BoardState { dark: true }
+        let live = AppTile.plain(apps[0].key, 0u64)
+        live.layout.instance_id = "custom"
+        live.layout.size = TileSize.Wide
+        live.adapter = AdapterBinding.Spotify("bound")
+        live.surface = TileSurface.Light
+        live.badge_mode = BadgeMode.Hidden
+        let other = live.clone()
+        other.layout.instance_id = "second"
+        other.adapter = AdapterBinding.Spotify("second")
+        let absent = AppTile.plain(apps[3].key, 2u64)
+        absent.adapter = AdapterBinding.Mail("extra")
+        bo_first_group(mut board)
+        board.groups[0].items.push(BoardItem.App(live.clone()))
+        board.groups[0].items.push(BoardItem.App(other))
+        board.groups[0].items.push(BoardItem.App(absent))
+        assert board.pack_in_order()
+        let plain = board.pin_key(apps[2].key) ?? ""
+        assert board.create_folder("custom", plain).is_some()
+        let old = board.clone()
+        let undo = LayoutSnapshot.from_board(board)
+        let pins: Vec<ImportedPin> = [imp_pin(apps[1]), imp_pin(apps[0])]
+        let r = apply_import(mut board, apps.view_of(), pins.view_of())
+        assert r.valid
+        assert r.imported == 2u64
+        assert r.preserved_adapters == 3u64
+        assert board.apps().len() == 4u64
+        assert board.app("second").is_some()
+        let kept = board.app("custom") ?? AppTile.plain("", 0u64)
+        assert kept.adapter == live.adapter
+        assert kept.layout.size == TileSize.Wide
+        assert kept.surface == TileSurface.Light
+        assert kept.badge_mode == BadgeMode.Hidden
+        assert board.dark
+        assert pf_test_round_trip(board)
+        undo.restore(mut board)
+        assert board == old
+    }
+}
+
+test "a large mixed import keeps the exported order at every width" {
+    provide { std.sys.Env.Test, win32.Ole32 } {
+        let apps = imp_apps(60u64)
+        let board = BoardState {}
+        bo_first_group(mut board)
+        let wide = AppTile.plain(apps[5].key, 0u64)
+        let small = AppTile.plain(apps[9].key, 1u64)
+        small.layout.size = TileSize.Small
+        board.groups[0].items.push(BoardItem.App(wide))
+        board.groups[0].items.push(BoardItem.App(small))
+        assert board.pack_in_order()
+        let pins: Vec<ImportedPin> = []
+        for a in apps { pins.push(imp_pin(a)) }
+        let r = apply_import(mut board, apps.view_of(), pins.view_of())
+        assert r.valid
+        assert r.imported == 60u64
+        assert imp_same_keys(board, apps.view_of())
+        for width in [4u16, 6u16, 8u16, 12u16] {
+            let cells = board.grid(.None, width)
+            for i in 0..cells.len() {
+                assert cells[i].anchor_x + cells[i].size.units().0 <= width
+                for j in 0..i { assert !cells[j].overlaps(cells[i]) }
+            }
+        }
+        assert pf_test_round_trip(board)
+    }
+}
+
+test "import_pins backs up, saves and reads back" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, win32.Ole32 } {
+        let first = sval_encode(BoardState {}.to_json())
+        pf_test_put(first)?
+        let apps = imp_apps(2u64)
+        let pins: Vec<ImportedPin> = [imp_pin(apps[1]), imp_pin(apps[0])]
+        let prefs = pf_test_load()
+        assert import_pins(mut prefs, apps.view_of(), pins.view_of()) is .Ok(_)
+        assert pf_test_load().board.apps()[0].key == apps[1].key
+        let backup = std.path.with_extension(PF_TEST_PATH, "pre-import.bak.json")?
+        assert std.sys.Fs.read_text(backup)? == first
+        let nothing: Vec<ImportedPin> = []
+        assert import_pins(mut prefs, apps.view_of(), nothing.view_of()) is .Err(_)
+        assert prefs.board.apps().len() == 2u64
+    }
+}

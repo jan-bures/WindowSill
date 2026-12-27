@@ -1,0 +1,1387 @@
+namespace win32
+
+// Pure Blood port of `native/system_controls.cpp`: CoreAudio endpoint
+// volume/mute/outputs, GetAdaptersAddresses network kind, Bluetooth radio
+// state, DDC/CI monitor brightness, keyboard layouts, touch/pen accessory
+// visibility with ITipInvocation, settings pages, native flyout clipping and
+// notification grid geometry.
+
+priv const SC_CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+    data1: 0xBCDE0395u32,
+    data2: 0xE52Fu16,
+    data3: 0x467Cu16,
+    data4: [0x8Eu8, 0x3Du8, 0xC4u8, 0x57u8, 0x92u8, 0x91u8, 0x69u8, 0x2Eu8],
+}
+
+priv const SC_IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+    data1: 0xA95664D2u32,
+    data2: 0x9614u16,
+    data3: 0x4F35u16,
+    data4: [0xA7u8, 0x46u8, 0xDEu8, 0x8Du8, 0xB6u8, 0x36u8, 0x17u8, 0xE6u8],
+}
+
+priv const SC_IID_IAUDIO_ENDPOINT_VOLUME: Guid = Guid {
+    data1: 0x5CDF2C82u32,
+    data2: 0x841Eu16,
+    data3: 0x4546u16,
+    data4: [0x97u8, 0x22u8, 0x0Cu8, 0xF7u8, 0x40u8, 0x78u8, 0x22u8, 0x9Au8],
+}
+
+priv const SC_CLSID_UIHOST_NO_LAUNCH: Guid = Guid {
+    data1: 0x4CE576FAu32,
+    data2: 0x83DCu16,
+    data3: 0x4F88u16,
+    data4: [0x95u8, 0x1Cu8, 0x9Du8, 0x07u8, 0x82u8, 0xB4u8, 0xE3u8, 0x76u8],
+}
+
+priv const SC_IID_ITIP_INVOCATION: Guid = Guid {
+    data1: 0x37C994E7u32,
+    data2: 0x432Bu16,
+    data3: 0x4834u16,
+    data4: [0xA2u8, 0xF7u8, 0xDCu8, 0xE1u8, 0xF1u8, 0x3Bu8, 0x83u8, 0x4Bu8],
+}
+
+priv const SC_CLSID_CUIAUTOMATION: Guid = Guid {
+    data1: 0xFF48DBA4u32,
+    data2: 0x60EFu16,
+    data3: 0x4201u16,
+    data4: [0xAAu8, 0x87u8, 0x54u8, 0x10u8, 0x3Eu8, 0xEFu8, 0x59u8, 0x4Eu8],
+}
+
+priv const SC_IID_IUIAUTOMATION: Guid = Guid {
+    data1: 0x30CBE57Du32,
+    data2: 0xD9D0u16,
+    data3: 0x452Au16,
+    data4: [0xABu8, 0x13u8, 0x7Au8, 0xC5u8, 0xACu8, 0x48u8, 0x25u8, 0xEEu8],
+}
+
+priv const SC_FOLDERID_PROGRAM_FILES_COMMON: Guid = Guid {
+    data1: 0xF7F1ED05u32,
+    data2: 0x9F6Du16,
+    data3: 0x47A2u16,
+    data4: [0xAAu8, 0xAEu8, 0x29u8, 0xD3u8, 0x17u8, 0xC6u8, 0xF0u8, 0x66u8],
+}
+
+priv const SC_PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+    fmtid: Guid {
+        data1: 0xA45C254Eu32,
+        data2: 0xDF1Cu16,
+        data3: 0x4EFDu16,
+        data4: [0x80u8, 0x20u8, 0x67u8, 0xD1u8, 0x46u8, 0xA8u8, 0x50u8, 0xE0u8],
+    },
+    pid: 14u32,
+}
+
+priv const SC_RPC_E_CHANGED_MODE: i32 = -2147417850i32
+priv const SC_TREE_SCOPE_DESCENDANTS: i32 = 4i32
+priv const SC_UIA_AUTOMATION_ID_PROPERTY_ID: i32 = 30011i32
+priv const SC_VT_BSTR: u16 = 8u16
+priv const SC_GAA_FLAGS: u32 = 0x8Eu32
+priv const SC_ERROR_BUFFER_OVERFLOW: u32 = 111u32
+priv const SC_IF_OPER_STATUS_UP: i32 = 1i32
+priv const SC_IF_TYPE_ETHERNET: u32 = 6u32
+priv const SC_IF_TYPE_IEEE80211: u32 = 71u32
+priv const SC_SM_DIGITIZER: i32 = 94i32
+priv const SC_SM_CONVERTIBLESLATEMODE: i32 = 0x2003i32
+priv const SC_NID_TOUCH: i32 = 0x3i32
+priv const SC_NID_PEN: i32 = 0xCi32
+priv const SC_WM_INPUTLANGCHANGEREQUEST: u32 = 0x0050u32
+priv const SC_LOCALE_SLOCALIZEDDISPLAYNAME: u32 = 0x2u32
+priv const SC_LOCALE_SNATIVEDISPLAYNAME: u32 = 0x73u32
+priv const SC_LOCALE_SISO639LANGNAME2: u32 = 0x67u32
+priv const SC_LANG_CZECH: u16 = 5u16
+priv const SC_SIMPLEREGION: i32 = 3i32
+priv const SC_SWP_KEEP: u32 = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+priv const SC_ASYNC_MOD_BIT: i32 = 0x8000i32
+
+/// Win32 BLUETOOTH_FIND_RADIO_PARAMS.
+@repr(C) @derive(Copy)
+pub struct BluetoothRadioParams {
+    pub dw_size: u32 = 4u32
+}
+
+/// Win32 PHYSICAL_MONITOR.
+@repr(C) @derive(Copy)
+pub struct SystemPhysicalMonitor {
+    pub handle: u64 = 0u64
+    pub description: [u16; 128] = [0u16; 128]
+}
+
+/// IP_ADAPTER_ADDRESSES_LH prefix through FirstGatewayAddress (216 bytes).
+@repr(C) @derive(Copy)
+pub struct SystemIpAdapter {
+    pub length: u32 = 0u32
+    pub if_index: u32 = 0u32
+    pub next: u64 = 0u64
+    pub adapter_name: u64 = 0u64
+    pub first_unicast: u64 = 0u64
+    pub first_anycast: u64 = 0u64
+    pub first_multicast: u64 = 0u64
+    pub first_dns_server: u64 = 0u64
+    pub dns_suffix: u64 = 0u64
+    pub description: u64 = 0u64
+    pub friendly_name: u64 = 0u64
+    pub physical_address: [u8; 8] = [0u8; 8]
+    pub physical_address_length: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub mtu: u32 = 0u32
+    pub if_type: u32 = 0u32
+    pub oper_status: i32 = 0i32
+    pub ipv6_if_index: u32 = 0u32
+    pub zone_indices: [u32; 16] = [0u32; 16]
+    pub first_prefix: u64 = 0u64
+    pub transmit_link_speed: u64 = 0u64
+    pub receive_link_speed: u64 = 0u64
+    pub first_wins_server: u64 = 0u64
+    pub first_gateway: u64 = 0u64
+}
+
+/// Win32 VARIANT layout used with UIAutomation property conditions.
+@repr(C) @derive(Copy)
+pub struct UiVariant {
+    pub vt: u16 = 0u16
+    pub r1: u16 = 0u16
+    pub r2: u16 = 0u16
+    pub r3: u16 = 0u16
+    pub val_lo: u64 = 0u64
+    pub val_hi: u64 = 0u64
+}
+
+pub shareable extern service SystemControlsCom {
+    @indirect fn audio_enum_endpoints(fp: u64, obj: u64, data_flow: i32, state_mask: u32, mut out: u64) -> i32
+    @indirect fn audio_default_endpoint(fp: u64, obj: u64, data_flow: i32, role: i32, mut out: u64) -> i32
+    @indirect fn device_activate(fp: u64, obj: u64, iid: Guid, clsctx: u32, params: u64, mut out: u64) -> i32
+    @indirect fn device_open_property_store(fp: u64, obj: u64, access: u32, mut out: u64) -> i32
+    @indirect fn device_get_id(fp: u64, obj: u64, mut out: u64) -> i32
+    @indirect fn collection_get_count(fp: u64, obj: u64, mut count: u32) -> i32
+    @indirect fn collection_item(fp: u64, obj: u64, index: u32, mut out: u64) -> i32
+    @indirect fn volume_set_scalar(fp: u64, obj: u64, level: f32, ctx: u64) -> i32
+    @indirect fn volume_get_scalar(fp: u64, obj: u64, mut level: f32) -> i32
+    @indirect fn volume_set_mute(fp: u64, obj: u64, mute: i32, ctx: u64) -> i32
+    @indirect fn volume_get_mute(fp: u64, obj: u64, mut mute: i32) -> i32
+    @indirect fn tip_toggle(fp: u64, obj: u64, hwnd: u64) -> i32
+    @indirect fn uia_element_from_handle(fp: u64, obj: u64, hwnd: u64, mut out: u64) -> i32
+    @indirect fn uia_create_property_condition(
+        fp: u64,
+        obj: u64,
+        prop_id: i32,
+        value: UiVariant,
+        mut out: u64,
+    ) -> i32
+    @indirect fn uia_element_find_first(fp: u64, obj: u64, scope: i32, cond: u64, mut out: u64) -> i32
+    @indirect fn uia_element_bounds(fp: u64, obj: u64, mut rect: Rect) -> i32
+}
+
+pub shareable extern service SystemControlsApi {
+    fn get_system_metrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn get_async_key_state(vk: i32) -> i16 = "GetAsyncKeyState"
+    fn get_keyboard_layout(thread: u32) -> u64 = "GetKeyboardLayout"
+    fn get_keyboard_layout_list(count: i32, @ptr mut list: [u64]) -> i32 = "GetKeyboardLayoutList"
+    fn activate_keyboard_layout(layout: u64, flags: u32) -> u64 = "ActivateKeyboardLayout"
+    fn lcid_to_locale_name(lcid: u32, @ptr mut name: [u16], cch: i32, flags: u32) -> i32 = "LCIDToLocaleName"
+    fn get_locale_info_ex(@ptr locale: [u16], lctype: u32, @ptr mut data: [u16], cch: i32) -> i32 = "GetLocaleInfoEx"
+    fn get_locale_info_w(lcid: u32, lctype: u32, @ptr mut data: [u16], cch: i32) -> i32 = "GetLocaleInfoW"
+    fn get_user_default_ui_language() -> u16 = "GetUserDefaultUILanguage"
+    fn char_upper_buff_w(@ptr mut buf: [u16], len: u32) -> u32 = "CharUpperBuffW"
+    fn reg_get_value_dword_w(
+        root: u64,
+        @ptr subkey: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        type_out: u64,
+        mut data: u32,
+        mut bytes: u32,
+    ) -> i32 = "RegGetValueW"
+    fn find_window_ex_w(parent: u64, after: u64, @ptr cls: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn monitor_from_rect(mut rect: Rect, flags: u32) -> u64 = "MonitorFromRect"
+    fn allow_set_foreground_window(pid: u32) -> i32 = "AllowSetForegroundWindow"
+    fn create_rect_rgn(left: i32, top: i32, right: i32, bottom: i32) -> u64 = "CreateRectRgn"
+    fn set_window_rgn(hwnd: u64, rgn: u64, redraw: i32) -> i32 = "SetWindowRgn"
+    fn get_window_rgn_box(hwnd: u64, mut rect: Rect) -> i32 = "GetWindowRgnBox"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn delete_gdi_object(obj: u64) -> i32 = "DeleteObject"
+    fn sys_alloc_string(@ptr text: [u16]) -> u64 = "SysAllocString"
+    fn variant_clear(mut v: UiVariant) -> i32 = "VariantClear"
+}
+
+pub shareable extern service SystemControlsNet {
+    fn get_adapters_addresses(family: u32, flags: u32, reserved: u64, addresses: u64, mut size: u32) -> u32 = "GetAdaptersAddresses"
+}
+
+pub shareable extern service SystemControlsBt {
+    fn bluetooth_find_first_radio(params: BluetoothRadioParams, mut radio: u64) -> u64 = "BluetoothFindFirstRadio"
+    fn bluetooth_find_next_radio(find: u64, mut radio: u64) -> i32 = "BluetoothFindNextRadio"
+    fn bluetooth_find_radio_close(find: u64) -> i32 = "BluetoothFindRadioClose"
+    fn bluetooth_is_connectable(radio: u64) -> i32 = "BluetoothIsConnectable"
+}
+
+pub shareable extern service SystemControlsMonitor {
+    fn get_number_of_physical_monitors_from_hmonitor(hmon: u64, mut count: u32) -> i32 = "GetNumberOfPhysicalMonitorsFromHMONITOR"
+    fn get_physical_monitors_from_hmonitor(hmon: u64, count: u32, mut monitors: SystemPhysicalMonitor) -> i32 = "GetPhysicalMonitorsFromHMONITOR"
+    fn get_monitor_brightness(handle: u64, mut min: u32, mut cur: u32, mut max: u32) -> i32 = "GetMonitorBrightness"
+    fn set_monitor_brightness(handle: u64, value: u32) -> i32 = "SetMonitorBrightness"
+    fn destroy_physical_monitor(handle: u64) = "DestroyPhysicalMonitor"
+}
+
+/// Win32 Reading layout consumed by the system controls panel.
+@repr(C) @derive(Copy)
+pub struct SystemReading {
+    pub volume: i32 = -1i32
+    pub mute: i32 = 0i32
+    pub network: i32 = 0i32
+    pub bluetooth: i32 = -1i32
+    pub battery: i32 = -1i32
+    pub charging: i32 = 0i32
+    pub minutes: i32 = -1i32
+    pub saver: i32 = 0i32
+    pub touch: i32 = 0i32
+    pub pen: i32 = 0i32
+}
+
+pub struct AudioOutput {
+    pub id: str
+    pub name: str
+    pub selected: bool
+}
+
+pub struct AudioReading {
+    pub volume: i32 = -1i32
+    pub mute: i32 = 0i32
+    pub outputs: Vec<AudioOutput> = []
+}
+
+pub struct KeyboardLayout {
+    pub key: str
+    pub label: str
+    pub selected: bool
+}
+
+/// Foreground application remembered for queued layout-switch requests.
+@repr(C) @derive(Copy, Eq)
+pub struct SystemInputForeground {
+    pub hwnd: u64 = 0u64
+    pub thread: u32 = 0u32
+    pub process: u32 = 0u32
+}
+
+pub struct NotificationClipGeometry {
+    pub clip_bottom: i32
+    pub desired_x: i32
+    pub desired_y: i32
+}
+
+pub struct NotificationGrids {
+    pub notif: Rect = Rect {}
+    pub has_notif: bool = false
+    pub cal: Rect = Rect {}
+    pub has_cal: bool = false
+}
+
+/// Only the foreground popup clipped by this invocation is tracked.
+@repr(C) @derive(Copy)
+pub struct NotificationClip {
+    pub hwnd: u64 = 0u64
+    pub orig_x: i32 = 0i32
+    pub orig_y: i32 = 0i32
+    pub orig_rgn_type: i32 = 0i32
+    pub orig_rgn_box: Rect = Rect {}
+    pub desired_x: i32 = 0i32
+    pub desired_y: i32 = 0i32
+    pub clip_bottom: i32 = 0i32
+    pub clipped: bool = false
+}
+
+/// CoreAudio volume/mute controls and optional active render endpoint list.
+pub fn read_audio(volume: i32, mute: i32, full: bool) -> AudioReading needs {
+    Ole32, ComCall, ComShellCall, SystemControlsCom, std.Unsafe
+} {
+    let out = AudioReading {}
+    let hr = Ole32.co_initialize_ex(0u64, COINIT_MULTITHREADED)
+    if hr < 0i32 {
+        return out
+    }
+    defer Ole32.co_uninitialize()
+    let enumerator: u64 = 0u64
+    if Ole32.co_create_instance(
+        SC_CLSID_MM_DEVICE_ENUMERATOR,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        SC_IID_IMM_DEVICE_ENUMERATOR,
+        mut enumerator,
+    ) < 0i32 || enumerator == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(enumerator) }
+    let selected = ""
+    let current: u64 = 0u64
+    if SystemControlsCom.audio_default_endpoint(
+        vtable_slot(enumerator, 4u64),
+        enumerator,
+        0i32,
+        1i32,
+        mut current,
+    ) >= 0i32 && current != 0u64 {
+        defer { let _ = com_release(current) }
+        let id_raw: u64 = 0u64
+        if SystemControlsCom.device_get_id(vtable_slot(current, 5u64), current, mut id_raw) >= 0i32 && id_raw != 0u64 {
+            selected = read_pwstr(id_raw)
+            Ole32.co_task_mem_free(id_raw)
+        }
+        let vol_obj: u64 = 0u64
+        if SystemControlsCom.device_activate(
+            vtable_slot(current, 3u64),
+            current,
+            SC_IID_IAUDIO_ENDPOINT_VOLUME,
+            CLSCTX_ALL,
+            0u64,
+            mut vol_obj,
+        ) >= 0i32 && vol_obj != 0u64 {
+            defer { let _ = com_release(vol_obj) }
+            if volume >= 0i32 {
+                let clamped = std.num.clamp(volume, 0i32, 100i32)
+                let scalar: f32 = clamped.to_f32() / 100.0f32
+                let _ = SystemControlsCom.volume_set_scalar(vtable_slot(vol_obj, 7u64), vol_obj, scalar, 0u64)
+            }
+            if mute >= 0i32 {
+                let mute_val: i32 = if mute != 0i32 { 1i32 } else { 0i32 }
+                let _ = SystemControlsCom.volume_set_mute(vtable_slot(vol_obj, 14u64), vol_obj, mute_val, 0u64)
+            }
+            let level: f32 = 0.0f32
+            let muted: i32 = 0i32
+            if SystemControlsCom.volume_get_scalar(vtable_slot(vol_obj, 9u64), vol_obj, mut level) >= 0i32
+                && SystemControlsCom.volume_get_mute(vtable_slot(vol_obj, 15u64), vol_obj, mut muted) >= 0i32
+            {
+                out.volume = (level * 100.0f32 + 0.5f32).to_i32()
+                out.mute = if muted != 0i32 { 1i32 } else { 0i32 }
+            }
+        }
+    }
+    if !full {
+        return out
+    }
+    let devices: u64 = 0u64
+    if SystemControlsCom.audio_enum_endpoints(
+        vtable_slot(enumerator, 3u64),
+        enumerator,
+        0i32,
+        1u32,
+        mut devices,
+    ) < 0i32 || devices == 0u64 {
+        return out
+    }
+    defer { let _ = com_release(devices) }
+    let count: u32 = 0u32
+    if SystemControlsCom.collection_get_count(vtable_slot(devices, 3u64), devices, mut count) < 0i32 {
+        return out
+    }
+    for i in 0..count.to_u64() {
+        let device: u64 = 0u64
+        if SystemControlsCom.collection_item(
+            vtable_slot(devices, 4u64),
+            devices,
+            i.to_u32(),
+            mut device,
+        ) < 0i32 || device == 0u64 {
+            continue
+        }
+        let props: u64 = 0u64
+        if SystemControlsCom.device_open_property_store(
+            vtable_slot(device, 4u64),
+            device,
+            STGM_READ,
+            mut props,
+        ) < 0i32 || props == 0u64 {
+            let _ = com_release(device)
+            continue
+        }
+        let id_raw: u64 = 0u64
+        if SystemControlsCom.device_get_id(vtable_slot(device, 5u64), device, mut id_raw) < 0i32
+            || id_raw == 0u64
+        {
+            let _ = com_release(props)
+            let _ = com_release(device)
+            continue
+        }
+        let id = read_pwstr(id_raw)
+        Ole32.co_task_mem_free(id_raw)
+        let value = PropVariant {}
+        if ComShellCall.prop_get_value(
+            vtable_slot(props, 5u64),
+            props,
+            SC_PKEY_DEVICE_FRIENDLY_NAME,
+            mut value,
+        ) >= 0i32 && value.vt == VT_LPWSTR && value.val_lo != 0u64 {
+            let name = read_pwstr(value.val_lo, 512u64)
+            let is_selected = selected == id
+            out.outputs.push(AudioOutput { id, name, selected: is_selected })
+        }
+        let _ = Ole32.prop_variant_clear(mut value)
+        let _ = com_release(props)
+        let _ = com_release(device)
+    }
+    out
+}
+
+/// Active render endpoint type: 0 none, 1 Ethernet, 2 Wi-Fi.
+pub fn network_kind() -> i32 needs { Kernel32Mem, SystemControlsNet, std.Unsafe } {
+    let size: u32 = 16384u32
+    let mut_buf: u64 = Kernel32Mem.local_alloc(0u32, size.to_u64())
+    if mut_buf == 0u64 {
+        return 0i32
+    }
+    let result = loop (attempt: u32 = 0u32) {
+        let err = SystemControlsNet.get_adapters_addresses(0u32, SC_GAA_FLAGS, 0u64, mut_buf, mut size)
+        if err == SC_ERROR_BUFFER_OVERFLOW && size > 0u32 && size <= 4_194_304u32 && attempt < 2u32 {
+            let _ = Kernel32Mem.local_free(mut_buf)
+            mut_buf = Kernel32Mem.local_alloc(0u32, size.to_u64())
+            if mut_buf == 0u64 {
+                break 0i32
+            }
+            continue(attempt + 1u32)
+        }
+        if err != 0u32 {
+            break 0i32
+        }
+        let p: u64 = mut_buf
+        let ethernet = false
+        let kind = 0i32
+        loop () {
+            if p == 0u64 {
+                break
+            }
+            let a = std.ffi.Ptr.from_raw<SystemIpAdapter>(p).read()
+            if a.oper_status == SC_IF_OPER_STATUS_UP
+                && a.first_unicast != 0u64
+                && a.first_gateway != 0u64
+            {
+                if a.if_type == SC_IF_TYPE_ETHERNET {
+                    ethernet = true
+                    break
+                }
+                if a.if_type == SC_IF_TYPE_IEEE80211 {
+                    kind = 2i32
+                }
+            }
+            p = a.next
+            continue()
+        }
+        break if ethernet { 1i32 } else { kind }
+    }
+    let _ = Kernel32Mem.local_free(mut_buf)
+    result
+}
+
+/// `BluetoothFindFirstRadio` / `BluetoothIsConnectable`: -1 no radio, 0 off, 1 connectable.
+pub fn bluetooth_radio_enabled() -> i32 needs { Kernel32, SystemControlsBt } {
+    let params = BluetoothRadioParams {}
+    let radio: u64 = 0u64
+    let search = SystemControlsBt.bluetooth_find_first_radio(params, mut radio)
+    if search == 0u64 {
+        return -1i32
+    }
+    let enabled = false
+    loop () {
+        if radio != 0u64 {
+            if SystemControlsBt.bluetooth_is_connectable(radio) != 0i32 {
+                enabled = true
+            }
+            let _ = Kernel32.close_handle(radio)
+            radio = 0u64
+        }
+        if SystemControlsBt.bluetooth_find_next_radio(search, mut radio) == 0i32 {
+            break
+        }
+        continue()
+    }
+    let _ = SystemControlsBt.bluetooth_find_radio_close(search)
+    if enabled { 1i32 } else { 0i32 }
+}
+
+/// DDC/CI brightness: read (value < 0) or set clamped percent; returns percent or -1.
+pub fn monitor_brightness(value: i32) -> i32 needs { User32Win, SystemControlsMonitor } {
+    let hmon = User32Win.monitor_from_point(Point { x: 0i32, y: 0i32 }, MONITOR_DEFAULTTOPRIMARY)
+    let count: u32 = 0u32
+    let monitor = SystemPhysicalMonitor {}
+    if SystemControlsMonitor.get_number_of_physical_monitors_from_hmonitor(hmon, mut count) == 0i32
+        || count != 1u32
+        || SystemControlsMonitor.get_physical_monitors_from_hmonitor(hmon, 1u32, mut monitor) == 0i32
+    {
+        return -1i32
+    }
+    let lo: u32 = 0u32
+    let cur: u32 = 0u32
+    let hi: u32 = 0u32
+    let result: i32 = -1i32
+    if SystemControlsMonitor.get_monitor_brightness(monitor.handle, mut lo, mut cur, mut hi) != 0i32
+        && hi > lo
+        && cur >= lo
+        && cur <= hi
+    {
+        result = ((cur - lo).to_u64() * 100u64 / (hi - lo).to_u64()).to_i32()
+        if value >= 0i32 && value <= 100i32 {
+            let target = lo + ((hi - lo).to_u64() * value.to_u64() / 100u64).to_u32()
+            if SystemControlsMonitor.set_monitor_brightness(monitor.handle, target) != 0i32 {
+                result = value
+            }
+        }
+    }
+    SystemControlsMonitor.destroy_physical_monitor(monitor.handle)
+    result
+}
+
+/// True when a UI language id's primary language is Czech (0x05).
+pub fn user_language_is_czech(lang_id: u16) -> bool {
+    (lang_id & 0x3FFu16) == SC_LANG_CZECH
+}
+
+/// Localized grammar names for Czech UI (cs-CZ / en-US overrides).
+pub fn layout_labels(locale: str, name: str, sub: str, czech_ui: bool) -> (str, str) {
+    if czech_ui {
+        if std.text.eq_ignore_ascii_case(locale, "cs-CZ") {
+            return ("Čeština", "České")
+        } else if std.text.eq_ignore_ascii_case(locale, "en-US") {
+            return ("Angličtina (Spojené státy)", "Anglické (Spojené státy)")
+        }
+    }
+    (name.clone(), sub.clone())
+}
+
+pub fn layout_key(layout: u64) -> str {
+    let s = ""
+    s.push_u64(layout)
+    s
+}
+
+pub fn format_layout_label(code: str, language: str, layout: str) -> str {
+    "$code\n$language\n$layout"
+}
+
+priv fn sc_utf16_used(buf: [u16]) -> u32 {
+    let n: u32 = 0u32
+    loop () {
+        if n.to_u64() >= buf.len() || buf[n.to_u64()] == 0u16 {
+            break
+        }
+        n += 1u32
+        continue()
+    }
+    n
+}
+
+pub fn remember_input(mut prev: SystemInputForeground) needs { User32Win, Kernel32 } {
+    let fg = User32Win.get_foreground_window()
+    let pid: u32 = 0u32
+    let tid = User32Win.get_window_thread_process_id(fg, mut pid)
+    if tid != 0u32 && pid != Kernel32.get_current_process_id() {
+        prev.hwnd = fg
+        prev.thread = tid
+        prev.process = pid
+    }
+}
+
+/// GetKeyboardLayoutList enumeration with optional `WM_INPUTLANGCHANGEREQUEST` switch.
+pub fn keyboard_layouts(
+    mut prev: SystemInputForeground,
+    requested: Option<str>,
+) -> Vec<KeyboardLayout> needs { User32Win, Kernel32, SystemControlsApi } {
+    let has_requested = requested.is_some()
+    if !has_requested {
+        remember_input(mut prev)
+    }
+    let target = prev.hwnd
+    let thread = prev.thread
+    let process_id = prev.process
+    let fg = User32Win.get_foreground_window()
+    let fg_pid: u32 = 0u32
+    let _ = User32Win.get_window_thread_process_id(fg, mut fg_pid)
+    let valid = false
+    if target != 0u64 {
+        let check: u32 = 0u32
+        if User32Win.get_window_thread_process_id(target, mut check) == thread && check == process_id {
+            valid = true
+        }
+    }
+    let active = if valid {
+        SystemControlsApi.get_keyboard_layout(thread)
+    } else {
+        SystemControlsApi.get_keyboard_layout(0u32)
+    }
+    let layouts = Vec.filled(128u64, 0u64)
+    let n = SystemControlsApi.get_keyboard_layout_list(128i32, mut layouts)
+    let count: u32 = if n > 0i32 { std.num.min(n.to_u32(), 128u32) } else { 0u32 }
+    if has_requested
+        && valid
+        && (fg == 0u64 || target == fg || fg_pid == Kernel32.get_current_process_id())
+    {
+        for i in 0..count.to_u64() {
+            let hkl = layouts[i]
+            if requested == .Some(layout_key(hkl))
+                && User32Win.post_message_w(target, SC_WM_INPUTLANGCHANGEREQUEST, 0u64, hkl.to_i64()) != 0i32
+            {
+                let _ = SystemControlsApi.activate_keyboard_layout(hkl, 0u32)
+                active = hkl
+                break
+            }
+        }
+    }
+    let czech_ui = user_language_is_czech(SystemControlsApi.get_user_default_ui_language())
+    let out: Vec<KeyboardLayout> = []
+    for i in 0..count.to_u64() {
+        let hkl = layouts[i]
+        let lcid = (hkl & 0xFFFFu64).to_u32()
+        let locale_buf = Vec.filled(85u64, 0u16)
+        if SystemControlsApi.lcid_to_locale_name(lcid, mut locale_buf, 85i32, 0u32) == 0i32 {
+            continue
+        }
+        let locale = from_utf16(locale_buf)
+        let name_buf = Vec.filled(128u64, 0u16)
+        let code_buf = Vec.filled(12u64, 0u16)
+        let sub_buf = Vec.filled(128u64, 0u16)
+        let _ = SystemControlsApi.get_locale_info_ex(locale_buf, SC_LOCALE_SLOCALIZEDDISPLAYNAME, mut name_buf, 128i32)
+        let _ = SystemControlsApi.get_locale_info_ex(locale_buf, SC_LOCALE_SISO639LANGNAME2, mut code_buf, 12i32)
+        let _ = SystemControlsApi.get_locale_info_ex(locale_buf, SC_LOCALE_SNATIVEDISPLAYNAME, mut sub_buf, 128i32)
+        let code_len = sc_utf16_used(code_buf)
+        let _ = SystemControlsApi.char_upper_buff_w(mut code_buf, code_len)
+        let code = from_utf16(code_buf)
+        let name = from_utf16(name_buf)
+        let sub = from_utf16(sub_buf)
+        let (language, layout) = layout_labels(locale, name, sub, czech_ui)
+        let label = format_layout_label(code, language, layout)
+        out.push(KeyboardLayout {
+            key: layout_key(hkl),
+            label,
+            selected: active == hkl,
+        })
+    }
+    out
+}
+
+/// Pure accessor visibility policy: explicit preferences win; otherwise hardware posture.
+pub fn accessory_visibility(
+    digitizer_metrics: i32,
+    convertible_slate_mode: i32,
+    tip_override: Option<bool>,
+    pen_override: Option<bool>,
+) -> (bool, bool) {
+    let touch_hw = (digitizer_metrics & SC_NID_TOUCH) != 0i32
+    let pen_hw = (digitizer_metrics & SC_NID_PEN) != 0i32
+    let touch_fallback = touch_hw && convertible_slate_mode == 0i32
+    let touch_vis = match tip_override {
+        .Some(v) => v,
+        .None => touch_fallback,
+    }
+    let pen_vis = match pen_override {
+        .Some(v) => v,
+        .None => pen_hw,
+    }
+    (touch_vis, pen_vis)
+}
+
+priv fn sc_reg_dword_visibility(path: str, key: str, fallback: bool) -> bool needs { SystemControlsApi } {
+    let path_w = to_utf16(path)
+    let key_w = to_utf16(key)
+    let value: u32 = 0u32
+    let bytes: u32 = 4u32
+    let rc = SystemControlsApi.reg_get_value_dword_w(
+        HKEY_CURRENT_USER,
+        path_w,
+        key_w,
+        RRF_RT_REG_DWORD,
+        0u64,
+        mut value,
+        mut bytes,
+    )
+    if rc == ERROR_SUCCESS && bytes == 4u32 {
+        value != 0u32
+    } else {
+        fallback
+    }
+}
+
+pub fn read_accessories(mut reading: SystemReading) needs { SystemControlsApi } {
+    let flags = SystemControlsApi.get_system_metrics(SC_SM_DIGITIZER)
+    let slate = SystemControlsApi.get_system_metrics(SC_SM_CONVERTIBLESLATEMODE)
+    let touch_hw = (flags & SC_NID_TOUCH) != 0i32
+    let pen_hw = (flags & SC_NID_PEN) != 0i32
+    let touch_path = "Software\\Microsoft\\TabletTip\\1.7"
+    let touch_key = "TipbandDesiredVisibility"
+    let pen_path = "Software\\Microsoft\\Windows\\CurrentVersion\\PenWorkspace"
+    let pen_key = "PenWorkspaceButtonDesiredVisibility"
+    let touch_fallback = touch_hw && slate == 0i32
+    let touch_on = sc_reg_dword_visibility(touch_path, touch_key, touch_fallback)
+    let pen_on = sc_reg_dword_visibility(pen_path, pen_key, pen_hw)
+    reading.touch = if touch_on { 1i32 } else { 0i32 }
+    reading.pen = if pen_on { 1i32 } else { 0i32 }
+}
+
+/// `ITipInvocation::Toggle` on `CLSID_UIHostNoLaunch`, with TabTip.exe fallback.
+pub fn toggle_touch() needs {
+    Ole32, ComCall, SystemControlsCom, Shell32, User32Win, SystemControlsApi, Kernel32, std.Unsafe
+} {
+    let hr = Ole32.co_initialize_ex(0u64, COINIT_MULTITHREADED)
+    if hr >= 0i32 {
+        let tip: u64 = 0u64
+        let handled = false
+        if Ole32.co_create_instance(
+            SC_CLSID_UIHOST_NO_LAUNCH,
+            0u64,
+            CLSCTX_LOCAL_SERVER,
+            SC_IID_ITIP_INVOCATION,
+            mut tip,
+        ) >= 0i32 && tip != 0u64 {
+            if SystemControlsCom.tip_toggle(vtable_slot(tip, 3u64), tip, User32Win.get_desktop_window()) >= 0i32 {
+                handled = true
+            }
+            let _ = com_release(tip)
+        }
+        Ole32.co_uninitialize()
+        if handled {
+            return
+        }
+    }
+    let common: u64 = 0u64
+    if Shell32.sh_get_known_folder_path(SC_FOLDERID_PROGRAM_FILES_COMMON, 0u32, 0u64, mut common) >= 0i32
+        && common != 0u64
+    {
+        let base = read_pwstr(common)
+        Ole32.co_task_mem_free(common)
+        let path = "$base\\Microsoft Shared\\ink\\TabTip.exe"
+        let _ = shell_open("open", path, "", "")
+    }
+}
+
+pub fn system_settings_page(settings: i32) -> Option<str> {
+    match settings {
+        0i32 => .Some("ms-settings:"),
+        1i32 => .Some("ms-settings:network-wifi"),
+        2i32 => .Some("ms-settings:bluetooth"),
+        3i32 => .Some("ms-settings:powersleep"),
+        4i32 => .Some("ms-settings:sound"),
+        5i32 => .Some("ms-settings:typing"),
+        6i32 => .Some("ms-penworkspace:"),
+        8i32 => .Some("ms-settings:regionlanguage"),
+        _ => .None,
+    }
+}
+
+pub fn open_settings_page(settings: i32) -> bool needs {
+    Ole32, ComCall, SystemControlsCom, Shell32, User32Win, SystemControlsApi, Kernel32, std.Unsafe
+} {
+    if settings == 7i32 {
+        toggle_touch()
+    }
+    if system_settings_page(settings) is .Some(page) {
+        return shell_open("open", page, "", "")
+    }
+    false
+}
+
+/// Composite `tb_controls`: accessories, settings page, keyboard layouts, audio,
+/// network, Bluetooth (full), and battery.
+pub fn read_controls(
+    volume: i32,
+    mute: i32,
+    requested_layout: Option<str>,
+    settings: i32,
+    full: bool,
+    mut prev_input: SystemInputForeground,
+) -> (SystemReading, Vec<AudioOutput>, Vec<KeyboardLayout>) needs {
+    Ole32, ComCall, ComShellCall, SystemControlsCom, SystemControlsApi, SystemControlsNet,
+    SystemControlsBt, Kernel32, Kernel32Sys, Kernel32Mem, User32Win, Shell32, std.Unsafe
+} {
+    let reading = SystemReading {}
+    let _ = open_settings_page(settings)
+    read_accessories(mut reading)
+    let layouts = keyboard_layouts(mut prev_input, requested_layout)
+    let audio = read_audio(volume, mute, full)
+    reading.volume = audio.volume
+    reading.mute = audio.mute
+    reading.network = network_kind()
+    if full {
+        reading.bluetooth = bluetooth_radio_enabled()
+    }
+    let power = SystemPowerStatus {}
+    if Kernel32Sys.get_system_power_status(mut power) != 0i32
+        && power.battery_flag != 255u8
+        && (power.battery_flag & 128u8) == 0u8
+        && power.battery_life_percent <= 100u8
+    {
+        reading.battery = power.battery_life_percent.to_i32()
+        reading.charging = if (power.battery_flag & 8u8) != 0u8 { 1i32 } else { 0i32 }
+        reading.saver = if power.system_status_flag != 0u8 { 1i32 } else { 0i32 }
+        if power.battery_life_time != 0xFFFFFFFFu32 {
+            reading.minutes = (power.battery_life_time / 60u32).to_i32()
+        }
+    }
+    (reading, audio.outputs, layouts)
+}
+
+/// `tb_quick_owner_name`: ShellHost.exe and ShellExperienceHost.exe own quick settings.
+pub fn quick_owner_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "ShellHost.exe")
+        || std.text.eq_ignore_ascii_case(name, "ShellExperienceHost.exe")
+}
+
+pub fn flyout_needs_toggle(quick: bool, retry: bool, foreground: bool) -> bool {
+    retry || (quick && !foreground)
+}
+
+pub fn flyout_buttons() -> i32 needs { SystemControlsApi } {
+    let held = 0i32
+    if (SystemControlsApi.get_async_key_state(0x01i32).to_i32() & SC_ASYNC_MOD_BIT) != 0i32 {
+        held |= 1i32
+    }
+    if (SystemControlsApi.get_async_key_state(0x02i32).to_i32() & SC_ASYNC_MOD_BIT) != 0i32 {
+        held |= 2i32
+    }
+    held
+}
+
+pub fn input_focus(interactive: bool) -> u64 needs { User32Win } {
+    if interactive {
+        User32Win.get_foreground_window()
+    } else {
+        0u64
+    }
+}
+
+priv fn sc_rect_empty(r: Rect) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+pub fn visible_flyout(hwnd: u64, mut rect: Rect) -> bool needs {
+    User32Win, DwmEx, SystemControlsApi
+} {
+    if User32Win.is_window_visible(hwnd) == 0i32 {
+        return false
+    }
+    let cloaked: u32 = 0u32
+    if DwmEx.dwm_get_window_attribute_u32(hwnd, DWMWA_CLOAKED, mut cloaked, 4u32) < 0i32 || cloaked != 0u32 {
+        return false
+    }
+    if User32Win.get_window_rect(hwnd, mut rect) == 0i32 || sc_rect_empty(rect) {
+        return false
+    }
+    SystemControlsApi.monitor_from_rect(mut rect, 0u32) != 0u64
+}
+
+priv fn sc_shell_process_id() -> u32 needs { User32Win } {
+    let shell_win = User32Win.get_shell_window()
+    let shell_pid: u32 = 0u32
+    if User32Win.get_window_thread_process_id(shell_win, mut shell_pid) == 0u32 {
+        0u32
+    } else {
+        shell_pid
+    }
+}
+
+priv fn sc_shell_owner(hwnd: u64, kind: i32) -> bool needs { User32Win, Kernel32Sys, Kernel32, std.Unsafe } {
+    let pid: u32 = 0u32
+    if User32Win.get_window_thread_process_id(hwnd, mut pid) == 0u32 || pid == 0u32 {
+        return false
+    }
+    if kind == 0i32 {
+        let shell = sc_shell_process_id()
+        return shell != 0u32 && pid == shell
+    }
+    let is_shell = false
+    if kind == 3i32 {
+        let shell = sc_shell_process_id()
+        if shell != 0u32 && pid == shell {
+            is_shell = true
+        }
+    }
+    if is_shell {
+        return true
+    }
+    let process = Kernel32Sys.open_process(0x1000u32, 0i32, pid)
+    if process == 0u64 {
+        return false
+    }
+    let path_buf = Vec.filled(260u64, 0u16)
+    let size: u32 = 260u32
+    let ok = Kernel32Sys.query_full_process_image_name_w(process, 0u32, mut path_buf, mut size)
+    let _ = Kernel32.close_handle(process)
+    if ok == 0i32 {
+        return false
+    }
+    let path = from_utf16(path_buf)
+    let last: u64 = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '\\' {
+            last = i
+        }
+    }
+    if last >= path.len() {
+        return false
+    }
+    let name = path[last + 1u64..path.len()]
+    if kind == 3i32 {
+        return std.text.eq_ignore_ascii_case(name, "TextInputHost.exe")
+            || std.text.eq_ignore_ascii_case(name, "ShellHost.exe")
+    }
+    if kind == 2i32 {
+        return std.text.eq_ignore_ascii_case(name, "ShellExperienceHost.exe")
+    }
+    quick_owner_name(name)
+}
+
+pub fn input_state(
+    before: u64,
+    current: u64,
+    mut rect: Rect,
+    interactive: bool,
+) -> u64 needs {
+    User32Win, DwmEx, SystemControlsApi, Kernel32Sys, Kernel32, std.Unsafe
+} {
+    let h = input_focus(interactive)
+    if h == 0u64 || h == before || (current != 0u64 && h != current) {
+        return 0u64
+    }
+    let cls_buf = Vec.filled(80u64, 0u16)
+    if User32Win.get_class_name_w(h, mut cls_buf, 80i32) <= 0i32 {
+        return 0u64
+    }
+    let cls = from_utf16(cls_buf)
+    if cls != "InputIndicator" && cls != "PopupHost" && cls != "InputApp" && cls != "Windows.UI.Core.CoreWindow" {
+        return 0u64
+    }
+    if !sc_shell_owner(h, 3i32) || !visible_flyout(h, mut rect) {
+        return 0u64
+    }
+    h
+}
+
+priv fn sc_find_grid(uia: u64, root: u64, id: str) -> Option<Rect> needs {
+    ComCall, SystemControlsCom, SystemControlsApi, std.Unsafe
+} {
+    let id_w = to_utf16(id)
+    let bstr = SystemControlsApi.sys_alloc_string(id_w)
+    if bstr == 0u64 {
+        return .None
+    }
+    let variant = UiVariant { vt: SC_VT_BSTR, val_lo: bstr }
+    let cond: u64 = 0u64
+    let hr = SystemControlsCom.uia_create_property_condition(
+        vtable_slot(uia, 23u64),
+        uia,
+        SC_UIA_AUTOMATION_ID_PROPERTY_ID,
+        variant,
+        mut cond,
+    )
+    let _ = SystemControlsApi.variant_clear(mut variant)
+    if hr < 0i32 || cond == 0u64 {
+        return .None
+    }
+    let el: u64 = 0u64
+    let hr2 = SystemControlsCom.uia_element_find_first(
+        vtable_slot(root, 5u64),
+        root,
+        SC_TREE_SCOPE_DESCENDANTS,
+        cond,
+        mut el,
+    )
+    let _ = com_release(cond)
+    if hr2 < 0i32 || el == 0u64 {
+        return .None
+    }
+    let r = Rect {}
+    let ok = SystemControlsCom.uia_element_bounds(vtable_slot(el, 43u64), el, mut r) >= 0i32
+    let _ = com_release(el)
+    if !ok || r.right <= r.left || r.bottom <= r.top {
+        .None
+    } else {
+        .Some(r)
+    }
+}
+
+priv fn sc_query_grids_com(hwnd: u64) -> Option<NotificationGrids> needs {
+    Ole32, ComCall, SystemControlsCom, SystemControlsApi, std.Unsafe
+} {
+    let uia: u64 = 0u64
+    if Ole32.co_create_instance(
+        SC_CLSID_CUIAUTOMATION,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        SC_IID_IUIAUTOMATION,
+        mut uia,
+    ) < 0i32 || uia == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(uia) }
+    let root: u64 = 0u64
+    if SystemControlsCom.uia_element_from_handle(vtable_slot(uia, 6u64), uia, hwnd, mut root) < 0i32
+        || root == 0u64
+    {
+        return .None
+    }
+    defer { let _ = com_release(root) }
+    let grids = NotificationGrids {}
+    if sc_find_grid(uia, root, "NotificationCenterGrid") is .Some(r) {
+        grids.notif = r
+        grids.has_notif = true
+    }
+    if sc_find_grid(uia, root, "CalendarCenterGrid") is .Some(r) {
+        grids.cal = r
+        grids.has_cal = true
+    }
+    .Some(grids)
+}
+
+/// Query notification and calendar grid bounds in a notification host via UIA.
+pub fn query_notification_grids(hwnd: u64) -> Option<NotificationGrids> needs {
+    Ole32, ComCall, SystemControlsCom, SystemControlsApi, std.Unsafe
+} {
+    let init = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED)
+    if init < 0i32 && init != SC_RPC_E_CHANGED_MODE {
+        return .None
+    }
+    let result = sc_query_grids_com(hwnd)
+    if init >= 0i32 {
+        Ole32.co_uninitialize()
+    }
+    result
+}
+
+priv fn sc_mul_div(number: i32, numerator: i32, denominator: i32) -> i32 {
+    if denominator == 0i32 {
+        return -1i32
+    }
+    let x = number.to_i64() * numerator.to_i64()
+    let den = denominator.to_i64()
+    let half = den / 2i64
+    let rounded = if x >= 0i64 { (x + half) / den } else { (x - half) / den }
+    rounded.to_i32()
+}
+
+/// Pure geometry for clipping a notification flyout above Explorer's calendar grid.
+pub fn compute_notification_clip(
+    wr: Rect,
+    notif: Rect,
+    cal: Rect,
+    monitor_right: i32,
+    bar_top: i32,
+    work_top: i32,
+    dpi_in: i32,
+) -> Option<NotificationClipGeometry> {
+    let win_w = wr.right - wr.left
+    let win_h = wr.bottom - wr.top
+    if win_w <= 0i32 || win_h <= 0i32 || notif.bottom <= notif.top || cal.bottom <= cal.top {
+        return .None
+    }
+    let dpi = if dpi_in <= 0i32 { 96i32 } else { dpi_in }
+    let notif_top_rel = notif.top - wr.top
+    let notif_bottom_rel = notif.bottom - wr.top
+    let cal_top_rel = cal.top - wr.top
+    if notif_bottom_rel <= 0i32 || cal_top_rel <= 0i32 {
+        return .None
+    }
+    let gap_pad = sc_mul_div(6i32, dpi, 96i32)
+    let mut_clip = if cal_top_rel > notif_bottom_rel {
+        std.num.min(notif_bottom_rel + gap_pad, cal_top_rel - 1i32)
+    } else {
+        std.num.min(notif_bottom_rel, cal_top_rel - 1i32)
+    }
+    let min_clip = sc_mul_div(48i32, dpi, 96i32)
+    let max_clip = std.num.min(win_h, std.num.max(1i32, cal_top_rel - 1i32))
+    let clip_bottom = std.num.clamp(mut_clip, std.num.min(min_clip, max_clip), max_clip)
+    let bar_gap = sc_mul_div(10i32, dpi, 96i32)
+    let top_pad = sc_mul_div(4i32, dpi, 96i32)
+    let desired_y = (bar_top - bar_gap) - notif_bottom_rel
+    if desired_y + notif_top_rel < work_top + top_pad {
+        desired_y = work_top + top_pad - notif_top_rel
+    }
+    let desired_x = monitor_right - win_w
+    return .Some(NotificationClipGeometry {
+        clip_bottom,
+        desired_x,
+        desired_y,
+    })
+}
+
+/// Clip the notification flyout above its calendar grid and record the original region.
+pub fn clip_native_notifications(
+    mut state: NotificationClip,
+    hwnd: u64,
+    monitor_right: i32,
+    bar_top: i32,
+    work_top: i32,
+    dpi_in: i32,
+    mut visible_rect: Rect,
+    interactive: bool,
+) -> bool needs {
+    User32Win, DwmEx, SystemControlsApi, SystemControlsCom, Ole32, ComCall, std.Unsafe
+} {
+    if !interactive || hwnd == 0u64 {
+        return false
+    }
+    let wr = Rect {}
+    if !visible_flyout(hwnd, mut wr) {
+        return false
+    }
+    let win_w = wr.right - wr.left
+    let win_h = wr.bottom - wr.top
+    if win_w <= 0i32 || win_h <= 0i32 {
+        return false
+    }
+    let dpi = if dpi_in <= 0i32 { 96i32 } else { dpi_in }
+    if state.clipped && state.hwnd == hwnd {
+        let rb = Rect {}
+        let rt = SystemControlsApi.get_window_rgn_box(hwnd, mut rb)
+        if rt != SC_SIMPLEREGION || rb.left != 0i32 || rb.top != 0i32
+            || rb.right != win_w || rb.bottom != state.clip_bottom
+        {
+            let rgn = SystemControlsApi.create_rect_rgn(0i32, 0i32, win_w, state.clip_bottom)
+            if rgn != 0u64 {
+                if SystemControlsApi.set_window_rgn(hwnd, rgn, 1i32) == 0i32 {
+                    let _ = SystemControlsApi.delete_gdi_object(rgn)
+                }
+            }
+        }
+        if wr.left != state.desired_x || wr.top != state.desired_y {
+            let _ = User32Win.set_window_pos(hwnd, 0u64, state.desired_x, state.desired_y, 0i32, 0i32, SC_SWP_KEEP)
+        }
+        visible_rect = Rect {
+            left: state.desired_x,
+            top: state.desired_y,
+            right: state.desired_x + win_w,
+            bottom: state.desired_y + state.clip_bottom,
+        }
+        return true
+    }
+    let .Some(grids) = query_notification_grids(hwnd) else { return false }
+    if !grids.has_notif {
+        return false
+    }
+    if !grids.has_cal {
+        visible_rect = wr
+        return true
+    }
+    let .Some(geom) = compute_notification_clip(
+        wr,
+        grids.notif,
+        grids.cal,
+        monitor_right,
+        bar_top,
+        work_top,
+        dpi,
+    ) else {
+        return false
+    }
+    let orig_rb = Rect {}
+    let orig_rt = SystemControlsApi.get_window_rgn_box(hwnd, mut orig_rb)
+    let rgn = SystemControlsApi.create_rect_rgn(0i32, 0i32, win_w, geom.clip_bottom)
+    if rgn == 0u64 {
+        return false
+    }
+    if SystemControlsApi.set_window_rgn(hwnd, rgn, 1i32) == 0i32 {
+        let _ = SystemControlsApi.delete_gdi_object(rgn)
+        return false
+    }
+    state = NotificationClip {
+        hwnd,
+        orig_x: wr.left,
+        orig_y: wr.top,
+        orig_rgn_type: orig_rt,
+        orig_rgn_box: orig_rb,
+        desired_x: geom.desired_x,
+        desired_y: geom.desired_y,
+        clip_bottom: geom.clip_bottom,
+        clipped: true,
+    }
+    let _ = User32Win.set_window_pos(hwnd, 0u64, geom.desired_x, geom.desired_y, 0i32, 0i32, SC_SWP_KEEP)
+    visible_rect = Rect {
+        left: geom.desired_x,
+        top: geom.desired_y,
+        right: geom.desired_x + win_w,
+        bottom: geom.desired_y + geom.clip_bottom,
+    }
+    true
+}
+
+/// Restore the original notification flyout region and position.
+pub fn restore_native_notifications(mut state: NotificationClip) needs {
+    User32Win, SystemControlsApi
+} {
+    if state.clipped && state.hwnd != 0u64 && SystemControlsApi.is_window(state.hwnd) != 0i32 {
+        let restored: u64 = 0u64
+        if state.orig_rgn_type == SC_SIMPLEREGION && !sc_rect_empty(state.orig_rgn_box) {
+            restored = SystemControlsApi.create_rect_rgn(
+                state.orig_rgn_box.left,
+                state.orig_rgn_box.top,
+                state.orig_rgn_box.right,
+                state.orig_rgn_box.bottom,
+            )
+        }
+        if SystemControlsApi.set_window_rgn(state.hwnd, restored, 0i32) == 0i32 && restored != 0u64 {
+            let _ = SystemControlsApi.delete_gdi_object(restored)
+        }
+        let _ = User32Win.set_window_pos(state.hwnd, 0u64, state.orig_x, state.orig_y, 0i32, 0i32, SC_SWP_KEEP)
+    }
+    state = NotificationClip {}
+}
+
+priv fn sc_window_class_name(hwnd: u64) -> str needs { User32Win } {
+    let buf = Vec.filled(80u64, 0u16)
+    if User32Win.get_class_name_w(hwnd, mut buf, 80i32) <= 0i32 {
+        return ""
+    }
+    from_utf16(buf)
+}
+
+priv fn sc_flyout_classes(kind: i32) -> (str, str) {
+    if kind == 0i32 {
+        ("TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow")
+    } else if kind == 1i32 {
+        ("ControlCenterWindow", "Windows.UI.Core.CoreWindow")
+    } else {
+        ("Windows.UI.Core.CoreWindow", "Windows.UI.Core.CoreWindow")
+    }
+}
+
+pub fn native_flyout_state(
+    kind: i32,
+    current: u64,
+    mut rect: Rect,
+    foreground: bool,
+    interactive: bool,
+) -> u64 needs {
+    User32Win, DwmEx, SystemControlsApi, Kernel32Sys, Kernel32, SystemControlsCom, Ole32, ComCall, std.Unsafe
+} {
+    if !interactive {
+        return 0u64
+    }
+    let (class0, class1) = sc_flyout_classes(kind)
+    if current != 0u64 {
+        let cls = sc_window_class_name(current)
+        if (cls == class0 || cls == class1)
+            && visible_flyout(current, mut rect)
+            && sc_shell_owner(current, kind)
+        {
+            if foreground {
+                let pid: u32 = 0u32
+                if User32Win.get_window_thread_process_id(current, mut pid) != 0u32 && pid != 0u32 {
+                    let _ = SystemControlsApi.allow_set_foreground_window(pid)
+                }
+                let _ = User32Win.set_foreground_window(current)
+            }
+            return current
+        }
+        return 0u64
+    }
+    if kind == 2i32 {
+        let fg = User32Win.get_foreground_window()
+        if fg != 0u64
+            && sc_window_class_name(fg) == "Windows.UI.Core.CoreWindow"
+            && visible_flyout(fg, mut rect)
+            && sc_shell_owner(fg, 2i32)
+        {
+            if query_notification_grids(fg) is .Some(g) && g.has_notif {
+                if foreground {
+                    let pid: u32 = 0u32
+                    if User32Win.get_window_thread_process_id(fg, mut pid) != 0u32 && pid != 0u32 {
+                        let _ = SystemControlsApi.allow_set_foreground_window(pid)
+                    }
+                    let _ = User32Win.set_foreground_window(fg)
+                }
+                return fg
+            }
+        }
+    }
+    for i in 0..2u64 {
+        if i == 1u64 && class0 == class1 {
+            break
+        }
+        let cls_name = if i == 0u64 { class0.clone() } else { class1.clone() }
+        let cls_w = to_utf16(cls_name)
+        let h: u64 = 0u64
+        loop () {
+            h = SystemControlsApi.find_window_ex_w(0u64, h, cls_w, 0u64)
+            if h == 0u64 {
+                break
+            }
+            if visible_flyout(h, mut rect) && sc_shell_owner(h, kind) {
+                let accept = true
+                if kind == 2i32 {
+                    accept = query_notification_grids(h) is .Some(g) && g.has_notif
+                }
+                if accept {
+                    if foreground {
+                        let pid: u32 = 0u32
+                        if User32Win.get_window_thread_process_id(h, mut pid) != 0u32 && pid != 0u32 {
+                            let _ = SystemControlsApi.allow_set_foreground_window(pid)
+                        }
+                        let _ = User32Win.set_foreground_window(h)
+                    }
+                    return h
+                }
+            }
+            continue()
+        }
+    }
+    0u64
+}
+
+test "Czech and US layout labels and language id" {
+    assert user_language_is_czech(0x405u16)
+    assert !user_language_is_czech(0x409u16)
+    let (lang_cs, layout_cs) = layout_labels("cs-CZ", "Czech (Czechia)", "Čeština (Česko)", true)
+    assert lang_cs == "Čeština" && layout_cs == "České"
+    let (lang_en, layout_en) = layout_labels("en-US", "English (United States)", "English (United States)", true)
+    assert lang_en == "Angličtina (Spojené státy)" && layout_en == "Anglické (Spojené státy)"
+    let (lang_other, layout_other) = layout_labels("de-DE", "German", "Deutsch", true)
+    assert lang_other == "German" && layout_other == "Deutsch"
+    assert format_layout_label("CES", "Čeština", "České") == "CES\nČeština\nČeské"
+    assert layout_key(1234u64) == "1234"
+}
+
+test "accessory visibility and notification clip geometry" {
+    let (touch, pen) = accessory_visibility(0x1i32 | 0x4i32, 0i32, .None, .Some(false))
+    assert touch && !pen
+    let (touch2, pen2) = accessory_visibility(0x1i32 | 0x8i32, 1i32, .None, .None)
+    assert !touch2 && pen2
+    let (touch3, pen3) = accessory_visibility(0i32, 0i32, .Some(true), .None)
+    assert touch3 && !pen3
+    let wr = Rect { left: 0i32, top: 0i32, right: 400i32, bottom: 800i32 }
+    let notif = Rect { left: 100i32, top: 100i32, right: 380i32, bottom: 500i32 }
+    let cal = Rect { left: 60i32, top: 520i32, right: 380i32, bottom: 780i32 }
+    let geom = compute_notification_clip(wr, notif, cal, 1920i32, 48i32, 0i32, 96i32)
+    assert geom.is_some()
+    let .Some(g) = geom else { return }
+    assert g.clip_bottom == 506i32
+    assert g.desired_x == 1520i32
+    assert g.desired_y == -96i32
+    let bad_clip = compute_notification_clip(
+        wr,
+        Rect { left: 0i32, top: 10i32, right: 10i32, bottom: 10i32 },
+        cal,
+        1920i32,
+        48i32,
+        0i32,
+        96i32,
+    )
+    assert bad_clip.is_none()
+    assert quick_owner_name("ShellHost.exe") && quick_owner_name("shellexperiencehost.exe")
+    assert !quick_owner_name("explorer.exe")
+    assert flyout_needs_toggle(true, false, false)
+    assert !flyout_needs_toggle(true, false, true)
+}
+
+test "live system controls probes are read-only" {
+    provide { std.Unsafe } {
+        provide {
+            Ole32, ComCall, ComShellCall, SystemControlsCom, SystemControlsApi, SystemControlsNet,
+            SystemControlsBt, SystemControlsMonitor, Kernel32, Kernel32Mem, User32Win
+        } {
+            let _ = network_kind()
+            let _ = bluetooth_radio_enabled()
+            let _ = monitor_brightness(-1i32)
+            let r = SystemReading {}
+            read_accessories(mut r)
+            assert r.touch == 0i32 || r.touch == 1i32
+            let _ = flyout_buttons()
+            let _ = layout_labels("cs-CZ", "a", "b", true)
+            let _ = read_audio(-1i32, -1i32, false)
+        }
+    }
+}

@@ -1,0 +1,155 @@
+namespace core
+
+// Cache & live catalog deduplication (1:1 compatible with `catalog-v2.bin` / `icons-v2.bin`
+// and `windows::catalog()` deduplication preserving alias shortcut paths).
+
+pub struct CatalogSnapshot {
+    pub apps: Vec<App>
+    pub counts: [u64; 3]
+    pub status: i32
+}
+
+/// Deduplicate raw Win32 catalog entries by stable FNV-1a key, keeping alternate shortcut
+/// paths in `Entry.aliases` (1:1 port of `src/windows.rs::catalog`).
+pub fn build_catalog_entries(move raw: Vec<win32.RawCatalogEntry>) -> (Vec<Entry>, [u64; 3]) {
+    let counts: [u64; 3] = [0u64, 0u64, 0u64]
+    let seen: Map<str, u64> = Map.new()
+    let distinct: Vec<Entry> = []
+    for r in move raw {
+        if r.kind >= 0i32 && r.kind <= 2i32 {
+            counts[r.kind.to_u64()] += 1u64
+        }
+        if r.name.trim().is_empty() { continue }
+        let entry = Entry {
+            aliases: [],
+            kind: r.kind,
+            name: r.name,
+            path: r.path,
+            identity: r.identity,
+        }
+        let key = entry.key()
+        match seen.lookup(key) {
+            .Some(idx) => {
+                if entry.kind != 2i32 && distinct[idx].kind != 2i32 {
+                    distinct[idx].aliases.push(entry.path)
+                }
+            }
+            .None => {
+                let idx = distinct.len()
+                seen.insert(move key, idx)
+                distinct.push(entry)
+            }
+        }
+    }
+    distinct.sort_by { (a: Entry, b: Entry) -> Ordering =>
+        lower_unicode(a.name).cmp(lower_unicode(b.name))
+    }
+    (distinct, counts)
+}
+
+/// Read the existing `catalog-v2.bin` JSON index + `icons-v2.bin` RGBA pixels from `%LOCALAPPDATA%\WindowSill\cache`
+/// for instant warm startup (100% binary-compatible with the Rust build's cache format!).
+pub fn load_warm_cache(cache_dir: str) -> Option<Vec<App>> needs { std.sys.Fs } {
+    let idx_path = "$cache_dir\\catalog-v2.bin"
+    let ico_path = "$cache_dir\\icons-v2.bin"
+    let raw_idx = std.sys.Fs.read(idx_path) catch { _ => return .None }
+    let raw_ico = std.sys.Fs.read(ico_path) catch { _ => return .None }
+    if raw_ico.len() < 8u64 { return .None }
+    let ico_stamp = read_u64_le(raw_ico.view_of(), 0u64)
+
+    let root = std.json.Cursor.new(raw_idx.view_of())
+    let ver = root.index(0u64) catch { _ => return .None }
+    let ver_n = ver.as_u64() catch { _ => return .None }
+    if ver_n != 2u64 { return .None }
+    let stamp_c = root.index(1u64) catch { _ => return .None }
+    let stamp_n = stamp_c.as_u64() catch { _ => return .None }
+    if stamp_n != ico_stamp { return .None }
+
+    let rows = root.index(2u64) catch { _ => return .None }
+    let apps: Vec<App> = []
+    let idx: u64 = 0u64
+    loop () {
+        let row = rows.index(idx) catch { _ => break }
+        let kind = (row.index(0u64) catch { _ => return .None }).as_i64() catch { _ => return .None }
+        let name = (row.index(1u64) catch { _ => return .None }).as_str() catch { _ => return .None }
+        let path = (row.index(2u64) catch { _ => return .None }).as_str() catch { _ => return .None }
+        let identity = (row.index(3u64) catch { _ => return .None }).as_str() catch { _ => return .None }
+        let aliases_c = row.index(4u64) catch { _ => return .None }
+        let aliases: Vec<str> = []
+        let ai: u64 = 0u64
+        loop () {
+            let ac = aliases_c.index(ai) catch { _ => break }
+            let astr = ac.as_str() catch { _ => break }
+            aliases.push(astr)
+            ai += 1u64
+            continue()
+        }
+        let color = (row.index(6u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
+        let offset = (row.index(7u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
+        let w = (row.index(8u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
+        let h = (row.index(9u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
+        let aumid_str = match (try { (row.index(10u64)?).as_str()? }) {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        let app = App.new(Entry {
+            aliases,
+            kind: kind.to_i32(),
+            name,
+            path,
+            identity,
+        })
+        app.color = color.to_u32()
+        if !aumid_str.is_empty() { app.aumid = .Some(aumid_str) }
+        let size = w * h * 4u64
+        if size > 0u64 && w <= 256u64 && h <= 256u64 && offset + size <= raw_ico.len() {
+            let rgba: Vec<u8> = Vec.with_capacity(size)
+            for b in raw_ico.view_of()[offset..offset + size] {
+                rgba.push(b)
+            }
+            app.icon = .Some(Icon { w: w.to_u32(), h: h.to_u32(), rgba })
+        } else if size == 0u64 {
+            app.art_missing = true
+        }
+        apps.push(app)
+        idx += 1u64
+        continue()
+    }
+    if apps.is_empty() { .None } else { .Some(apps) }
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8u64)
+        | (b[off + 2].to_u64() << 16u64)
+        | (b[off + 3].to_u64() << 24u64)
+        | (b[off + 4].to_u64() << 32u64)
+        | (b[off + 5].to_u64() << 40u64)
+        | (b[off + 6].to_u64() << 48u64)
+        | (b[off + 7].to_u64() << 56u64)
+}
+
+test "build_catalog_entries deduplicates YT-DLP GUI alias into YDL GUI" {
+    let raw: Vec<win32.RawCatalogEntry> = [
+        win32.RawCatalogEntry {
+            kind: 0i32,
+            name: "YDL GUI",
+            path: r"C:\Users\janbu\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\YDL GUI.lnk",
+            identity: "C:\\Users\\janbu\\AppData\\Local\\YDL GUI\\yt-dlp-gui.exe\n",
+        },
+        win32.RawCatalogEntry {
+            kind: 1i32,
+            name: "YT-DLP GUI",
+            path: r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\YT-DLP GUI.lnk",
+            identity: "C:\\Users\\janbu\\AppData\\Local\\YDL GUI\\yt-dlp-gui.exe\n",
+        },
+    ]
+    let (entries, counts) = build_catalog_entries(move raw)
+    assert counts[0] == 1u64 && counts[1] == 1u64
+    assert entries.len() == 1u64
+    assert entries[0].name == "YDL GUI"
+    assert entries[0].aliases.len() == 1u64
+    let apps: Vec<App> = [App.new(entries[0].clone())]
+    assert ranked(apps.view_of(), "yt-dlp gui") == [0u64]
+    assert ranked(apps.view_of(), "yt-dlp") == [0u64]
+}

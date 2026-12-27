@@ -1,0 +1,2169 @@
+namespace windowsill
+
+// Background workers (port of `src/workers.rs`, plus the pollers that lived in
+// `src/taskbar`, `src/adapters` and `src/phone_card.rs`).
+//
+// Every worker is a dedicated OS thread that sleeps in the kernel until it has something to do:
+//
+//   catalog   Start Menu and AppModel change notifications, icons, disk cache
+//   system    taskbar windows, volume, network, battery, brightness, tray settings, jump lists
+//   local     To Do and Photos tiles, and the phone card
+//   remote    Weather, Mail and Calendar tiles
+//   usage     profile name, the command index, then AI usage every five minutes
+//   launch    activations, so that a slow shell call never blocks a frame
+//   search    file queries (coalesced) and the Start layout export
+//
+// Results go through one `Channel<WorkerEvent>`. After each send the worker posts `WM_NULL` to
+// the window, which wakes the UI loop. `ui.Wakeup` is only a deadline value and cannot be
+// signalled from another thread, and `std.tasks` cannot outlive its scope, so neither fits here.
+//
+// The Win32 services are plain `extern service`s, which a thread may not borrow from the UI
+// thread. Each thread entry therefore needs nothing and provides its own layers.
+
+priv const WK_WM_NULL: u32 = 0u32
+priv const WK_SECOND: u64 = 1_000_000_000u64
+/// Longest sleep of a worker without a deadline. A command always wakes it earlier.
+priv const WK_IDLE_NS: u64 = 3_600_000_000_000u64
+priv const WK_WINDOWS_NS: u64 = 1_000_000_000u64
+priv const WK_CONTROLS_NS: u64 = 5_000_000_000u64
+priv const WK_QUERY_NS: u64 = 180_000_000u64
+priv const WK_STOP_NS: u64 = 1_500_000_000u64
+priv const WK_ICON_BATCH: u64 = 48u64
+priv const WK_BELOW_NORMAL: i32 = -1i32
+priv const WK_CATALOG_DEBOUNCE_MS: u32 = 600u32
+priv const WK_CATALOG_MAX_MS: u32 = 2500u32
+priv const WK_PHOTO_BEAT_NS: u64 = 20_000_000_000u64
+
+/// `E_NOTIMPL`: the Windows Search query has no Blood port yet.
+pub const WORKER_SEARCH_MISSING: i32 = -2147467263i32
+/// `ERROR_SERVICE_NOT_ACTIVE`: Windows Search is turned off.
+pub const WORKER_SEARCH_STOPPED: i32 = -2147023834i32
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// Icon pixels for the app with this key. `icon` is `.None` when Windows has no art for it.
+/// Look the app up by `key`: `index` is only valid for the catalog it was sent for.
+pub struct WorkerIcon {
+    pub index: u64 = 0u64
+    pub key: str = ""
+    pub icon: Option<core.Icon> = .None
+    pub color: u32 = 0u32
+}
+
+pub struct WorkerFile {
+    pub path: str = ""
+    pub folder: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum WorkerSource {
+    Media
+    Notices
+    TrayItems
+}
+
+pub enum WorkerEvent {
+    /// A cold start's catalog, before its icons. `aumids` pairs an app key with its AUMID.
+    Catalog { entries: Vec<core.Entry>, aumids: Vec<(str, str)>, counts: [u64; 3], status: i32 }
+    /// Pixels ready for `Window.upload_image`.
+    Icons(Vec<WorkerIcon>)
+    /// Every pinned and recent app has its icon.
+    BoardReady
+    /// The full catalog after a rescan. No rows with status 0 means nothing changed.
+    Refreshed { rows: Vec<core.App>, counts: [u64; 3], status: i32 }
+    /// The first scan ended.
+    Complete
+    /// Start Menu folders or installed packages changed. A `Refreshed` follows if it matters.
+    CatalogChanged
+    Profile(str)
+    Commands(Vec<core.CommandEntry>)
+    /// Answers `WorkerCmd.Query`. A status below 0 means the search failed.
+    Files { generation: u64, hits: Vec<WorkerFile>, status: i32 }
+    /// An activation ended. `key` is the app to add to the recent list.
+    Activated { key: Option<str>, ok: bool }
+    StartLayout(Result<Vec<core.ImportedPin>, str>)
+    Windows(Vec<win32.LiveWindow>)
+    Controls(core.BarControls)
+    Brightness(Option<u8>)
+    /// Tray settings from the registry. They name and promote tray items; they do not list them.
+    Tray(Vec<core.TrayMeta>)
+    JumpList { key: str, items: Vec<win32.JumpItem> }
+    /// Not sent yet: `win32` has no media session (GSMTC) reader.
+    Media(Option<core.MediaSession>)
+    /// Not sent yet: `win32` has no notification listener.
+    Notices(Vec<core.Notice>)
+    /// The host asked for a source that has no Windows reader yet.
+    Unavailable(WorkerSource)
+    /// Pass to `core.LiveTiles.apply`.
+    Tile { binding: core.AdapterBinding, generation: u64, update: core.TileUpdate }
+    /// Pass to `core.AiUsage.apply`.
+    AiUsage { providers: Vec<core.AiProvider>, clock: core.BarClock }
+    Phone(Option<core.PhoneCard>)
+}
+
+/// What the launch worker opens.
+pub enum WorkerTarget {
+    App(core.Entry)
+    AdminApp(core.Entry)
+    Reveal(core.Entry)
+    File { path: str, reveal: bool }
+    Setting { target: str, args: str }
+    /// Modes: 0 open, 1 show in Explorer, 2 as administrator, 3 in a terminal.
+    Command { path: str, args: str, mode: u8 }
+    Run { command: str, mode: u8 }
+    LocalPath { path: str, reveal: bool }
+    PhoneLink(str)
+    Jump { file: str, args: str, dir: str }
+    Copy(str)
+}
+
+/// A live tile to run. Build it with `worker_tile` for each binding `LiveTiles.sync` returns.
+pub struct WorkerTile {
+    pub binding: core.AdapterBinding = core.AdapterBinding.None
+    pub demand: core.TileDemand = core.TileDemand {}
+    pub generation: u64 = 0u64
+    pub gate: core.RemoteGate = core.RemoteGate {}
+}
+
+pub enum WorkerCmd {
+    WatchTaskbar(bool)
+    RefreshControls
+    RefreshTray
+    RefreshNotices
+    SetVolume(u8)
+    SetMuted(bool)
+    SetBrightness(u8)
+    SetLayout(str)
+    OpenSettings(i32)
+    RemoveToasts(Vec<u32>)
+    ActivateTray(str)
+    JumpList { key: str, aumid: str, exe: str }
+    StartTile(WorkerTile)
+    StopTile(core.AdapterBinding)
+    TileAction { binding: core.AdapterBinding, action: core.TileAction, checked_ns: u64 }
+    WatchPhone(bool)
+    RefreshPhone
+    WatchUsage(bool)
+    RefreshUsage
+    Launch(WorkerTarget)
+    Query { generation: u64, text: str }
+    ExportStart
+}
+
+@derive(Copy, Eq)
+pub enum WorkerLane {
+    System
+    Local
+    Remote
+    Usage
+    Launch
+    Search
+}
+
+priv fn wk_tile_lane(binding: core.AdapterBinding) -> WorkerLane {
+    match binding {
+        .Weather(_) | .Mail(_) | .Calendar(_) => WorkerLane.Remote
+        _ => WorkerLane.Local
+    }
+}
+
+/// Which worker runs a command.
+pub fn worker_lane(cmd: WorkerCmd) -> WorkerLane {
+    match cmd {
+        .StartTile(t) => wk_tile_lane(t.binding)
+        .StopTile(binding) => wk_tile_lane(binding)
+        .TileAction { binding, .. } => wk_tile_lane(binding)
+        .WatchPhone(_) | .RefreshPhone => WorkerLane.Local
+        .WatchUsage(_) | .RefreshUsage => WorkerLane.Usage
+        .Launch(_) => WorkerLane.Launch
+        .Query { .. } | .ExportStart => WorkerLane.Search
+        _ => WorkerLane.System
+    }
+}
+
+/// The worker command for a taskbar state command. `.Idle` needs no work.
+pub fn worker_command(cmd: core.RightCommand) -> Option<WorkerCmd> {
+    match cmd {
+        .Idle => .None
+        .Volume(v) => .Some(WorkerCmd.SetVolume(v))
+        .Mute(on) => .Some(WorkerCmd.SetMuted(on))
+        .Brightness(v) => .Some(WorkerCmd.SetBrightness(v))
+        .Layout(key) => .Some(WorkerCmd.SetLayout(key.clone()))
+        .Settings(page) => .Some(WorkerCmd.OpenSettings(page))
+        .RemoveToasts(ids) => .Some(WorkerCmd.RemoveToasts(ids.clone()))
+        .ActivateTray(key) => .Some(WorkerCmd.ActivateTray(key.clone()))
+        .RefreshQuick => .Some(WorkerCmd.RefreshControls)
+        .RefreshTray => .Some(WorkerCmd.RefreshTray)
+        .RefreshNotices => .Some(WorkerCmd.RefreshNotices)
+    }
+}
+
+pub fn worker_tile(slot: core.LiveSlot) -> WorkerTile {
+    WorkerTile {
+        binding: slot.binding.clone(),
+        demand: slot.demand.clone(),
+        generation: slot.view.generation,
+        gate: slot.gate,
+    }
+}
+
+// Commands of the same slot replace each other. Slot 0 never does.
+priv fn wk_slot(cmd: WorkerCmd) -> u8 {
+    match cmd {
+        .SetVolume(_) => 1u8
+        .SetBrightness(_) => 2u8
+        .RefreshControls => 3u8
+        .RefreshTray => 4u8
+        .RefreshNotices => 5u8
+        .WatchTaskbar(_) => 6u8
+        _ => 0u8
+    }
+}
+
+/// Keep only the newest of each repeatable command. A slider drag sends one per frame, and a
+/// monitor needs far longer than that to answer.
+pub fn worker_coalesce(move cmds: Vec<WorkerCmd>) -> Vec<WorkerCmd> {
+    let slots: Vec<u8> = []
+    for c in cmds { slots.push(wk_slot(c)) }
+    let out: Vec<WorkerCmd> = []
+    let at: u64 = 0u64
+    for c in move cmds {
+        let slot = slots[at]
+        let newer = false
+        for later in (at + 1u64)..slots.len() {
+            if slot != 0u8 && slots[later] == slot { newer = true }
+        }
+        if !newer { out.push(move c) }
+        at += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Incremental catalog
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct WkStamp {
+    pub modified: i64 = 0i64
+    pub len: u64 = 0u64
+}
+
+/// What the last scan knew about one app.
+pub struct WkCachedRow {
+    pub path: str = ""
+    pub identity: str = ""
+    pub aumid: Option<str> = .None
+    pub icon: Option<core.Icon> = .None
+    pub color: u32 = 0u32
+    pub art_missing: bool = false
+    pub link: Option<WkStamp> = .None
+    pub target: Option<WkStamp> = .None
+    pub stale: bool = false
+}
+
+pub struct WkRefresh {
+    pub rows: Vec<core.App> = []
+    pub changed: bool = false
+    /// Shell lookups made. A pass without changes makes none.
+    pub aumid_calls: u64 = 0u64
+    pub icon_calls: u64 = 0u64
+}
+
+priv fn wk_file_stamp(path: str) -> Option<WkStamp> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let st = std.sys.Fs.stat(path) catch { _ => return .None }
+    .Some(WkStamp { modified: st.modified.ns, len: st.len })
+}
+
+/// The file an entry points at. Empty when it has none.
+priv fn wk_entry_target(e: core.Entry) -> str {
+    let end = e.identity.find("\n") catch { NotFound => e.identity.len() }
+    let line = std.text.trim(e.identity[0..end])
+    let target = std.text.trim_matches(line, "\"")
+    if target.starts_with("url:") { "" } else { target }
+}
+
+priv fn wk_entry_stamps(e: core.Entry) -> (Option<WkStamp>, Option<WkStamp>) needs { std.sys.Fs } {
+    if e.kind == 2i32 || e.kind >= 1000i32 { return (.None, .None) }
+    (wk_file_stamp(e.path), wk_file_stamp(wk_entry_target(e)))
+}
+
+priv fn wk_stamp_newer(stamp: Option<WkStamp>, since: i64) -> bool {
+    match stamp {
+        .Some(s) => s.modified > since
+        .None => false
+    }
+}
+
+priv fn wk_row_of(a: core.App, link: Option<WkStamp>, target: Option<WkStamp>, stale: bool) -> WkCachedRow {
+    WkCachedRow {
+        path: a.source.path.clone(),
+        identity: a.source.identity.clone(),
+        aumid: a.aumid.clone(),
+        icon: a.icon.clone(),
+        color: a.color,
+        art_missing: a.art_missing,
+        link,
+        target,
+        stale,
+    }
+}
+
+priv fn wk_row_fits(prev: WkCachedRow, e: core.Entry, link: Option<WkStamp>, target: Option<WkStamp>) -> bool {
+    !prev.stale
+        && prev.path == e.path
+        && prev.identity == e.identity
+        && prev.icon.is_some()
+        && prev.link == link
+        && prev.target == target
+}
+
+// A failed extraction counts as the same art, so a busy shell cannot blank an icon.
+priv fn wk_same_art(old: Option<core.Icon>, fresh: Option<core.Bitmap>) -> bool {
+    match old {
+        .None => false
+        .Some(icon) => match fresh {
+            .None => true
+            .Some(b) => icon.w == b.w && icon.h == b.h && icon.rgba == b.rgba
+        }
+    }
+}
+
+// Give a new or changed app its art. True when the visible row differs from the last scan.
+priv fn wk_take_art(mut a: core.App, previous: Option<WkCachedRow>, move fresh: Option<core.Bitmap>) -> bool {
+    match previous {
+        .None => {
+            if move fresh is .Some(b) { a.set_icon(move b) } else { a.art_missing = true }
+            true
+        }
+        .Some(prev) => {
+            let changed = a.aumid != prev.aumid
+            if wk_same_art(prev.icon, fresh) {
+                a.icon = prev.icon.clone()
+                a.color = prev.color
+                a.art_missing = false
+            } else if move fresh is .Some(b) {
+                a.set_icon(move b)
+                changed = true
+            } else {
+                a.art_missing = true
+                if !prev.art_missing || prev.icon.is_some() { changed = true }
+            }
+            changed
+        }
+    }
+}
+
+/// Turn a scan into rows, reusing the icon and AUMID of every app whose shortcut and target are
+/// unchanged. `cached` and `live` are updated to this scan.
+pub fn wk_refresh_incremental(
+    move entries: Vec<core.Entry>,
+    interactive: bool,
+    mut cached: Map<str, WkCachedRow>,
+    mut live: Vec<core.Entry>,
+    fetch_aumid: str -> Option<str>,
+    fetch_icon: core.Entry -> Option<core.Bitmap>,
+) -> WkRefresh needs { std.sys.Fs } {
+    let out = WkRefresh {}
+    let next: Map<str, WkCachedRow> = Map.new()
+    for e in move entries {
+        let a = core.App.new(move e)
+        let link: Option<WkStamp> = .None
+        let target: Option<WkStamp> = .None
+        if interactive {
+            let stamps = wk_entry_stamps(a.source)
+            link = stamps.0
+            target = stamps.1
+        }
+        let previous = cached.remove(a.key)
+        let reuse = false
+        if previous is .Some(prev) {
+            if wk_row_fits(prev, a.source, link, target) {
+                reuse = true
+                if a.aumid.is_none() { a.aumid = prev.aumid.clone() }
+                a.icon = prev.icon.clone()
+                a.color = prev.color
+                a.art_missing = false
+            }
+        }
+        if !reuse {
+            if interactive && (a.source.kind == 0i32 || a.source.kind == 1i32) {
+                out.aumid_calls += 1u64
+                if fetch_aumid(a.source.path) is .Some(id) { a.aumid = .Some(id) }
+            }
+            out.icon_calls += 1u64
+            let fresh = fetch_icon(a.source)
+            if wk_take_art(mut a, previous, move fresh) { out.changed = true }
+        }
+        next.insert(a.key.clone(), wk_row_of(a, link, target, false))
+        out.rows.push(move a)
+    }
+    cached = next
+    let moved = out.rows.len() != live.len()
+    if !moved {
+        for i in 0..live.len() {
+            if out.rows[i].source != live[i] { moved = true }
+        }
+    }
+    if moved { out.changed = true }
+    if out.changed {
+        let sources: Vec<core.Entry> = []
+        for a in out.rows { sources.push(a.source.clone()) }
+        live = sources
+    }
+    out
+}
+
+priv fn wk_has_str(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+/// Icon order of a cold start: the board first, then the first screen of All, then packaged
+/// apps, then the rest. Returns row indexes.
+pub fn wk_icon_order(rows: [core.App], priority: [str]) -> (Vec<u64>, Vec<u64>) {
+    let first: Vec<u64> = []
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..rows.len() {
+        if wk_has_str(priority, rows[i].key) {
+            first.push(i)
+            continue
+        }
+        let late = if i >= WK_ICON_BATCH { 2u64 } else { 0u64 }
+        let shortcut = if rows[i].source.kind != 2i32 { 1u64 } else { 0u64 }
+        ranked.push((late + shortcut, i))
+    }
+    ranked.sort_by_key { r => r.0 }
+    let rest: Vec<u64> = []
+    for r in ranked { rest.push(r.1) }
+    (first, rest)
+}
+
+/// The `catalog-v2.bin` and `icons-v2.bin` bytes, in the format of the Rust build.
+pub fn wk_encode_cache(rows: [core.App], stamp: u64) -> (Vec<u8>, Vec<u8>) {
+    let art = std.bytes.Bytes.new()
+    art.push_u64_le(stamp)
+    let index = std.bytes.Bytes.new()
+    index.push_str("[2,")
+    index.push_u64(stamp)
+    index.push_str(",[")
+    for i in 0..rows.len() {
+        let a = rows[i]
+        let offset = art.len()
+        let w: u64 = 0u64
+        let h: u64 = 0u64
+        if a.icon is .Some(px) {
+            art.push_bytes(px.rgba.view_of())
+            w = px.w.to_u64()
+            h = px.h.to_u64()
+        }
+        index.push_str(if i == 0u64 { "[" } else { ",[" })
+        index.push_i64(a.source.kind.to_i64())
+        for text in [a.source.name.clone(), a.source.path.clone(), a.source.identity.clone()] {
+            index.push_str(",")
+            std.json.push_str(mut index, text)
+        }
+        index.push_str(",[")
+        for j in 0..a.source.aliases.len() {
+            if j != 0u64 { index.push_str(",") }
+            std.json.push_str(mut index, a.source.aliases[j])
+        }
+        index.push_str("],")
+        std.json.push_str(mut index, a.key)
+        for n in [a.color.to_u64(), offset, w, h] {
+            index.push_str(",")
+            index.push_u64(n)
+        }
+        index.push_str(",")
+        std.json.push_str(mut index, a.aumid.clone() ?? "")
+        index.push_str("]")
+    }
+    index.push_str("]]")
+    (std.bytes.Bytes.into_vec(move index), std.bytes.Bytes.into_vec(move art))
+}
+
+/// Write both cache files. The icons go first: an index that names another stamp is ignored.
+pub fn wk_save_cache(dir: str, rows: [core.App], stamp: u64) -> bool needs { std.sys.Fs } {
+    let (index, art) = wk_encode_cache(rows, stamp)
+    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    std.sys.Fs.write_atomic("$dir\\icons-v2.bin", art.view_of()) catch { _ => return false }
+    std.sys.Fs.write_atomic("$dir\\catalog-v2.bin", index.view_of()) catch { _ => return false }
+    true
+}
+
+priv fn wk_wall_stamp() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+/// Fill `cached` from the disk cache. A file changed after the cache was written marks its row
+/// stale. Returns the icons the host does not have yet; `iconless` holds their app keys.
+pub fn wk_seed_cache(
+    dir: str,
+    live: [core.Entry],
+    iconless: [str],
+    mut cached: Map<str, WkCachedRow>,
+) -> Vec<WorkerIcon> needs { std.sys.Fs } {
+    let batch: Vec<WorkerIcon> = []
+    let written: i64 = 0i64
+    if wk_file_stamp("$dir\\catalog-v2.bin") is .Some(s) { written = s.modified }
+    let .Some(rows) = core.load_warm_cache(dir) else { return batch }
+    if rows.len() != live.len() { return batch }
+    for i in 0..rows.len() {
+        if rows[i].key != live[i].key() { return batch }
+    }
+    for i in 0..rows.len() {
+        let a = rows[i]
+        if a.icon.is_some() && wk_has_str(iconless, a.key) {
+            batch.push(WorkerIcon { index: i, key: a.key.clone(), icon: a.icon.clone(), color: a.color })
+        }
+        let (link, target) = wk_entry_stamps(a.source)
+        let stale = wk_stamp_newer(link, written) || wk_stamp_newer(target, written)
+        cached.insert(a.key.clone(), wk_row_of(a, link, target, stale))
+    }
+    batch
+}
+
+// ---------------------------------------------------------------------------
+// Command index
+// ---------------------------------------------------------------------------
+
+/// Rank of an executable extension; lower wins inside one folder.
+pub fn wk_ext_priority(ext: str) -> Option<u8> {
+    match ext {
+        "exe" => .Some(0u8)
+        "msc" => .Some(1u8)
+        "cpl" => .Some(2u8)
+        "com" => .Some(3u8)
+        "cmd" => .Some(4u8)
+        "bat" => .Some(5u8)
+        "ps1" => .Some(6u8)
+        _ => .None
+    }
+}
+
+/// Folders of a `PATH`, once each, without network paths.
+pub fn wk_path_dirs(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for raw in path.split(";") {
+        let dir = std.text.trim_matches(std.text.trim(raw), "\"")
+        while dir.ends_with("\\") { dir = dir[0..dir.len() - 1].clone() }
+        if dir.is_empty() || dir.starts_with("\\\\") { continue }
+        let key = std.text.ascii_lower_str(dir)
+        if seen.contains(key) { continue }
+        seen.insert(move key, true)
+        out.push(move dir)
+    }
+    out
+}
+
+priv fn wk_split_ext(name: str) -> (str, str) {
+    let dot = std.text.rfind(name, ".") catch { NotFound => name.len() }
+    if dot >= name.len() { return (name.clone(), "") }
+    (name[0..dot].clone(), std.text.ascii_lower_str(name[dot + 1..name.len()].clone()))
+}
+
+/// A folder's file as a command. `.None` when Windows would not run it by name.
+pub fn wk_command_from(dir: str, name: str, scripts: bool) -> Option<core.CommandEntry> {
+    let (stem, ext) = wk_split_ext(name)
+    let .Some(priority) = wk_ext_priority(ext) else { return .None }
+    if stem.is_empty() || (ext == "ps1" && !scripts) { return .None }
+    .Some(core.CommandEntry {
+        name: name.clone(),
+        stem: std.text.ascii_lower_str(stem),
+        folded_name: std.text.ascii_lower_str(name),
+        path: "$dir\\$name",
+        dir: dir.clone(),
+        priority,
+    })
+}
+
+/// Add a command. An earlier folder wins, unless the same folder has a better extension.
+pub fn wk_add_command(mut rows: Vec<core.CommandEntry>, mut by_stem: Map<str, u64>, move cmd: core.CommandEntry) {
+    match by_stem.lookup(cmd.stem) {
+        .Some(at) => {
+            let same_dir = std.text.eq_ignore_ascii_case(rows[at].dir, cmd.dir)
+            if same_dir && cmd.priority < rows[at].priority { rows[at] = cmd }
+        }
+        .None => {
+            by_stem.insert(cmd.stem.clone(), rows.len())
+            rows.push(move cmd)
+        }
+    }
+}
+
+priv fn wk_wide(bytes: [u8], count: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * 2u64
+        if at + 1u64 >= bytes.len() { break }
+        out.push(bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8))
+    }
+    out
+}
+
+// The registry's App Paths: programs that Win+R finds although they are not in PATH.
+priv fn wk_app_paths(root: u64) -> Vec<(str, str)> needs { win32.Advapi32 } {
+    let out: Vec<(str, str)> = []
+    let key: u64 = 0u64
+    let name = win32.to_utf16("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths")
+    if win32.Advapi32.reg_open_key_ex_w(root, name, 0u32, win32.KEY_READ, mut key) != win32.ERROR_SUCCESS {
+        return out
+    }
+    defer { let _ = win32.Advapi32.reg_close_key(key) }
+    for i in 0..4096u64 {
+        let sub = Vec.filled(260u64, 0u16)
+        let sub_len: u32 = 260u32
+        if win32.Advapi32.reg_enum_key_ex_w(key, i.to_u32(), mut sub, mut sub_len, 0u64, 0u64, 0u64, 0u64) != win32.ERROR_SUCCESS {
+            break
+        }
+        let app = win32.from_utf16(sub[0..sub_len.to_u64()])
+        let sub_w = win32.to_utf16(app)
+        let data = Vec.filled(8192u64, 0u8)
+        let bytes: u32 = 8192u32
+        let flags = win32.RRF_RT_REG_SZ | win32.RRF_RT_REG_EXPAND_SZ
+        if win32.Advapi32.reg_get_value_w(key, .Some(sub_w.view_of()), .None, flags, 0u64, mut data, mut bytes) != win32.ERROR_SUCCESS {
+            continue
+        }
+        let path = win32.from_utf16(wk_wide(data.view_of(), bytes.to_u64() / 2u64))
+        if !path.is_empty() { out.push((app, path)) }
+    }
+    out
+}
+
+/// A registered program as a command. `raw` may be quoted.
+pub fn wk_registered_command(app: str, raw: str) -> Option<core.CommandEntry> {
+    let path = std.text.trim_matches(std.text.trim(raw), "\"")
+    if path.is_empty() || path.starts_with("\\\\") { return .None }
+    let cut = std.text.rfind(path, "\\") catch { NotFound => path.len() }
+    let leaf = if cut < path.len() { path[cut + 1..path.len()].clone() } else { path.clone() }
+    let dir = if cut < path.len() { path[0..cut].clone() } else { "" }
+    let name = if app.contains(".") { app.clone() } else { leaf }
+    let stem = std.text.ascii_lower_str(wk_split_ext(name).0)
+    if stem.is_empty() { return .None }
+    let folded_name = std.text.ascii_lower_str(name)
+    .Some(core.CommandEntry { name, stem, folded_name, path, dir, priority: 1u8 })
+}
+
+priv fn wk_scan_commands() -> Vec<core.CommandEntry> needs {
+    std.sys.Env, std.sys.Fs, win32.Advapi32, win32.Kernel32
+} {
+    let rows: Vec<core.CommandEntry> = []
+    let by_stem: Map<str, u64> = Map.new()
+    let path = std.sys.Env.var("PATH") ?? ""
+    // System32 stays searchable when the user's PATH lost it.
+    if std.sys.Env.var("SystemRoot") is .Some(windows) { path.push(";$windows\\System32") }
+    let scripts = std.text.ascii_lower_str(std.sys.Env.var("PATHEXT") ?? "").contains(".ps1")
+    for dir in wk_path_dirs(path) {
+        let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => [] }
+        for f in files {
+            if wk_command_from(dir, f.name, scripts) is .Some(cmd) {
+                wk_add_command(mut rows, mut by_stem, cmd.clone())
+            }
+        }
+    }
+    for root in [win32.HKEY_CURRENT_USER, win32.HKEY_LOCAL_MACHINE] {
+        for found in wk_app_paths(root) {
+            let .Some(cmd) = wk_registered_command(found.0, found.1) else { continue }
+            if by_stem.contains(cmd.stem) || !win32.local_file(cmd.path) { continue }
+            wk_add_command(mut rows, mut by_stem, cmd.clone())
+        }
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Conversions for the taskbar views
+// ---------------------------------------------------------------------------
+
+priv fn wk_percent(v: i32) -> Option<u8> {
+    if v < 0i32 { return .None }
+    .Some(std.num.min(v, 100i32).to_u8())
+}
+
+/// A quick read has no outputs and no Bluetooth state, so it keeps those of `previous`.
+pub fn worker_bar_controls(
+    r: win32.SystemReading,
+    outputs: [win32.AudioOutput],
+    layouts: [win32.KeyboardLayout],
+    full: bool,
+    previous: core.BarControls,
+) -> core.BarControls {
+    let out = core.BarControls {
+        touch: r.touch != 0i32,
+        pen: r.pen != 0i32,
+        volume: wk_percent(r.volume),
+        muted: r.mute > 0i32,
+        network: r.network,
+        battery: wk_percent(r.battery),
+        charging: r.charging != 0i32,
+        minutes: if r.minutes < 0i32 { .None } else { .Some(r.minutes.to_u32()) },
+        saver: r.saver != 0i32,
+    }
+    for l in layouts {
+        out.layouts.push(core.ControlChoice { id: l.key.clone(), name: l.label.clone(), selected: l.selected })
+    }
+    if !full {
+        out.outputs = previous.outputs.clone()
+        out.bluetooth = previous.bluetooth
+        return out
+    }
+    out.bluetooth = if r.bluetooth < 0i32 { .None } else { .Some(r.bluetooth != 0i32) }
+    for o in outputs {
+        out.outputs.push(core.ControlChoice { id: o.id.clone(), name: o.name.clone(), selected: o.selected })
+    }
+    out
+}
+
+/// A forecast for the weather pill and flyout.
+pub fn worker_weather(f: core.Forecast) -> WeatherData {
+    let out = WeatherData {
+        temp: f.temp.clone(),
+        temp_val: f.temp_val,
+        condition: f.condition.clone(),
+        range: f.range.clone(),
+        feels_like: f.feels_like.clone() ?? "",
+        weather_code: f.weather_code,
+        is_day: f.is_day,
+        fahrenheit: f.fahrenheit,
+        wind: f.wind.clone() ?? "",
+        uv_index: f.uv_index ?? 0u32,
+        has_uv: f.uv_index.is_some(),
+        sunrise: f.sunrise.clone() ?? "",
+        sunset: f.sunset.clone() ?? "",
+    }
+    if f.humidity is .Some(h) { out.humidity = "${h}%" }
+    if !f.days.is_empty() {
+        out.high = f.days[0].high.clone()
+        out.low = f.days[0].low.clone()
+    }
+    for h in f.hourly_detail {
+        out.hourly.push(WeatherHour {
+            time: h.time.clone(),
+            temp: h.temp.clone(),
+            temp_val: h.temp_val,
+            weather_code: h.weather_code,
+            precip_prob: h.precip_prob ?? 0u32,
+            has_precip: h.precip_prob.is_some(),
+            is_day: h.is_day,
+        })
+    }
+    for d in f.days {
+        out.days.push(WeatherDay {
+            label: d.label.clone(),
+            high: d.high.clone(),
+            low: d.low.clone(),
+            high_val: d.high_val,
+            low_val: d.low_val,
+            weather_code: d.weather_code,
+            precip_prob: d.precip_prob ?? 0u32,
+            has_precip: d.precip_prob.is_some(),
+        })
+    }
+    out
+}
+
+/// AI usage for the pill and flyout. Each provider's own age is already taken off its remaining
+/// time, so `elapsed_seconds` stays 0.
+pub fn worker_usage(u: core.AiUsage, now_ns: u64) -> UsageData {
+    let out = UsageData { loading: u.loading, failed: u.failed, updated: u.updated.clone() ?? "" }
+    for p in u.active() {
+        let age = u.elapsed(p.name, now_ns)
+        let row = UsageProvider { name: p.name.clone(), status: p.status.clone(), reason: p.reason.clone() ?? "" }
+        for w in p.windows {
+            row.windows.push(UsageWindow {
+                name: w.name.clone(),
+                used: w.used,
+                remaining_seconds: std.u64.saturating_sub(w.remaining_seconds ?? 0u64, age),
+                has_remaining: w.remaining_seconds.is_some(),
+                reset_local: w.reset_local.clone(),
+                pace: w.pace.clone(),
+            })
+        }
+        out.providers.push(row)
+    }
+    out
+}
+
+priv fn wk_same_windows(a: [win32.LiveWindow], b: [win32.LiveWindow]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.hwnd != y.hwnd || x.pid != y.pid || x.title != y.title || x.exe_path != y.exe_path { return false }
+        if x.active != y.active || x.minimized != y.minimized || x.monitor != y.monitor || x.rect != y.rect { return false }
+    }
+    true
+}
+
+/// Split a Run box command into the file to open and its arguments. `exists` says whether the
+/// whole text names a file, which may contain spaces.
+pub fn wk_split_command(text: str, exists: bool) -> (str, str) {
+    let t = std.text.trim(text)
+    let low = std.text.ascii_lower_str(t)
+    if t.contains("://") || low.starts_with("ms-settings:") || low.starts_with("shell:") { return (t, "") }
+    if t.starts_with("\"") {
+        let rest = t[1..t.len()].clone()
+        let end = rest.find("\"") catch { NotFound => rest.len() }
+        let args = if end < rest.len() { std.text.trim(rest[end + 1..rest.len()]) } else { "" }
+        return (rest[0..end].clone(), args)
+    }
+    if exists { return (t, "") }
+    let cut = t.len()
+    for i in 0..t.len() {
+        if t.byte(i) == ' ' || t.byte(i) == '\t' {
+            cut = i
+            break
+        }
+    }
+    (t[0..cut].clone(), std.text.trim(t[cut..t.len()]))
+}
+
+// ---------------------------------------------------------------------------
+// Threads
+// ---------------------------------------------------------------------------
+
+/// What a lane thread owns.
+pub linear struct WkJob {
+    inbox: std.sync.Channel<WorkerCmd>
+    events: std.sync.Sink<WorkerEvent>
+    hwnd: u64
+    lane: WorkerLane
+    grants: Option<str>
+}
+
+pub linear struct WkCatalogJob {
+    events: std.sync.Sink<WorkerEvent>
+    hwnd: u64
+    entries: Vec<core.Entry>
+    iconless: Vec<str>
+    priority: Vec<str>
+    cache_dir: Option<str>
+}
+
+// False when the host is gone and the worker must end.
+priv fn wk_emit(events: std.sync.Sink<WorkerEvent>, hwnd: u64, move ev: WorkerEvent) -> bool needs { win32.User32Win } {
+    match events.send(move ev) {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    let _ = win32.User32Win.post_message_w(hwnd, WK_WM_NULL, 0u64, 0i64)
+    true
+}
+
+priv fn wk_background() needs { win32.Kernel32 } {
+    let _ = win32.Kernel32.set_thread_priority(win32.Kernel32.get_current_thread(), WK_BELOW_NORMAL)
+}
+
+priv fn wk_apartment() -> bool needs { win32.Ole32 } {
+    win32.Ole32.co_initialize_ex(0u64, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE) >= 0i32
+}
+
+/// Thread entry of the catalog worker. Run inside `scope { fork { ... } }` from `main`.
+pub fn worker_catalog_thread(move job: WkCatalogJob) -> u64 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    win32.Kernel32,
+    win32.Kernel32Fs,
+    win32.User32Win,
+    win32.Shell32,
+    win32.Ole32,
+    win32.Advapi32,
+    win32.ComCall,
+    win32.ComShellCall,
+    win32.ComImageCall,
+    win32.Gdi32,
+    win32.Msi,
+    std.Unsafe,
+} {
+    let WkCatalogJob { events, hwnd, entries, iconless, priority, cache_dir } = job
+    wk_catalog_run(events, hwnd, move entries, iconless.view_of(), move priority, cache_dir)
+    events.release()
+    0u64
+}
+
+/// Thread entry of every other worker. Run inside `scope { fork { ... } }` from `main`.
+pub fn worker_lane_thread(move job: WkJob) -> u64 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    win32.Kernel32,
+    win32.Kernel32Fs,
+    win32.Kernel32Mem,
+    win32.Kernel32Sys,
+    win32.Kernel32Time,
+    win32.User32Win,
+    win32.User32Clip,
+    win32.Shell32,
+    win32.Ole32,
+    win32.Advapi32,
+    win32.Crypt32,
+    win32.Secur32,
+    win32.DwmEx,
+    win32.ComCall,
+    win32.ComShellCall,
+    win32.WinHttp,
+    win32.SystemControlsCom,
+    win32.SystemControlsApi,
+    win32.SystemControlsNet,
+    win32.SystemControlsBt,
+    win32.SystemControlsMonitor,
+    win32.MediaTrayApi,
+    win32.MediaTrayComCall,
+    win32.MediaTrayAdvapi,
+    std.Unsafe,
+} {
+    let WkJob { inbox, events, hwnd, lane, grants } = job
+    match lane {
+        .System => wk_system_loop(inbox, events, hwnd)
+        .Local | .Remote => wk_live_loop(inbox, events, hwnd, grants, lane == WorkerLane.Remote)
+        .Usage => wk_usage_loop(inbox, events, hwnd)
+        .Launch => wk_launch_loop(inbox, events, hwnd)
+        .Search => wk_search_loop(inbox, events, hwnd)
+    }
+    inbox.release()
+    events.release()
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Catalog worker
+// ---------------------------------------------------------------------------
+
+priv fn wk_fetch_icon(e: core.Entry) -> Option<core.Bitmap> needs {
+    win32.Shell32, win32.Ole32, win32.Gdi32, win32.ComCall, win32.ComImageCall, std.Unsafe
+} {
+    let .Some(raw) = win32.extract_shell_icon(e.kind, e.path) else { return .None }
+    .Some(core.Bitmap { w: raw.w, h: raw.h, rgba: raw.rgba.clone() })
+}
+
+priv fn wk_catalog_run(
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    move entries: Vec<core.Entry>,
+    iconless: [str],
+    move priority: Vec<str>,
+    cache_dir: Option<str>,
+) needs {
+    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Fs, win32.User32Win, win32.Shell32, win32.Ole32,
+    win32.Advapi32, win32.ComCall, win32.ComShellCall, win32.ComImageCall, win32.Gdi32, win32.Msi, std.Unsafe
+} {
+    wk_background()
+    // Watch before the first scan, so an app installed during startup is not missed.
+    let opened = win32.CatalogWatch.open()
+    let cached: Map<str, WkCachedRow> = Map.new()
+    let live = entries
+    let alive = if live.is_empty() {
+        wk_catalog_cold(events, hwnd, move priority, cache_dir, mut cached, mut live)
+    } else {
+        wk_catalog_warm(events, hwnd, iconless, cache_dir, mut cached, mut live)
+    }
+    if move opened is .Some(w) {
+        let watch = w
+        while alive {
+            // Sleeps in the kernel until a Start Menu folder or the package list changes.
+            if !watch.wait(WK_CATALOG_DEBOUNCE_MS, WK_CATALOG_MAX_MS) { break }
+            alive = wk_catalog_rescan(events, hwnd, cache_dir, mut cached, mut live)
+        }
+        watch.close()
+    }
+}
+
+priv fn wk_catalog_scan(mut cached: Map<str, WkCachedRow>, mut live: Vec<core.Entry>) -> (WkRefresh, [u64; 3], i32) needs {
+    std.sys.Fs, win32.Kernel32, win32.Kernel32Fs, win32.Shell32, win32.Ole32, win32.ComCall, win32.ComShellCall,
+    win32.ComImageCall, win32.Gdi32, win32.Msi, std.Unsafe
+} {
+    let (raw, status) = win32.enumerate_catalog()
+    let (entries, counts) = core.build_catalog_entries(move raw)
+    // A failed or empty scan must not throw away what is known.
+    if status != 0i32 || entries.is_empty() {
+        let rows: Vec<core.App> = []
+        for e in move entries { rows.push(core.App.new(move e)) }
+        return (WkRefresh { rows }, counts, status)
+    }
+    let found = wk_refresh_incremental(
+        move entries,
+        true,
+        mut cached,
+        mut live,
+        { path => win32.read_link_aumid(path) },
+        { e => wk_fetch_icon(e) },
+    )
+    (found, counts, status)
+}
+
+// The board is already on screen from the disk cache: only look for differences.
+priv fn wk_catalog_warm(
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    iconless: [str],
+    cache_dir: Option<str>,
+    mut cached: Map<str, WkCachedRow>,
+    mut live: Vec<core.Entry>,
+) -> bool needs {
+    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Fs, win32.User32Win, win32.Shell32, win32.Ole32,
+    win32.ComCall, win32.ComShellCall, win32.ComImageCall, win32.Gdi32, win32.Msi, std.Unsafe
+} {
+    if cache_dir is .Some(dir) {
+        let batch = wk_seed_cache(dir, live.view_of(), iconless, mut cached)
+        if !batch.is_empty() && !wk_emit(events, hwnd, WorkerEvent.Icons(move batch)) { return false }
+    }
+    if !wk_apartment() { return wk_emit(events, hwnd, WorkerEvent.Complete) }
+    let (found, counts, status) = wk_catalog_scan(mut cached, mut live)
+    win32.Ole32.co_uninitialize()
+    let good = status == 0i32 && !found.rows.is_empty()
+    if good && found.changed && cache_dir is .Some(dir) {
+        let _ = wk_save_cache(dir, found.rows.view_of(), wk_wall_stamp())
+    }
+    let rows = if good && !found.changed { [] } else { found.rows }
+    if !wk_emit(events, hwnd, WorkerEvent.Refreshed { rows, counts, status }) { return false }
+    wk_emit(events, hwnd, WorkerEvent.Complete)
+}
+
+priv fn wk_catalog_rescan(
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    cache_dir: Option<str>,
+    mut cached: Map<str, WkCachedRow>,
+    mut live: Vec<core.Entry>,
+) -> bool needs {
+    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Fs, win32.User32Win, win32.Shell32, win32.Ole32,
+    win32.ComCall, win32.ComShellCall, win32.ComImageCall, win32.Gdi32, win32.Msi, std.Unsafe
+} {
+    if !wk_emit(events, hwnd, WorkerEvent.CatalogChanged) { return false }
+    if !wk_apartment() { return true }
+    let (found, counts, status) = wk_catalog_scan(mut cached, mut live)
+    win32.Ole32.co_uninitialize()
+    if status != 0i32 || found.rows.is_empty() || !found.changed { return true }
+    if cache_dir is .Some(dir) { let _ = wk_save_cache(dir, found.rows.view_of(), wk_wall_stamp()) }
+    wk_emit(events, hwnd, WorkerEvent.Refreshed { rows: found.rows, counts, status })
+}
+
+// No cache: show the names at once, then fill in icons, the board's first.
+priv fn wk_catalog_cold(
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    move priority: Vec<str>,
+    cache_dir: Option<str>,
+    mut cached: Map<str, WkCachedRow>,
+    mut live: Vec<core.Entry>,
+) -> bool needs {
+    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Fs, win32.User32Win, win32.Shell32, win32.Ole32,
+    win32.ComCall, win32.ComShellCall, win32.ComImageCall, win32.Gdi32, win32.Msi, std.Unsafe
+} {
+    if !wk_apartment() { return wk_emit(events, hwnd, WorkerEvent.Complete) }
+    defer win32.Ole32.co_uninitialize()
+    let (raw, status) = win32.enumerate_catalog()
+    let (entries, counts) = core.build_catalog_entries(move raw)
+    let aumids: Vec<(str, str)> = []
+    let rows: Vec<core.App> = []
+    for e in entries {
+        let a = core.App.new(e.clone())
+        if e.kind == 0i32 || e.kind == 1i32 {
+            if win32.read_link_aumid(e.path) is .Some(id) {
+                aumids.push((a.key.clone(), id.clone()))
+                a.aumid = .Some(id)
+            }
+        }
+        rows.push(move a)
+    }
+    if !wk_emit(events, hwnd, WorkerEvent.Catalog { entries: entries.clone(), aumids, counts, status }) { return false }
+    let wanted = if priority.is_empty() { core.Prefs.seed(rows.view_of()) } else { priority }
+    let (first, rest) = wk_icon_order(rows.view_of(), wanted.view_of())
+    if !wk_send_icons(events, hwnd, mut rows, first.view_of()) { return false }
+    if !wk_emit(events, hwnd, WorkerEvent.BoardReady) { return false }
+    if !wk_send_icons(events, hwnd, mut rows, rest.view_of()) { return false }
+    if status == 0i32 && !rows.is_empty() && cache_dir is .Some(dir) {
+        let _ = wk_save_cache(dir, rows.view_of(), wk_wall_stamp())
+    }
+    for a in rows {
+        let (link, target) = wk_entry_stamps(a.source)
+        cached.insert(a.key.clone(), wk_row_of(a, link, target, false))
+    }
+    live = entries
+    wk_emit(events, hwnd, WorkerEvent.Complete)
+}
+
+priv fn wk_send_icons(
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    mut rows: Vec<core.App>,
+    order: [u64],
+) -> bool needs {
+    win32.User32Win, win32.Shell32, win32.Ole32, win32.Gdi32, win32.ComCall, win32.ComImageCall, std.Unsafe
+} {
+    let batch: Vec<WorkerIcon> = []
+    for n in 0..order.len() {
+        let i = order[n]
+        let art = wk_fetch_icon(rows[i].source)
+        if move art is .Some(b) { rows[i].set_icon(move b) } else { rows[i].art_missing = true }
+        batch.push(WorkerIcon { index: i, key: rows[i].key.clone(), icon: rows[i].icon.clone(), color: rows[i].color })
+        if batch.len() == WK_ICON_BATCH || n + 1u64 == order.len() {
+            if !wk_emit(events, hwnd, WorkerEvent.Icons(move batch)) { return false }
+            batch = []
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// System worker
+// ---------------------------------------------------------------------------
+
+priv struct WkSystem {
+    watching: bool = false
+    controls: core.BarControls = core.BarControls {}
+    sent_controls: bool = false
+    windows: Vec<win32.LiveWindow> = []
+    sent_windows: bool = false
+    windows_ns: u64 = 0u64
+    controls_ns: u64 = 0u64
+    foreground: win32.SystemInputForeground = win32.SystemInputForeground {}
+}
+
+priv fn wk_system_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<WorkerEvent>, hwnd: u64) needs {
+    std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.User32Win, win32.Shell32, win32.Ole32,
+    win32.Advapi32, win32.DwmEx, win32.ComCall, win32.ComShellCall, win32.SystemControlsCom, win32.SystemControlsApi,
+    win32.SystemControlsNet, win32.SystemControlsBt, win32.SystemControlsMonitor, win32.MediaTrayApi,
+    win32.MediaTrayComCall, win32.MediaTrayAdvapi, std.Unsafe
+} {
+    let st = WkSystem {}
+    loop () {
+        let wait = WK_IDLE_NS
+        if st.watching {
+            if std.sys.Clock.now() >= st.windows_ns {
+                let seen = win32.enumerate_taskbar_windows()
+                if !st.sent_windows || !wk_same_windows(seen.view_of(), st.windows.view_of()) {
+                    st.sent_windows = true
+                    st.windows = seen.clone()
+                    if !wk_emit(events, hwnd, WorkerEvent.Windows(move seen)) { return }
+                }
+                st.windows_ns = std.sys.Clock.now() + WK_WINDOWS_NS
+            }
+            if std.sys.Clock.now() >= st.controls_ns {
+                if !wk_read_controls(events, hwnd, mut st, -1i32, -1i32, .None, false) { return }
+            }
+            wait = std.u64.saturating_sub(std.num.min(st.windows_ns, st.controls_ns), std.sys.Clock.now())
+        }
+        let burst: Vec<WorkerCmd> = []
+        let rec = inbox.recv_timeout(wait)
+        match rec {
+            .Ok(cmd) => burst.push(cmd.clone())
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+        let _ = inbox.drain(mut burst)
+        for cmd in worker_coalesce(move burst) {
+            if !wk_system_command(events, hwnd, mut st, cmd) { return }
+        }
+        continue()
+    }
+}
+
+/// Write `volume`, `mute` or `layout` if given, then read everything back. Sends only changes.
+priv fn wk_read_controls(
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    mut st: WkSystem,
+    volume: i32,
+    mute: i32,
+    layout: Option<str>,
+    full: bool,
+) -> bool needs {
+    std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.User32Win, win32.Shell32, win32.Ole32,
+    win32.ComCall, win32.ComShellCall, win32.SystemControlsCom, win32.SystemControlsApi, win32.SystemControlsNet,
+    win32.SystemControlsBt, std.Unsafe
+} {
+    // This thread stays out of an STA: `read_audio` joins the MTA and fails on any other thread.
+    let (reading, outputs, layouts) = win32.read_controls(volume, mute, layout, -1i32, full, mut st.foreground)
+    st.controls_ns = std.sys.Clock.now() + WK_CONTROLS_NS
+    let next = worker_bar_controls(reading, outputs.view_of(), layouts.view_of(), full, st.controls)
+    if st.sent_controls && next == st.controls { return true }
+    st.sent_controls = true
+    st.controls = next.clone()
+    wk_emit(events, hwnd, WorkerEvent.Controls(move next))
+}
+
+priv fn wk_system_command(events: std.sync.Sink<WorkerEvent>, hwnd: u64, mut st: WkSystem, cmd: WorkerCmd) -> bool needs {
+    std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.User32Win, win32.Shell32, win32.Ole32,
+    win32.Advapi32, win32.ComCall, win32.ComShellCall, win32.SystemControlsCom, win32.SystemControlsApi,
+    win32.SystemControlsNet, win32.SystemControlsBt, win32.SystemControlsMonitor, win32.MediaTrayApi,
+    win32.MediaTrayComCall, win32.MediaTrayAdvapi, std.Unsafe
+} {
+    match cmd {
+        .WatchTaskbar(on) => {
+            st.watching = on
+            st.windows_ns = 0u64
+            st.controls_ns = 0u64
+            st.sent_windows = false
+            st.sent_controls = false
+            true
+        }
+        .RefreshControls => {
+            // Opening Quick settings always gets an answer, even without a change.
+            st.sent_controls = false
+            if !wk_read_controls(events, hwnd, mut st, -1i32, -1i32, .None, true) { return false }
+            wk_emit(events, hwnd, WorkerEvent.Brightness(wk_percent(win32.monitor_brightness(-1i32))))
+        }
+        .SetVolume(v) => wk_read_controls(events, hwnd, mut st, std.num.min(v, 100u8).to_i32(), -1i32, .None, false)
+        .SetMuted(on) => wk_read_controls(events, hwnd, mut st, -1i32, if on { 1i32 } else { 0i32 }, .None, false)
+        .SetLayout(key) => wk_read_controls(events, hwnd, mut st, -1i32, -1i32, .Some(key.clone()), false)
+        .SetBrightness(v) => {
+            let now = win32.monitor_brightness(std.num.min(v, 100u8).to_i32())
+            wk_emit(events, hwnd, WorkerEvent.Brightness(wk_percent(now)))
+        }
+        .OpenSettings(page) => {
+            let ok = win32.open_settings_page(page)
+            wk_emit(events, hwnd, WorkerEvent.Activated { key: .None, ok })
+        }
+        .RefreshTray => {
+            let rows: Vec<core.TrayMeta> = []
+            for m in win32.read_tray_metadata() { rows.push(core.TrayMeta.new(m.path, m.tip, m.promoted)) }
+            wk_emit(events, hwnd, WorkerEvent.Tray(move rows))
+        }
+        .JumpList { key, aumid, exe } => {
+            if !wk_apartment() { return true }
+            let items = win32.jump_list(aumid, exe)
+            win32.Ole32.co_uninitialize()
+            wk_emit(events, hwnd, WorkerEvent.JumpList { key: key.clone(), items })
+        }
+        .RefreshNotices | .RemoveToasts(_) => wk_emit(events, hwnd, WorkerEvent.Unavailable(WorkerSource.Notices))
+        .ActivateTray(_) => wk_emit(events, hwnd, WorkerEvent.Unavailable(WorkerSource.TrayItems))
+        _ => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live tiles and the phone card
+// ---------------------------------------------------------------------------
+
+priv struct WkSource {
+    binding: core.AdapterBinding = core.AdapterBinding.None
+    demand: core.TileDemand = core.TileDemand {}
+    generation: u64 = 0u64
+    grant: Option<core.SVal> = .None
+    gate: core.RemoteGate = core.RemoteGate {}
+    /// The tile as last sent. A photo's pixels are left out.
+    view: core.TileSnapshot = core.TileSnapshot {}
+    due_ns: u64 = 0u64
+    done: bool = false
+    force: bool = true
+    todo: Option<core.TodoSource> = .None
+    expires: Option<u64> = .None
+    photo: Option<core.PhotoFolder> = .None
+    next_photo: bool = false
+    multiple: bool = false
+    turn_ns: u64 = 0u64
+    beat_ns: u64 = 0u64
+}
+
+priv fn wk_find_source(sources: [WkSource], binding: core.AdapterBinding) -> Option<u64> {
+    for i in 0..sources.len() {
+        if sources[i].binding == binding { return .Some(i) }
+    }
+    .None
+}
+
+/// Nanoseconds until the first source is due.
+priv fn wk_next_due(sources: [WkSource], now_ns: u64, limit: u64) -> u64 {
+    let wait = limit
+    for s in sources {
+        if !s.done { wait = std.num.min(wait, std.u64.saturating_sub(s.due_ns, now_ns)) }
+    }
+    wait
+}
+
+priv fn wk_live_loop(
+    inbox: std.sync.Channel<WorkerCmd>,
+    events: std.sync.Sink<WorkerEvent>,
+    hwnd: u64,
+    grants: Option<str>,
+    remote: bool,
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Time, win32.User32Win,
+    win32.Shell32, win32.Ole32, win32.Crypt32, win32.WinHttp, std.Unsafe
+} {
+    wk_background()
+    let store = core.Store.new(grants)
+    let sources: Vec<WkSource> = []
+    // Outlives a restart of the source, so resizing a tile cannot skip a Retry-After.
+    let gates: Map<core.AdapterBinding, core.RemoteGate> = Map.new()
+    let phone = core.PhoneCompanion.start(0u64)
+    let phone_on = false
+    let card: Option<WkStamp> = .None
+    let zone = core.offset(core.store_now())
+    let wall = core.store_now()
+    let mono = std.sys.Clock.now()
+    loop () {
+        if remote {
+            // Shown event times are wrong after a time zone or clock change, or after sleep.
+            let now = core.store_now()
+            let at = std.sys.Clock.now()
+            let shift = core.offset(now)
+            if core.remote_clock_moved(zone, shift, wall + (at - mono) / WK_SECOND, now) {
+                for i in 0..sources.len() {
+                    if sources[i].binding is .Calendar(_) { sources[i].due_ns = 0u64 }
+                }
+            }
+            zone = shift
+            wall = now
+            mono = at
+        }
+        for i in 0..sources.len() {
+            if sources[i].done || sources[i].due_ns > std.sys.Clock.now() { continue }
+            let updates = wk_run_source(store, mut sources[i])
+            for u in move updates {
+                let binding = sources[i].binding.clone()
+                let generation = sources[i].generation
+                if !wk_emit(events, hwnd, WorkerEvent.Tile { binding, generation, update: u }) { return }
+            }
+        }
+        if phone_on {
+            let at = std.sys.Clock.now()
+            let path = core.phone_card_path() ?? ""
+            let stamp = wk_file_stamp(path)
+            if stamp != card {
+                card = stamp
+                phone.changed(at)
+            }
+            if phone.poll(at) && !wk_emit(events, hwnd, WorkerEvent.Phone(phone.card.clone())) { return }
+        }
+        let limit = if phone_on { WK_SECOND } else if remote && !sources.is_empty() { 60u64 * WK_SECOND } else { WK_IDLE_NS }
+        let got: Option<WorkerCmd> = .None
+        let rec = inbox.recv_timeout(wk_next_due(sources.view_of(), std.sys.Clock.now(), limit))
+        match rec {
+            .Ok(cmd) => got = .Some(cmd.clone())
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+        let .Some(cmd) = got else { continue() }
+        match cmd {
+            .StartTile(tile) => {
+                wk_drop_source(mut sources, mut gates, tile.binding)
+                let gate = gates.lookup(tile.binding) ?? tile.gate
+                sources.push(wk_new_source(store, tile, gate))
+            }
+            .StopTile(binding) => wk_drop_source(mut sources, mut gates, binding)
+            .TileAction { binding, action, checked_ns } => {
+                if wk_find_source(sources.view_of(), binding) is .Some(i) {
+                    if !wk_tile_action(mut sources[i], action, checked_ns) {
+                        let ev = WorkerEvent.Tile {
+                            binding: binding.clone(),
+                            generation: sources[i].generation,
+                            update: core.TileUpdate.ActionFailed,
+                        }
+                        if !wk_emit(events, hwnd, move ev) { return }
+                    }
+                }
+            }
+            .WatchPhone(on) => {
+                phone_on = on
+                card = .None
+                phone = core.PhoneCompanion.start(std.sys.Clock.now())
+            }
+            .RefreshPhone => phone.refresh(std.sys.Clock.now())
+            _ => {}
+        }
+        continue()
+    }
+}
+
+priv fn wk_drop_source(
+    mut sources: Vec<WkSource>,
+    mut gates: Map<core.AdapterBinding, core.RemoteGate>,
+    binding: core.AdapterBinding,
+) {
+    if wk_find_source(sources.view_of(), binding) is .Some(i) {
+        gates.insert(binding.clone(), sources[i].gate)
+    }
+    sources.retain { s => s.binding != binding }
+}
+
+priv fn wk_new_source(store: core.Store, tile: WorkerTile, gate: core.RemoteGate) -> WkSource needs {
+    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Shell32, win32.Ole32, win32.Crypt32, std.Unsafe
+} {
+    let s = WkSource {
+        binding: tile.binding.clone(),
+        demand: tile.demand.clone(),
+        generation: tile.generation,
+        gate,
+        grant: core.tile_options(store, tile.binding),
+        view: core.TileSnapshot.empty(tile.binding, tile.generation, core.TileStatus.Inactive, std.sys.Clock.now()),
+    }
+    if tile.binding is .Photos(_) {
+        if s.grant is .Some(g) {
+            // A Small tile shows a picture only when the user allowed it. Until then it stays quiet.
+            s.done = !core.photo_allowed(g, s.demand.detail)
+            if core.photo_resolve(g, false) is .Some(full) { s.photo = core.PhotoFolder.from_grant(full) }
+        }
+    }
+    s
+}
+
+/// Run one source once and set when it is due again.
+priv fn wk_run_source(store: core.Store, mut s: WkSource) -> Vec<core.TileUpdate> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Time, win32.Crypt32,
+    win32.WinHttp, std.Unsafe
+} {
+    let kind = s.binding.clone()
+    match kind {
+        .Weather(_) | .Mail(_) | .Calendar(_) => wk_run_remote(store, mut s)
+        .ToDo(_) => wk_run_todo(mut s)
+        .Photos(_) => wk_run_photo(mut s)
+        // Spotify, YouTube Music and Now Playing follow a Windows media session, which `win32`
+        // cannot read yet.
+        _ => {
+            s.done = true
+            [core.TileUpdate.Failed(false)]
+        }
+    }
+}
+
+priv fn wk_run_remote(store: core.Store, mut s: WkSource) -> Vec<core.TileUpdate> needs {
+    std.sys.Fs, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Time, win32.Crypt32, win32.WinHttp, std.Unsafe
+} {
+    let .Some(g) = s.grant.clone() else {
+        s.done = true
+        return [core.TileUpdate.Failed(false)]
+    }
+    let gate = s.gate
+    let step = core.remote_step(store, s.view, s.demand, mut g, mut gate, core.store_now(), std.sys.Clock.now())
+    s.grant = .Some(g)
+    s.gate = gate
+    s.due_ns = step.due_ns
+    s.done = step.done
+    s.view = step.view.clone()
+    [core.TileUpdate.Replace(step.view)]
+}
+
+priv fn wk_run_todo(mut s: WkSource) -> Vec<core.TileUpdate> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Time
+} {
+    let now = core.store_now()
+    let now_ns = std.sys.Clock.now()
+    // A grant without a file follows the desktop app or Microsoft To Do.
+    let automatic = false
+    let source: Option<core.TodoSource> = .None
+    if s.grant is .Some(g) {
+        automatic = (g.get("path") ?? core.SVal.Null).is_null()
+        if automatic { source = core.todo_discover(g, false) }
+    }
+    let every = if automatic { core.TODO_AUTO_INTERVAL } else { core.TODO_INTERVAL }
+    s.due_ns = now_ns + every * WK_SECOND
+    if !core.todo_due(s.force, automatic, s.todo, source, s.expires, now) {
+        return if s.expires.is_none() { [core.TileUpdate.Validated] } else { [] }
+    }
+    let sizes: Vec<core.TileSize> = []
+    for v in s.demand.views { sizes.push(v.1) }
+    let limit = core.todo_limit(sizes.view_of())
+    let view = core.todo_project(s.binding, s.generation, s.grant, limit, now, now_ns, source)
+    s.force = false
+    s.expires = view.source_time
+    // Read again soon after a failure, but leave an unchanged healthy database alone.
+    s.todo = if view.status == core.TileStatus.Active { source } else { .None }
+    s.view = view.clone()
+    [core.TileUpdate.Replace(view)]
+}
+
+priv fn wk_run_photo(mut s: WkSource) -> Vec<core.TileUpdate> needs { std.sys.Fs, std.sys.Clock, win32.Kernel32 } {
+    let now_ns = std.sys.Clock.now()
+    let out: Vec<core.TileUpdate> = []
+    let .Some(f) = s.photo.clone() else {
+        s.done = true
+        return [core.TileUpdate.Failed(false)]
+    }
+    let detail = s.demand.detail
+    let blank = core.TileSnapshot.empty(s.binding, s.generation, core.TileStatus.Inactive, now_ns)
+    if f.current.is_some() && !f.check() {
+        // The shown file was deleted or changed. Take it down before looking for another.
+        out.push(core.TileUpdate.Replace(blank.clone()))
+        f.current = .None
+        s.force = true
+    }
+    if f.current.is_none() && !f.available() {
+        s.done = true
+        return [core.TileUpdate.Failed(false)]
+    }
+    let rotates = if s.grant is .Some(g) { core.photo_rotates(g, s.demand) } else { false }
+    let turn = s.next_photo || (rotates && s.multiple && now_ns >= s.turn_ns)
+    if f.changed() || s.force || turn {
+        let pick = f.select(turn, detail, rotates)
+        if pick.is_some() && !f.check() { pick = .None }
+        s.multiple = false
+        if pick is .Some(p) { s.multiple = p.multiple }
+        s.view = blank.clone()
+        out.push(core.TileUpdate.Replace(core.photo_show(move pick, detail, move blank)))
+        s.force = false
+        s.next_photo = false
+        s.turn_ns = now_ns + core.PHOTO_INTERVAL * WK_SECOND
+        s.beat_ns = now_ns + WK_PHOTO_BEAT_NS
+    } else if now_ns >= s.beat_ns {
+        out.push(core.TileUpdate.Validated)
+        s.beat_ns = now_ns + WK_PHOTO_BEAT_NS
+    }
+    s.photo = .Some(f)
+    s.due_ns = now_ns + WK_SECOND
+    out
+}
+
+/// Run a tile command. False when it did nothing. `OpenApp` belongs to the host, which knows
+/// the app, and playback needs a media session.
+priv fn wk_tile_action(mut s: WkSource, action: core.TileAction, checked_ns: u64) -> bool needs {
+    std.sys.Fs, win32.Kernel32, win32.Shell32, win32.Ole32, std.Unsafe
+} {
+    match action {
+        .RefreshTile => {
+            s.force = true
+            s.due_ns = 0u64
+            !s.done
+        }
+        .OpenForecast | .OpenWeb => {
+            let .Some(g) = s.grant.clone() else { return false }
+            match core.destination(g) {
+                .Ok(url) => core.tile_open_url(url)
+                .Err(_) => false
+            }
+        }
+        .PhotoNext | .PhotoOpenCurrent | .PhotoOpenFolder => {
+            // The click was meant for the photo that was on screen then.
+            if s.done || checked_ns < s.view.checked_ns { return false }
+            if action == core.TileAction.PhotoNext {
+                s.next_photo = true
+                s.due_ns = 0u64
+                return true
+            }
+            let .Some(f) = s.photo.clone() else { return false }
+            f.open_current(action == core.TileAction.PhotoOpenFolder)
+        }
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI usage worker
+// ---------------------------------------------------------------------------
+
+priv fn wk_bar_clock() -> core.BarClock needs { std.sys.Clock, win32.Kernel32Time } {
+    let .Some(t) = core.time(core.store_now(), true) else { return core.BarClock {} }
+    core.BarClock { hour: t.hour, minute: t.minute, day: t.day, month: t.month, year: t.year }
+}
+
+priv fn wk_usage_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<WorkerEvent>, hwnd: u64) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, win32.Kernel32, win32.Kernel32Time, win32.User32Win,
+    win32.Advapi32, win32.Secur32, win32.WinHttp, std.Unsafe
+} {
+    wk_background()
+    if !wk_emit(events, hwnd, WorkerEvent.Profile(win32.user_display_name())) { return }
+    if !wk_emit(events, hwnd, WorkerEvent.Commands(wk_scan_commands())) { return }
+    let pace = core.PaceTracker.new()
+    let watching = false
+    let due: u64 = 0u64
+    loop () {
+        let now = std.sys.Clock.now()
+        if watching && now >= due {
+            let clock = wk_bar_clock()
+            let providers = core.query_ai_usage(mut pace, clock)
+            due = std.sys.Clock.now() + core.AI_USAGE_REFRESH_NS
+            if !wk_emit(events, hwnd, WorkerEvent.AiUsage { providers, clock: wk_bar_clock() }) { return }
+        }
+        let wait = if watching { std.u64.saturating_sub(due, std.sys.Clock.now()) } else { WK_IDLE_NS }
+        match inbox.recv_timeout(wait) {
+            .Ok(cmd) => match cmd {
+                .WatchUsage(on) => {
+                    if on && !watching { due = 0u64 }
+                    watching = on
+                }
+                .RefreshUsage => due = 0u64
+                _ => {}
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+        continue()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Launch worker
+// ---------------------------------------------------------------------------
+
+priv fn wk_launch_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<WorkerEvent>, hwnd: u64) needs {
+    win32.Kernel32, win32.Kernel32Fs, win32.Kernel32Mem, win32.User32Win, win32.User32Clip, win32.Shell32,
+    win32.Ole32, win32.ComCall, win32.MediaTrayApi, std.Unsafe
+} {
+    loop () {
+        let cmd = inbox.recv() catch { _ => return }
+        if cmd is .Launch(target) {
+            let key: Option<str> = .None
+            if target is .App(e) { key = .Some(e.key()) }
+            if target is .AdminApp(e) { key = .Some(e.key()) }
+            let ok = false
+            if wk_apartment() {
+                ok = wk_launch(target)
+                win32.Ole32.co_uninitialize()
+            }
+            if !wk_emit(events, hwnd, WorkerEvent.Activated { key, ok }) { return }
+        }
+        continue()
+    }
+}
+
+priv fn wk_open_app(e: core.Entry, admin: bool) -> bool needs { win32.Shell32 } {
+    let verb = if admin { "runas" } else { "open" }
+    if e.kind != 2i32 { return win32.shell_open(verb, e.path, "", "") }
+    let item = "shell:AppsFolder\\${e.path}"
+    if admin { win32.shell_open(verb, item, "", "") } else { win32.shell_open(verb, "explorer.exe", item, "") }
+}
+
+priv fn wk_open_with(mode: u8, file: str, args: str, dir: str) -> bool needs { win32.Shell32 } {
+    match mode {
+        2u8 => win32.shell_open("runas", file, args, dir)
+        3u8 => {
+            let line = if args.is_empty() { "/k \"$file\"" } else { "/k \"$file\" $args" }
+            win32.shell_open("open", "cmd.exe", line, dir)
+        }
+        _ => win32.shell_open("open", file, args, dir)
+    }
+}
+
+priv fn wk_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+// Text for a shell call: not empty, no NUL that would cut it short, and a sane length.
+priv fn wk_shell_text(s: str) -> bool {
+    !s.trim().is_empty() && !wk_has_nul(s) && s.len() <= 4096u64
+}
+
+priv fn wk_open_path(path: str, reveal: bool) -> bool needs {
+    win32.Kernel32, win32.Shell32, win32.Ole32, std.Unsafe
+} {
+    if !wk_shell_text(path) || path.starts_with("\\\\") { return false }
+    if win32.local_attrs(path) == win32.INVALID_FILE_ATTRIBUTES { return false }
+    if reveal { win32.reveal_file(path) } else { win32.shell_open("open", path, "", "") }
+}
+
+priv fn wk_launch(target: WorkerTarget) -> bool needs {
+    win32.Kernel32, win32.Kernel32Fs, win32.Kernel32Mem, win32.User32Clip, win32.Shell32, win32.Ole32, win32.ComCall,
+    win32.MediaTrayApi, std.Unsafe
+} {
+    match target {
+        .App(e) => wk_open_app(e, false)
+        .AdminApp(e) => wk_open_app(e, true)
+        .Reveal(e) => win32.reveal_file(if e.kind == 2i32 { "shell:AppsFolder\\${e.path}" } else { e.path.clone() })
+        .File { path, reveal } => win32.index_open(path, if reveal { 1i32 } else { 0i32 })
+        .Setting { target: page, args } => wk_shell_text(page) && win32.shell_open("open", page, args, "")
+        .Command { path, args, mode } => {
+            if mode == 1u8 { return wk_open_path(path, true) }
+            if !wk_shell_text(path) || wk_has_nul(args) || path.starts_with("\\\\") { return false }
+            wk_open_with(mode, path, args, win32.known_folder(win32.FOLDERID_PROFILE))
+        }
+        .Run { command, mode } => {
+            if !wk_shell_text(command) { return false }
+            let text = std.text.trim(win32.expand_env(command))
+            let home = win32.known_folder(win32.FOLDERID_PROFILE)
+            if mode == 3u8 { return win32.shell_open("open", "cmd.exe", "/k $text", home) }
+            let exists = win32.local_attrs(text) != win32.INVALID_FILE_ATTRIBUTES
+            let (file, args) = wk_split_command(text, exists)
+            if file.is_empty() { return false }
+            wk_open_with(mode, file, args, home)
+        }
+        .LocalPath { path, reveal } => wk_open_path(path, reveal)
+        .PhoneLink(uri) => core.phone_uri_allowed(uri) && win32.shell_open("open", uri, "", "")
+        .Jump { file, args, dir } => win32.jump_open(file, args, dir)
+        .Copy(text) => !wk_has_nul(text) && win32.copy_text(text)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search worker
+// ---------------------------------------------------------------------------
+
+/// The status of a file search. The query itself runs through OLE DB, which has no port yet, so
+/// a valid query on a running service still answers `WORKER_SEARCH_MISSING`.
+priv fn wk_search_status(text: str) -> i32 needs { win32.MediaTrayAdvapi } {
+    if wk_has_nul(text) || std.text.char_count(text) > 256u64 { return -1i32 }
+    if win32.search_service_running() { WORKER_SEARCH_MISSING } else { WORKER_SEARCH_STOPPED }
+}
+
+priv fn wk_search_loop(inbox: std.sync.Channel<WorkerCmd>, events: std.sync.Sink<WorkerEvent>, hwnd: u64) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, win32.User32Win, win32.Ole32, win32.MediaTrayAdvapi
+} {
+    let query: Option<(u64, str)> = .None
+    loop () {
+        // Wait for a pause in typing. A newer query replaces the one still waiting.
+        let wait = if query.is_some() { WK_QUERY_NS } else { WK_IDLE_NS }
+        match inbox.recv_timeout(wait) {
+            .Ok(cmd) => match cmd {
+                .Query { generation, text } => query = .Some((generation, text.clone()))
+                .ExportStart => {
+                    let layout = core.run_export_start_layout()
+                    if !wk_emit(events, hwnd, WorkerEvent.StartLayout(move layout)) { return }
+                }
+                _ => {}
+            }
+            .Err(.Timeout) => {
+                if query is .Some(q) {
+                    // Clearing the box only cancels what was waiting.
+                    if !q.1.is_empty() {
+                        let ev = WorkerEvent.Files { generation: q.0, hits: [], status: wk_search_status(q.1) }
+                        if !wk_emit(events, hwnd, move ev) { return }
+                    }
+                }
+                query = .None
+            }
+            .Err(.Closed) => return
+        }
+        continue()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+/// How to start the workers. No `entries` means a cold start.
+pub struct WorkerSetup {
+    /// `runner.window_handle(...)` of a window that stays open. Messages to it wake the UI loop.
+    pub hwnd: u64 = 0u64
+    pub entries: Vec<core.Entry> = []
+    /// Keys of the entries that have no icon yet.
+    pub iconless: Vec<str> = []
+    /// Keys of pinned and recent apps, whose icons come first.
+    pub priority: Vec<str> = []
+    /// `%LOCALAPPDATA%\WindowSill\cache`. `.None` keeps nothing on disk.
+    pub cache_dir: Option<str> = .None
+    /// `grants.bin` next to `state.json`, with the accounts of the live tiles.
+    pub grants: Option<str> = .None
+}
+
+/// `state_path` is the preferences file, `core.Prefs.path`.
+pub fn worker_setup(hwnd: u64, apps: [core.App], move priority: Vec<str>, state_path: Option<str>) -> WorkerSetup {
+    let out = WorkerSetup { hwnd, priority }
+    for a in apps {
+        out.entries.push(a.source.clone())
+        if a.icon.is_none() { out.iconless.push(a.key.clone()) }
+    }
+    if state_path is .Some(path) {
+        let cut = std.text.rfind(path, "\\") catch { NotFound => 0u64 }
+        if cut > 0u64 {
+            let dir = path[0..cut].clone()
+            out.cache_dir = .Some("$dir\\cache")
+            out.grants = .Some("$dir\\grants.bin")
+        }
+    }
+    out
+}
+
+/// The running workers' channels. Keep this in `main`, next to the runner and outside `AppState`:
+/// it is linear and `ui.app.Runner.next` needs a state it can discard.
+pub linear struct Workers {
+    events: std.sync.Channel<WorkerEvent>
+    system: std.sync.Sink<WorkerCmd>
+    local: std.sync.Sink<WorkerCmd>
+    remote: std.sync.Sink<WorkerCmd>
+    usage: std.sync.Sink<WorkerCmd>
+    launch: std.sync.Sink<WorkerCmd>
+    search: std.sync.Sink<WorkerCmd>
+}
+
+pub linear struct WorkerJobs {
+    pub catalog: WkCatalogJob
+    pub system: WkJob
+    pub local: WkJob
+    pub remote: WkJob
+    pub usage: WkJob
+    pub launch: WkJob
+    pub search: WkJob
+}
+
+priv fn wk_make_lane(
+    events: std.sync.Channel<WorkerEvent>,
+    hwnd: u64,
+    lane: WorkerLane,
+    grants: Option<str>,
+) -> (std.sync.Sink<WorkerCmd>, WkJob) {
+    let inbox = std.sync.Channel.new<WorkerCmd>(0u64)
+    let sink = inbox.sink()
+    let job = WkJob { inbox, events: events.sink(), hwnd, lane, grants: grants.clone() }
+    (sink, job)
+}
+
+pub fn Workers.prepare(move setup: WorkerSetup) -> (Workers, WorkerJobs) {
+    let WorkerSetup { hwnd, entries, iconless, priority, cache_dir, grants } = setup
+    let events = std.sync.Channel.new<WorkerEvent>(0u64)
+    let (system, sys_job) = wk_make_lane(events, hwnd, WorkerLane.System, .None)
+    let (local, loc_job) = wk_make_lane(events, hwnd, WorkerLane.Local, grants.clone())
+    let (remote, rem_job) = wk_make_lane(events, hwnd, WorkerLane.Remote, grants)
+    let (usage, use_job) = wk_make_lane(events, hwnd, WorkerLane.Usage, .None)
+    let (launch, run_job) = wk_make_lane(events, hwnd, WorkerLane.Launch, .None)
+    let (search, sch_job) = wk_make_lane(events, hwnd, WorkerLane.Search, .None)
+    let catalog = WkCatalogJob { events: events.sink(), hwnd, entries, iconless, priority, cache_dir }
+    let w = Workers { events, system, local, remote, usage, launch, search }
+    let jobs = WorkerJobs {
+        catalog,
+        system: sys_job,
+        local: loc_job,
+        remote: rem_job,
+        usage: use_job,
+        launch: run_job,
+        search: sch_job,
+    }
+    (w, jobs)
+}
+
+/// Move every waiting event into `out`, oldest first, and return how many there were.
+pub fn Workers.drain(w: Workers, mut out: Vec<WorkerEvent>) -> u64 { w.events.drain(mut out) }
+
+/// Queue a command. False when its worker is not running.
+pub fn Workers.send(w: Workers, move cmd: WorkerCmd) -> bool {
+    let sent = match worker_lane(cmd) {
+        .System => w.system.send(move cmd)
+        .Local => w.local.send(move cmd)
+        .Remote => w.remote.send(move cmd)
+        .Usage => w.usage.send(move cmd)
+        .Launch => w.launch.send(move cmd)
+        .Search => w.search.send(move cmd)
+    }
+    sent.is_ok()
+}
+
+/// Close all worker channels and release handles.
+pub fn Workers.stop(move w: Workers) {
+    let Workers { events, system, local, remote, usage, launch, search } = w
+    system.close()
+    local.close()
+    remote.close()
+    usage.close()
+    launch.close()
+    search.close()
+    events.close()
+    system.release()
+    local.release()
+    remote.release()
+    usage.release()
+    launch.release()
+    search.release()
+    events.release()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn wkt_entry(name: str, exe: str, move aliases: Vec<str>) -> core.Entry {
+    core.Entry { aliases, kind: 0i32, name: name.clone(), path: "C:\\Start\\$name.lnk", identity: exe.clone() }
+}
+
+priv fn wkt_bitmap(r: u8) -> core.Bitmap {
+    let rgba: Vec<u8> = []
+    for _i in 0..4u64 { for b in [r, 80u8, 120u8, 255u8] { rgba.push(b) } }
+    core.Bitmap { w: 2u32, h: 2u32, rgba }
+}
+
+priv fn wkt_app(name: str, exe: str, r: u8) -> core.App {
+    let a = core.App.new(wkt_entry(name, exe, []))
+    a.set_icon(wkt_bitmap(r))
+    a
+}
+
+priv fn wkt_no_aumid(_path: str) -> Option<str> { .None }
+
+test "worker incremental refresh reuses unchanged icons and tracks new or aliased apps" {
+    provide { std.sys.MemFs } {
+        let exe = "C:\\Apps\\yt-dlp-gui.exe"
+        let known = wkt_app("YDL GUI", exe, 200u8)
+        known.aumid = .Some("Test.Ydl")
+        let key = known.key.clone()
+        let cached: Map<str, WkCachedRow> = Map.new()
+        cached.insert(key.clone(), wk_row_of(known, .None, .None, false))
+        let live: Vec<core.Entry> = [known.source.clone()]
+
+        // No changes: no shell lookups at all.
+        let same = wk_refresh_incremental([known.source.clone()], false, mut cached, mut live, { p => wkt_no_aumid(p) }, { _ => .Some(wkt_bitmap(10u8)) })
+        assert !same.changed
+        assert same.icon_calls == 0u64 && same.aumid_calls == 0u64
+        assert same.rows[0].aumid == .Some("Test.Ydl")
+        assert same.rows[0].icon.is_some()
+
+        // A second shortcut to the same app is a change, but needs no new icon.
+        let alias = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\YT-DLP GUI.lnk"
+        let both = wkt_entry("YDL GUI", exe, [alias])
+        let named = wk_refresh_incremental([both.clone()], false, mut cached, mut live, { p => wkt_no_aumid(p) }, { _ => .Some(wkt_bitmap(10u8)) })
+        assert named.changed
+        assert named.icon_calls == 0u64
+        assert named.rows[0].alias_folded.len() == 1u64
+        assert named.rows[0].alias_folded[0] == "yt-dlp gui"
+
+        // Only the new app reads an icon.
+        let tool = wkt_entry("New Tool", "C:\\Apps\\newtool.exe", [])
+        let grown = wk_refresh_incremental([both.clone(), tool], false, mut cached, mut live, { p => wkt_no_aumid(p) }, { e =>
+            assert e.name == "New Tool"
+            .Some(wkt_bitmap(50u8))
+        })
+        assert grown.changed
+        assert grown.icon_calls == 1u64
+        assert grown.rows.len() == 2u64
+        assert grown.rows[1].icon.is_some()
+
+        // A stale app reads its icon again.
+        assert cached.modify(key, { mut row => row.stale = true })
+        let fresh = wk_refresh_incremental([both.clone()], false, mut cached, mut live, { p => wkt_no_aumid(p) }, { e =>
+            assert e.name == "YDL GUI"
+            .Some(wkt_bitmap(220u8))
+        })
+        assert fresh.changed
+        assert fresh.icon_calls == 1u64
+        assert fresh.rows.len() == 1u64
+        assert fresh.rows[0].icon is .Some(px) && px.rgba[0] == 220u8
+    }
+}
+
+test "worker art keeps the old icon when the shell has no answer" {
+    let known = wkt_app("Tool", "C:\\Apps\\tool.exe", 200u8)
+    let prev: Option<WkCachedRow> = .Some(wk_row_of(known, .None, .None, true))
+
+    let again = core.App.new(known.source.clone())
+    assert !wk_take_art(mut again, prev, .None)
+    assert again.icon.is_some() && !again.art_missing
+
+    // A new AUMID counts as a change although the art is the same.
+    let renamed = core.App.new(known.source.clone())
+    renamed.aumid = .Some("New.Id")
+    assert wk_take_art(mut renamed, prev, .Some(wkt_bitmap(200u8)))
+
+    // A row that never had art stays quiet; a first failure is reported once.
+    let bare = core.App.new(known.source.clone())
+    assert wk_take_art(mut bare, .None, .None)
+    assert bare.art_missing
+    let known_bare: Option<WkCachedRow> = .Some(wk_row_of(bare, .None, .None, true))
+    let still_bare = core.App.new(known.source.clone())
+    assert !wk_take_art(mut still_bare, known_bare, .None)
+}
+
+test "worker entry targets and stamps skip packages and links" {
+    assert wk_entry_target(wkt_entry("A", " \"C:\\Apps\\a.exe\" \n--flag", [])) == "C:\\Apps\\a.exe"
+    assert wk_entry_target(wkt_entry("B", "url:https://example.com", [])) == ""
+    assert wk_entry_target(wkt_entry("C", "", [])) == ""
+    provide { std.sys.MemFs } {
+        let packaged = core.Entry { kind: 2i32, name: "P", path: "Pkg!App", identity: "Pkg!App" }
+        let none = wk_entry_stamps(packaged)
+        assert none.0.is_none() && none.1.is_none()
+        std.sys.Fs.write("tool.exe", [1u8, 2u8, 3u8])?
+        let found = wk_file_stamp("tool.exe")
+        assert found is .Some(s) && s.len == 3u64
+        assert wk_file_stamp("missing.exe").is_none()
+    }
+    assert wk_stamp_newer(.Some(WkStamp { modified: 5i64, len: 1u64 }), 4i64)
+    assert !wk_stamp_newer(.Some(WkStamp { modified: 4i64, len: 1u64 }), 4i64)
+    assert !wk_stamp_newer(.None, 0i64)
+}
+
+test "worker icon order puts the board first and packaged apps before shortcuts" {
+    let rows: Vec<core.App> = []
+    for i in 0..52u64 {
+        let e = wkt_entry("App $i", "C:\\Apps\\$i.exe", [])
+        if i == 3u64 || i == 50u64 { e.kind = 2i32 }
+        rows.push(core.App.new(move e))
+    }
+    let wanted: Vec<str> = [rows[51].key.clone(), rows[7].key.clone()]
+    let (first, rest) = wk_icon_order(rows.view_of(), wanted.view_of())
+    assert first == [7u64, 51u64]
+    assert rest.len() == 50u64
+    assert rest[0] == 3u64 && rest[1] == 0u64
+    assert rest[47] == 50u64 && rest[48] == 48u64 && rest[49] == 49u64
+}
+
+test "worker cache files start with one stamp and round trip" {
+    let plain = core.App.new(wkt_entry("No art", "C:\\Apps\\none.exe", []))
+    let rich = wkt_app("Quote \" and ž", "C:\\Apps\\rich.exe", 200u8)
+    rich.source.aliases = ["C:\\Other\\Rich.lnk"]
+    rich.aumid = .Some("Rich.App")
+    let rows: Vec<core.App> = [plain, rich]
+    let (index, art) = wk_encode_cache(rows.view_of(), 258u64)
+    assert art.len() == 24u64
+    assert art[0] == 2u8 && art[1] == 1u8 && art[2] == 0u8
+    assert art[8] == 200u8
+    let root = std.json.Cursor.new(index.view_of())
+    assert root.index(0u64)?.as_u64()? == 2u64
+    assert root.index(1u64)?.as_u64()? == 258u64
+    let row = root.index(2u64)?.index(1u64)?
+    assert row.index(1u64)?.as_str()? == "Quote \" and ž"
+    assert row.index(4u64)?.index(0u64)?.as_str()? == "C:\\Other\\Rich.lnk"
+    assert row.index(7u64)?.as_u64()? == 8u64
+    assert row.index(10u64)?.as_str()? == "Rich.App"
+
+    provide { std.sys.MemFs } {
+        assert wk_save_cache("cache", rows.view_of(), 258u64)
+        let .Some(back) = core.load_warm_cache("cache") else {
+            assert false
+            return
+        }
+        assert back.len() == 2u64
+        assert back[0].art_missing && back[0].icon.is_none()
+        assert back[1].aumid == .Some("Rich.App") && back[1].color == rows[1].color
+        assert back[1].icon is .Some(px) && px.w == 2u32 && px.rgba.len() == 16u64
+    }
+}
+
+test "worker warm seed sends only missing icons and rejects another catalog" {
+    provide { std.sys.MemFs } {
+        let rows: Vec<core.App> = [
+            wkt_app("One", "C:\\Apps\\one.exe", 200u8),
+            wkt_app("Two", "C:\\Apps\\two.exe", 90u8),
+        ]
+        assert wk_save_cache("cache", rows.view_of(), 7u64)
+        let live: Vec<core.Entry> = [rows[0].source.clone(), rows[1].source.clone()]
+        let missing: Vec<str> = [rows[1].key.clone()]
+        let cached: Map<str, WkCachedRow> = Map.new()
+        let batch = wk_seed_cache("cache", live.view_of(), missing.view_of(), mut cached)
+        assert batch.len() == 1u64
+        assert batch[0].index == 1u64 && batch[0].key == rows[1].key && batch[0].icon.is_some()
+        assert cached.len() == 2u64
+
+        let other: Map<str, WkCachedRow> = Map.new()
+        let swapped: Vec<core.Entry> = [rows[1].source.clone(), rows[0].source.clone()]
+        assert wk_seed_cache("cache", swapped.view_of(), missing.view_of(), mut other).is_empty()
+        assert other.len() == 0u64
+    }
+}
+
+test "worker command index follows PATH order and extension rank" {
+    let dirs = wk_path_dirs(" C:\\Tools\\ ;\"C:\\Bin\";c:\\tools;\\\\server\\share;;C:\\Windows")
+    assert dirs == ["C:\\Tools", "C:\\Bin", "C:\\Windows"]
+    assert wk_command_from("C:\\Bin", "readme.txt", true).is_none()
+    assert wk_command_from("C:\\Bin", ".exe", true).is_none()
+    assert wk_command_from("C:\\Bin", "go.ps1", false).is_none()
+    assert wk_command_from("C:\\Bin", "go.ps1", true).is_some()
+
+    let rows: Vec<core.CommandEntry> = []
+    let by_stem: Map<str, u64> = Map.new()
+    for f in [("C:\\Bin", "Node.cmd"), ("C:\\Bin", "node.exe"), ("C:\\Later", "node.exe"), ("C:\\Later", "npm.cmd")] {
+        if wk_command_from(f.0, f.1, false) is .Some(cmd) { wk_add_command(mut rows, mut by_stem, cmd.clone()) }
+    }
+    assert rows.len() == 2u64
+    assert rows[0].path == "C:\\Bin\\node.exe" && rows[0].stem == "node"
+    assert rows[1].path == "C:\\Later\\npm.cmd"
+
+    let word = wk_registered_command("WinWord.exe", "\"C:\\Office\\WINWORD.EXE\"")
+    assert word is .Some(w) && w.stem == "winword" && w.dir == "C:\\Office" && w.path == "C:\\Office\\WINWORD.EXE"
+    let bare = wk_registered_command("table30", "C:\\Office\\EXCEL.EXE")
+    assert bare is .Some(b) && b.stem == "excel"
+    assert wk_registered_command("x.exe", "\\\\server\\x.exe").is_none()
+}
+
+test "worker commands keep the newest slider value and every other command" {
+    let kept = worker_coalesce([
+        WorkerCmd.SetVolume(10u8),
+        WorkerCmd.SetLayout("cs"),
+        WorkerCmd.SetVolume(20u8),
+        WorkerCmd.SetBrightness(5u8),
+        WorkerCmd.SetLayout("en"),
+        WorkerCmd.SetVolume(30u8),
+    ])
+    assert kept.len() == 4u64
+    assert kept[0] is .SetLayout(a) && a == "cs"
+    assert kept[1] is .SetBrightness(b) && b == 5u8
+    assert kept[2] is .SetLayout(c) && c == "en"
+    assert kept[3] is .SetVolume(d) && d == 30u8
+}
+
+test "worker commands go to the right thread" {
+    assert worker_lane(WorkerCmd.StopTile(core.AdapterBinding.Weather("w"))) == WorkerLane.Remote
+    assert worker_lane(WorkerCmd.StopTile(core.AdapterBinding.Photos("p"))) == WorkerLane.Local
+    assert worker_lane(WorkerCmd.StartTile(WorkerTile { binding: core.AdapterBinding.Mail("m") })) == WorkerLane.Remote
+    assert worker_lane(WorkerCmd.Query { generation: 1u64, text: "a" }) == WorkerLane.Search
+    assert worker_lane(WorkerCmd.Launch(WorkerTarget.Copy("x"))) == WorkerLane.Launch
+    assert worker_lane(WorkerCmd.RefreshUsage) == WorkerLane.Usage
+    assert worker_lane(WorkerCmd.SetMuted(true)) == WorkerLane.System
+
+    assert worker_command(core.RightCommand.Idle).is_none()
+    assert worker_command(core.RightCommand.Volume(40u8)) is .Some(v) && v is .SetVolume(n) && n == 40u8
+    assert worker_command(core.RightCommand.RefreshQuick) is .Some(r) && r is .RefreshControls
+    assert worker_command(core.RightCommand.RemoveToasts([3u32])) is .Some(t) && t is .RemoveToasts(ids) && ids.len() == 1u64
+}
+
+test "worker controls keep outputs between quick reads" {
+    let reading = win32.SystemReading { volume: 130i32, mute: 1i32, network: 2i32, bluetooth: 1i32, battery: 55i32, minutes: 90i32 }
+    let outputs: Vec<win32.AudioOutput> = [win32.AudioOutput { id: "spk", name: "Speakers", selected: true }]
+    let layouts: Vec<win32.KeyboardLayout> = [win32.KeyboardLayout { key: "0405", label: "CS\nCzech\nQWERTZ", selected: true }]
+    let full = worker_bar_controls(reading, outputs.view_of(), layouts.view_of(), true, core.BarControls {})
+    assert full.volume == .Some(100u8) && full.muted
+    assert full.battery == .Some(55u8) && full.minutes == .Some(90u32)
+    assert full.bluetooth == .Some(true) && full.outputs.len() == 1u64
+    assert full.layouts[0].id == "0405"
+
+    let quick = worker_bar_controls(win32.SystemReading {}, [], [], false, full)
+    assert quick.volume.is_none() && quick.battery.is_none() && quick.minutes.is_none()
+    assert quick.bluetooth == .Some(true) && quick.outputs == full.outputs
+    let dark = worker_bar_controls(win32.SystemReading {}, [], [], true, full)
+    assert dark.bluetooth.is_none() && dark.outputs.is_empty()
+}
+
+test "worker weather and usage fill the taskbar views" {
+    let w = worker_weather(core.Forecast {
+        temp: "12°",
+        humidity: .Some(61u32),
+        uv_index: .Some(0u32),
+        hourly_detail: [core.HourForecast { time: "14:00", precip_prob: .Some(20u32) }, core.HourForecast { time: "15:00" }],
+        days: [core.DayForecast { label: "Today", high: "14°", low: "6°" }],
+    })
+    assert w.humidity == "61%" && w.has_uv && w.uv_index == 0u32
+    assert w.high == "14°" && w.low == "6°" && w.days.len() == 1u64
+    assert w.hourly[0].has_precip && !w.hourly[1].has_precip
+    assert !worker_weather(core.Forecast {}).has_uv
+
+    let u = core.AiUsage {}
+    u.accept([
+        core.AiProvider { name: "codex", windows: [core.AiWindow { name: "300m", used: 58u32, remaining_seconds: .Some(600u64) }] },
+        core.AiProvider { name: "claude", status: "unknown" },
+    ], 0u64)
+    let shown = worker_usage(u, 60u64 * WK_SECOND)
+    assert shown.providers.len() == 1u64 && shown.elapsed_seconds == 0u64
+    assert shown.providers[0].windows[0].remaining_seconds == 540u64
+    assert shown.providers[0].windows[0].has_remaining
+}
+
+test "worker run box splits quoted files, plain files and links" {
+    assert wk_split_command("\"C:\\My Apps\\a.exe\"  -x 1", false) == ("C:\\My Apps\\a.exe", "-x 1")
+    assert wk_split_command(" ping  localhost ", false) == ("ping", "localhost")
+    assert wk_split_command("C:\\My Apps\\a.exe", true) == ("C:\\My Apps\\a.exe", "")
+    assert wk_split_command("https://example.com/a b", false) == ("https://example.com/a b", "")
+    assert wk_split_command("MS-Settings:display", false) == ("MS-Settings:display", "")
+    assert !wk_shell_text("  ") && wk_shell_text("cmd")
+}
+
+test "worker waits for the first live source and keeps retry limits" {
+    let first = WkSource { binding: core.AdapterBinding.Photos("a"), due_ns: 500u64 }
+    let second = WkSource { binding: core.AdapterBinding.ToDo("b"), due_ns: 100u64, done: true }
+    let sources: Vec<WkSource> = [first, second]
+    assert wk_next_due(sources.view_of(), 200u64, 1000u64) == 300u64
+    assert wk_next_due(sources.view_of(), 900u64, 1000u64) == 0u64
+    sources[0].gate.retry_ns = 77u64
+    let gates: Map<core.AdapterBinding, core.RemoteGate> = Map.new()
+    wk_drop_source(mut sources, mut gates, core.AdapterBinding.Photos("a"))
+    assert sources.len() == 1u64
+    assert gates.lookup(core.AdapterBinding.Photos("a")) is .Some(g) && g.retry_ns == 77u64
+    assert wk_next_due(sources.view_of(), 0u64, 1000u64) == 1000u64
+}
+
+test "worker setup finds its files next to the preferences" {
+    let bare = core.App.new(wkt_entry("Bare", "C:\\Apps\\bare.exe", []))
+    let apps: Vec<core.App> = [wkt_app("Rich", "C:\\Apps\\rich.exe", 200u8), bare]
+    let s = worker_setup(9u64, apps.view_of(), ["k"], .Some("C:\\Data\\WindowSill\\state.json"))
+    assert s.entries.len() == 2u64 && s.iconless == [apps[1].key.clone()]
+    assert s.cache_dir == .Some("C:\\Data\\WindowSill\\cache")
+    assert s.grants == .Some("C:\\Data\\WindowSill\\grants.bin")
+    assert worker_setup(9u64, [], [], .None).cache_dir.is_none()
+}

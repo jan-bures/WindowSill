@@ -1,0 +1,1273 @@
+namespace core
+
+// `state.json` persistence. Port of `Prefs` and `atomic_write` in `src/catalog.rs`, the board
+// codec in `src/board.rs`, `state_path` in `src/main.rs`, and the catalog-to-provider rules in
+// `src/adapters/mod.rs`. `TaskbarPrefs` and its codec live in `taskbar_model.blood`.
+//
+// The Rust build reads the same file and rejects any top-level key it does not know, so this
+// codec must never write a new one.
+
+// ---------------------------------------------------------------------------------------------
+// JSON readers over the shared `SVal` tree
+// ---------------------------------------------------------------------------------------------
+
+priv fn pf_str(v: SVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn pf_bool(v: SVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+priv fn pf_u64(v: SVal) -> Option<u64> {
+    match v {
+        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn pf_u16(v: SVal) -> Option<u16> {
+    let .Some(n) = pf_u64(v) else { return .None }
+    if n > 65535u64 { return .None }
+    .Some(n.to_u16())
+}
+
+priv fn pf_f64(v: SVal) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+priv fn pf_arr(v: SVal) -> Option<Vec<SVal>> {
+    match v {
+        .Arr(xs) => .Some(xs.clone())
+        _ => .None
+    }
+}
+
+// Number of fields, or `.None` when `v` is not an object.
+priv fn pf_field_count(v: SVal) -> Option<u64> {
+    match v {
+        .Obj(rows) => .Some(rows.len())
+        _ => .None
+    }
+}
+
+priv fn pf_take(mut fields: SVal, key: str) -> Option<SVal> {
+    let found = fields.get(key)
+    if found.is_some() {
+        let rest = fields.without(key)
+        fields = rest
+    }
+    found
+}
+
+// A required field that may be null: outer `.None` is malformed, inner `.None` is null.
+priv fn pf_nullable_str(v: SVal, key: str) -> Option<Option<str>> {
+    let .Some(x) = v.get(key) else { return .None }
+    if x.is_null() {
+        let absent: Option<str> = .None
+        return .Some(absent)
+    }
+    let .Some(s) = pf_str(x) else { return .None }
+    let present: Option<str> = .Some(s)
+    .Some(present)
+}
+
+priv fn pf_opt_json(v: Option<str>) -> SVal {
+    match v {
+        .Some(s) => SVal.Str(s.clone())
+        .None => SVal.Null
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Enum names missing from `board.blood`
+// ---------------------------------------------------------------------------------------------
+
+pub fn BadgeMode.name(m: BadgeMode) -> str {
+    match m {
+        .Dot => "Dot"
+        .Count => "Count"
+        .Hidden => "Hidden"
+    }
+}
+
+pub fn BadgeMode.parse(s: str) -> Option<BadgeMode> {
+    match s {
+        "Dot" => .Some(.Dot)
+        "Count" => .Some(.Count)
+        "Hidden" => .Some(.Hidden)
+        _ => .None
+    }
+}
+
+pub fn folder_colors() -> Vec<FolderColor> {
+    [
+        FolderColor.Default,
+        FolderColor.Slate,
+        FolderColor.Blue,
+        FolderColor.Teal,
+        FolderColor.Green,
+        FolderColor.Amber,
+        FolderColor.Red,
+        FolderColor.Purple,
+        FolderColor.Magenta,
+        FolderColor.Charcoal,
+        FolderColor.Light,
+    ]
+}
+
+pub fn FolderColor.name(c: FolderColor) -> str {
+    match c {
+        .Default => "Default"
+        .Slate => "Slate"
+        .Blue => "Blue"
+        .Teal => "Teal"
+        .Green => "Green"
+        .Amber => "Amber"
+        .Red => "Red"
+        .Purple => "Purple"
+        .Magenta => "Magenta"
+        .Charcoal => "Charcoal"
+        .Light => "Light"
+    }
+}
+
+pub fn FolderColor.parse(s: str) -> Option<FolderColor> {
+    let all = folder_colors()
+    for c in all {
+        if c.name() == s { return .Some(c) }
+    }
+    .None
+}
+
+/// The binding for a persisted provider name. `NowPlaying` is never persisted.
+pub fn AdapterBinding.of(provider: str, id: str) -> Option<AdapterBinding> {
+    match provider {
+        "Spotify" => .Some(AdapterBinding.Spotify(id.clone()))
+        "YouTubeMusic" => .Some(AdapterBinding.YouTubeMusic(id.clone()))
+        "Photos" => .Some(AdapterBinding.Photos(id.clone()))
+        "Weather" => .Some(AdapterBinding.Weather(id.clone()))
+        "Mail" => .Some(AdapterBinding.Mail(id.clone()))
+        "Calendar" => .Some(AdapterBinding.Calendar(id.clone()))
+        "ToDo" => .Some(AdapterBinding.ToDo(id.clone()))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Board codec
+// ---------------------------------------------------------------------------------------------
+
+priv fn pf_layout_rows(p: Placement, kind: str) -> Vec<(str, SVal)> {
+    let anchor: Vec<SVal> = [SVal.Int(p.anchor_x.to_i64()), SVal.Int(p.anchor_y.to_i64())]
+    [
+        ("kind", SVal.Str(kind.clone())),
+        ("instance_id", SVal.Str(p.instance_id.clone())),
+        ("anchor", SVal.Arr(anchor)),
+        ("size", SVal.Str(p.size.name())),
+        ("order", SVal.Int(p.order.to_i64())),
+    ]
+}
+
+priv fn pf_tile_json(a: AppTile) -> SVal {
+    let rows = pf_layout_rows(a.layout, "app")
+    rows.push(("key", SVal.Str(a.key.clone())))
+    if a.live_disabled { rows.push(("live_disabled", SVal.Bool(true))) }
+    rows.push(("surface", SVal.Str(a.surface.name())))
+    rows.push(("badge_mode", SVal.Str(a.badge_mode.name())))
+    if a.adapter.parts() is .Some(p) {
+        let binding: Vec<(str, SVal)> = [
+            ("provider", SVal.Str(p.0.clone())),
+            ("binding_id", SVal.Str(p.1.clone())),
+        ]
+        rows.push(("adapter", SVal.Obj(binding)))
+    } else {
+        rows.push(("adapter", SVal.Null))
+    }
+    SVal.Obj(rows)
+}
+
+pub fn BoardItem.to_json(item: BoardItem) -> SVal {
+    match item {
+        .App(a) => pf_tile_json(a)
+        .Folder(f) => {
+            let rows = pf_layout_rows(f.layout, "folder")
+            rows.push(("label", SVal.Str(f.label.clone())))
+            if f.color != FolderColor.Default { rows.push(("color", SVal.Str(f.color.name()))) }
+            rows.push(("last_focused_child", pf_opt_json(f.last_focused_child)))
+            let children: Vec<SVal> = []
+            for a in f.children { children.push(pf_tile_json(a)) }
+            rows.push(("children", SVal.Arr(children)))
+            SVal.Obj(rows)
+        }
+    }
+}
+
+pub fn BoardState.to_json(b: BoardState) -> SVal {
+    let recent: Vec<SVal> = []
+    for r in b.recent {
+        let pair: Vec<SVal> = [SVal.Str(r.key.clone()), SVal.Int(r.timestamp.to_i64())]
+        recent.push(SVal.Arr(pair))
+    }
+    let folders: Vec<SVal> = []
+    for i in 0..9u64 { folders.push(SVal.Bool(b.bottom_folders[i])) }
+    let groups: Vec<SVal> = []
+    for g in b.groups {
+        let items: Vec<SVal> = []
+        for item in g.items { items.push(item.to_json()) }
+        let rows: Vec<(str, SVal)> = [
+            ("id", SVal.Str(g.id.clone())),
+            ("label", SVal.Str(g.label.clone())),
+            ("items", SVal.Arr(items)),
+        ]
+        groups.push(SVal.Obj(rows))
+    }
+    let recovery: Vec<SVal> = []
+    for r in b.recovery {
+        let rows: Vec<(str, SVal)> = [("parent", pf_opt_json(r.parent)), ("item", r.item.to_json())]
+        recovery.push(SVal.Obj(rows))
+    }
+    let out: Vec<(str, SVal)> = [
+        ("version", SVal.Int(b.version.to_i64())),
+        ("columns", SVal.Int(b.columns.to_i64())),
+        ("recent", SVal.Arr(recent)),
+        ("dark", SVal.Bool(b.dark)),
+        ("show_phone", SVal.Bool(b.show_phone)),
+        ("app_view", SVal.Str(b.app_view.name())),
+        ("bottom_folders", SVal.Arr(folders)),
+        ("groups", SVal.Arr(groups)),
+        ("recovery", SVal.Arr(recovery)),
+    ]
+    SVal.Obj(out)
+}
+
+priv fn pf_parse_layout(v: SVal) -> Option<Placement> {
+    let anchor = pf_arr(v.get("anchor")?)?
+    if anchor.len() != 2u64 { return .None }
+    let x = pf_u16(anchor[0])?
+    let y = pf_u16(anchor[1])?
+    let instance_id = pf_str(v.get("instance_id")?)?
+    let size = TileSize.parse(pf_str(v.get("size")?)?)?
+    let order = pf_u64(v.get("order")?)?
+    .Some(Placement { instance_id, anchor_x: x, anchor_y: y, order, size })
+}
+
+priv fn pf_parse_binding(v: SVal) -> Option<AdapterBinding> {
+    if v.is_null() { return .Some(AdapterBinding.None) }
+    if pf_field_count(v)? != 2u64 { return .None }
+    let id = pf_str(v.get("binding_id")?)?
+    let provider = pf_str(v.get("provider")?)?
+    AdapterBinding.of(provider, id)
+}
+
+priv fn pf_parse_tile(v: SVal) -> Option<AppTile> {
+    if pf_str(v.get("kind")?)? != "app" { return .None }
+    let live = v.get("live_disabled")
+    let expected: u64 = if live.is_some() { 10u64 } else { 9u64 }
+    if pf_field_count(v)? != expected { return .None }
+    let live_disabled = false
+    if live is .Some(flag) { live_disabled = pf_bool(flag)? }
+    let layout = pf_parse_layout(v)?
+    let key = pf_str(v.get("key")?)?
+    let surface = TileSurface.parse(pf_str(v.get("surface")?)?)?
+    let badge_mode = BadgeMode.parse(pf_str(v.get("badge_mode")?)?)?
+    let adapter = pf_parse_binding(v.get("adapter")?)?
+    .Some(AppTile { layout, key, surface, badge_mode, adapter, live_disabled })
+}
+
+pub fn BoardItem.parse_json(v: SVal) -> Option<BoardItem> {
+    let kind = pf_str(v.get("kind")?)?
+    if kind == "app" { return .Some(BoardItem.App(pf_parse_tile(v)?)) }
+    if kind != "folder" { return .None }
+    let tint = v.get("color")
+    let expected: u64 = if tint.is_some() { 9u64 } else { 8u64 }
+    if pf_field_count(v)? != expected { return .None }
+    let color = FolderColor.Default
+    if tint is .Some(c) {
+        if !c.is_null() { color = FolderColor.parse(pf_str(c)?)? }
+    }
+    let layout = pf_parse_layout(v)?
+    let label = pf_str(v.get("label")?)?
+    let rows = pf_arr(v.get("children")?)?
+    let children: Vec<AppTile> = []
+    for row in rows { children.push(pf_parse_tile(row)?) }
+    let .Some(last_focused_child) = pf_nullable_str(v, "last_focused_child") else { return .None }
+    .Some(BoardItem.Folder(FolderTile { color, layout, label, children, last_focused_child }))
+}
+
+priv fn pf_parse_items(v: SVal) -> Option<Vec<BoardItem>> {
+    let rows = pf_arr(v)?
+    let out: Vec<BoardItem> = []
+    for row in rows { out.push(BoardItem.parse_json(row)?) }
+    .Some(out)
+}
+
+priv fn pf_parse_recent(v: SVal) -> Option<Vec<RecentApp>> {
+    let rows = pf_arr(v)?
+    let out: Vec<RecentApp> = []
+    for row in rows {
+        let pair = pf_arr(row)?
+        if pair.len() != 2u64 { return .None }
+        let key = pf_str(pair[0])?
+        if !is_catalog_key(key) { return .None }
+        let timestamp = pf_u64(pair[1])?
+        out.push(RecentApp { key, timestamp })
+    }
+    .Some(out)
+}
+
+priv fn pf_is_board_key(key: str) -> bool {
+    match key {
+        "version" => true
+        "columns" => true
+        "recent" => true
+        "dark" => true
+        "items" => true
+        "groups" => true
+        "recovery" => true
+        "show_phone" => true
+        "app_view" => true
+        "bottom_folders" => true
+        _ => false
+    }
+}
+
+/// Parse and validate a version 2 board. Any unknown or malformed field refuses all of it.
+pub fn BoardState.parse_json(v: SVal) -> Option<BoardState> {
+    match v {
+        .Obj(rows) => for row in rows {
+            if !pf_is_board_key(row.0) { return .None }
+        }
+        _ => return .None
+    }
+    let b = BoardState {}
+    b.version = pf_u16(v.get("version")?)?
+    b.columns = pf_u16(v.get("columns")?)?
+    b.recent = pf_parse_recent(v.get("recent")?)?
+    b.dark = pf_bool(v.get("dark")?)?
+    if v.get("show_phone") is .Some(x) { b.show_phone = pf_bool(x)? }
+    if v.get("app_view") is .Some(x) { b.app_view = AppView.parse(pf_str(x)?)? }
+    if v.get("bottom_folders") is .Some(x) {
+        let flags = pf_arr(x)?
+        if flags.len() != 9u64 { return .None }
+        for i in 0..9u64 { b.bottom_folders[i] = pf_bool(flags[i])? }
+    }
+    let grouped = v.get("groups")
+    let flat = v.get("items")
+    if grouped.is_some() == flat.is_some() { return .None }
+    if grouped is .Some(x) {
+        let rows = pf_arr(x)?
+        for g in rows {
+            if pf_field_count(g)? != 3u64 { return .None }
+            let id = pf_str(g.get("id")?)?
+            let label = pf_str(g.get("label")?)?
+            let items = pf_parse_items(g.get("items")?)?
+            b.groups.push(TileGroup { id, label, items })
+        }
+    }
+    if flat is .Some(x) {
+        let items = pf_parse_items(x)?
+        if !items.is_empty() { b.groups.push(TileGroup { id: "group-1", label: "", items }) }
+    }
+    let saved = pf_arr(v.get("recovery")?)?
+    for r in saved {
+        let .Some(parent) = pf_nullable_str(r, "parent") else { return .None }
+        let item = BoardItem.parse_json(r.get("item")?)?
+        b.recovery.push(RecoveryEntry { item, parent })
+    }
+    if !b.is_valid({ _ => true }) { return .None }
+    b.compact()
+    .Some(b)
+}
+
+// Version 1 stored a flat list of catalog keys.
+priv fn pf_parse_v1(v: SVal) -> Option<BoardState> {
+    let b = BoardState {}
+    if v.get("dark") is .Some(x) { b.dark = pf_bool(x)? }
+    if v.get("recent") is .Some(x) { b.recent = pf_parse_recent(x)? }
+    let pins = pf_arr(v.get("pins")?)?
+    for pin in pins {
+        let key = pf_str(pin)?
+        if !is_catalog_key(key) { return .None }
+        if b.is_pinned(key) { continue }
+        bo_first_group(mut b)
+        let count = b.groups[0].items.len()
+        b.groups[0].items.push(BoardItem.App(AppTile.plain(key, count)))
+    }
+    if !b.is_valid({ _ => true }) { return .None }
+    .Some(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Which catalog apps can carry live content
+// ---------------------------------------------------------------------------------------------
+
+pub const AUMID_SPOTIFY: str = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+pub const AUMID_PHOTOS: str = "Microsoft.Windows.Photos_8wekyb3d8bbwe!App"
+pub const AUMID_WEATHER: str = "Microsoft.BingWeather_8wekyb3d8bbwe!App"
+pub const AUMID_MAIL: str = "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.mail"
+pub const AUMID_CALENDAR: str = "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar"
+pub const AUMID_OUTLOOK: str = "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"
+pub const CRX_YOUTUBE_MUSIC: str = "cinhimbnkkaeohfgghhklpknlkffjgod"
+
+priv fn pf_target(e: Entry) -> str {
+    let nl = e.identity.find("\n") catch { NotFound => e.identity.len() }
+    ascii_lower_str(e.identity[0..nl])
+}
+
+priv fn pf_is_youtube_music(e: Entry) -> bool {
+    let id = ascii_lower_str(e.identity)
+    let path = ascii_lower_str(e.path)
+    if id.contains(CRX_YOUTUBE_MUSIC) || path.contains(CRX_YOUTUBE_MUSIC) { return true }
+    if e.kind == 0i32 || e.kind == 1i32 {
+        let exe = pf_target(e)
+        return exe.ends_with("\\youtube-music.exe")
+            || exe.ends_with("\\youtubemusic.exe")
+            || exe.ends_with("\\youtube music.exe")
+            || exe.ends_with("\\ytmdesktop.exe")
+            || exe.ends_with("\\pear-desktop.exe")
+    }
+    if e.kind != 2i32 || e.identity != e.path { return false }
+    id.contains("youtube-music")
+        || id.contains("youtubemusic")
+        || id.contains("ytmdesktop")
+        || id.contains("pear-desktop")
+}
+
+/// The live provider of a catalog entry, by verified identity. Port of `adapters::supported`.
+pub fn catalog_provider(e: Entry) -> Option<str> {
+    if is_teams(e.identity) { return .None }
+    if pf_is_youtube_music(e) { return .Some("YouTubeMusic") }
+    if e.kind == 0i32 || e.kind == 1i32 {
+        let target = pf_target(e)
+        if target.ends_with("\\todo-desktop.exe") { return .Some("ToDo") }
+        if target.ends_with("\\outlook.exe") { return .Some("Outlook") }
+        return .None
+    }
+    if e.kind != 2i32 || e.identity != e.path { return .None }
+    let id = e.identity.clone()
+    if std.text.eq_ignore_ascii_case(id, AUMID_SPOTIFY) { return .Some("Spotify") }
+    if std.text.eq_ignore_ascii_case(id, AUMID_PHOTOS) { return .Some("Photos") }
+    if std.text.eq_ignore_ascii_case(id, AUMID_WEATHER) { return .Some("Weather") }
+    if std.text.eq_ignore_ascii_case(id, AUMID_MAIL) { return .Some("Mail") }
+    if std.text.eq_ignore_ascii_case(id, AUMID_CALENDAR) { return .Some("Calendar") }
+    if std.text.eq_ignore_ascii_case(id, AUMID_OUTLOOK) { return .Some("Outlook") }
+    .None
+}
+
+// Outlook serves two tile providers.
+priv fn pf_kind_allows(kind: str, provider: str) -> bool {
+    if kind == "Outlook" { return provider == "Mail" || provider == "Calendar" }
+    kind == provider
+}
+
+/// Port of `adapters::supports`.
+pub fn provider_supports(e: Entry, provider: str) -> bool {
+    match catalog_provider(e) {
+        .Some(kind) => pf_kind_allows(kind, provider)
+        .None => false
+    }
+}
+
+priv fn pf_reconcile_tile(tile: AppTile, apps: [App], index: Map<str, u64>) -> AppTile needs { win32.Ole32 } {
+    let t = tile.clone()
+    // A key that is not in the catalog is an unresolved recovery pin. Leave it alone.
+    let .Some(at) = index.lookup(t.key) else { return t }
+    let kind = catalog_provider(apps[at].source)
+    if t.adapter.parts() is .Some(p) {
+        if !provider_supports(apps[at].source, p.0) { t.adapter = AdapterBinding.None }
+    }
+    let .Some(name) = kind else {
+        if t.layout.size == TileSize.Wide || t.layout.size == TileSize.Large {
+            t.layout.size = TileSize.Medium
+        }
+        return t
+    }
+    // Accounts are never bound silently, so Mail, Calendar and Outlook are not in this list.
+    let automatic = name == "Spotify" || name == "YouTubeMusic" || name == "Photos" || name == "Weather" || name == "ToDo"
+    if automatic && !t.live_disabled && t.adapter == AdapterBinding.None {
+        if new_id() is .Some(id) {
+            if AdapterBinding.of(name, "auto-$id") is .Some(bound) { t.adapter = bound }
+        }
+    }
+    t
+}
+
+priv fn pf_reconcile_item(item: BoardItem, apps: [App], index: Map<str, u64>) -> BoardItem needs { win32.Ole32 } {
+    match item {
+        .App(a) => BoardItem.App(pf_reconcile_tile(a, apps, index))
+        .Folder(f) => {
+            let next = f.clone()
+            for i in 0..next.children.len() {
+                let t = pf_reconcile_tile(next.children[i], apps, index)
+                next.children[i] = t
+            }
+            BoardItem.Folder(next)
+        }
+    }
+}
+
+/// Drop bindings the app cannot serve, shrink tiles that can no longer expand, and give local
+/// providers an automatic binding. Port of `adapters::reconcile`.
+pub fn reconcile_adapters(mut b: BoardState, apps: [App]) needs { win32.Ole32 } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..apps.len() { index.insert(apps[i].key.clone(), i) }
+    for g in 0..b.groups.len() {
+        for i in 0..b.groups[g].items.len() {
+            let next = pf_reconcile_item(b.groups[g].items[i], apps, index)
+            b.groups[g].items[i] = next
+        }
+    }
+    for i in 0..b.recovery.len() {
+        let next = pf_reconcile_item(b.recovery[i].item, apps, index)
+        b.recovery[i].item = next
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------------------------
+
+priv enum PrefsFile {
+    Missing
+    Failed
+    Data(Vec<u8>)
+}
+
+priv fn pf_read(path: str) -> PrefsFile needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { PrefsFile.Missing } else { PrefsFile.Failed }
+    }
+    PrefsFile.Data(bytes)
+}
+
+priv fn pf_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn pf_file_is(path: str, raw: Vec<u8>) -> bool needs { std.sys.Fs } {
+    match pf_read(path) {
+        .Data(found) => std.bytes.eq(found.view_of(), raw.view_of())
+        _ => false
+    }
+}
+
+/// Replace `path` as one step: a synced sibling temporary file, then a rename. A crash leaves
+/// either the old or the new file.
+pub fn write_state_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { _ => return false }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    let _ = std.sys.Fs.write_durable(path, bytes, std.os.SyncMode.Stable) catch { _ => return false }
+    true
+}
+
+// A file next to `path`.
+priv fn pf_sibling(path: str, name: str) -> Option<str> {
+    let dir = std.path.parent(path) catch { _ => return .None }
+    .Some(std.path.join(dir, name))
+}
+
+priv fn pf_copy_missing(from: str, to: str) needs { std.sys.Fs } {
+    if !pf_exists(from) || pf_exists(to) { return }
+    let _ = std.sys.Fs.copy_file(from, to) catch { _ => return }
+}
+
+/// Copy the data of the app's old name into the new folder, once, without overwriting anything.
+pub fn migrate_legacy_dir(old: str, new: str) needs { std.sys.Fs } {
+    if pf_exists(std.path.join(new, "state.json")) || !pf_exists(std.path.join(old, "state.json")) { return }
+    let _ = std.sys.Fs.make_dir_all(new) catch { _ => return }
+    for name in ["state.json", "grants.bin", "grants.lock", "oauth.json"] {
+        pf_copy_missing(std.path.join(old, name), std.path.join(new, name))
+    }
+    let old_cache = std.path.join(old, "cache")
+    let new_cache = std.path.join(new, "cache")
+    if !pf_exists(old_cache) { return }
+    let _ = std.sys.Fs.make_dir_all(new_cache) catch { _ => return }
+    for name in ["catalog-v2.bin", "icons-v2.bin"] {
+        pf_copy_missing(std.path.join(old_cache, name), std.path.join(new_cache, name))
+    }
+}
+
+/// `%LOCALAPPDATA%\WindowSill\state.json`, after migrating a `FluentMetro` profile.
+pub fn state_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else { return .None }
+    if base.is_empty() { return .None }
+    let dir = std.path.join(base, "WindowSill")
+    migrate_legacy_dir(std.path.join(base, "FluentMetro"), dir)
+    .Some(std.path.join(dir, "state.json"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefs
+// ---------------------------------------------------------------------------------------------
+
+/// Everything in `state.json` plus what is needed to save it safely.
+pub struct Prefs {
+    pub board: BoardState
+    pub taskbar: TaskbarPrefs
+    pub tile_style: TileStyle = TileStyle.IconColor
+    pub tile_accent: Option<u32> = .None
+    pub tile_image: Option<str> = .None
+    pub window_cols: Option<u16> = .None
+    pub window_height: Option<f32> = .None
+    /// A saved file was loaded, or the first pins were seeded.
+    pub initialized: bool = false
+    /// The file exists but could not be read. It is never seeded over or replaced.
+    pub damaged: bool = false
+    pub path: Option<str> = .None
+    // The exact bytes last read or written, to notice changes made by someone else.
+    priv disk: Option<Vec<u8>> = .None
+    priv legacy: bool = false
+    priv providers: Map<str, str>
+    priv known: Set<str>
+    priv ready: bool = false
+}
+
+pub fn Prefs.new(path: Option<str>) -> Prefs {
+    Prefs {
+        board: BoardState {},
+        taskbar: TaskbarPrefs.new(),
+        path: path.clone(),
+        providers: Map.new(),
+        known: Set.new(),
+    }
+}
+
+/// Client size of the Start window.
+pub fn Prefs.window_size(p: Prefs) -> (f32, f32) {
+    let cols = std.num.max(p.window_cols ?? DEFAULT_MEDIUM, MIN_MEDIUM)
+    let height = p.window_height ?? DEFAULT_HEIGHT
+    (window_client_width(cols, p.board.show_phone), if height < MIN_HEIGHT { MIN_HEIGHT } else { height })
+}
+
+pub fn Prefs.load(path: Option<str>) -> Prefs needs { std.sys.Fs } {
+    let p = Prefs.new(path)
+    let .Some(file) = path else { return p }
+    match pf_read(file) {
+        .Missing => {}
+        .Failed => { p.damaged = true }
+        .Data(raw) => {
+            // Settings parsed before the fault still apply, so a damaged board does not also
+            // reset the taskbar. The board itself is only adopted when all of it is valid.
+            if p.decode(raw).is_none() { p.damaged = true }
+        }
+    }
+    p
+}
+
+/// Adopt the bytes of a state file. `.None` means they are malformed.
+pub fn Prefs.decode(mut p: Prefs, raw: Vec<u8>) -> Option<()> {
+    let v = sval_parse(raw.view_of())?
+    let _ = pf_field_count(v)?
+    p.taskbar = TaskbarPrefs.read(mut v)?
+    // Window geometry and tile appearance are independent of board edits, import and undo.
+    if pf_take(mut v, "tile_style") is .Some(x) { p.tile_style = TileStyle.parse(pf_str(x)?)? }
+    if pf_take(mut v, "tile_accent") is .Some(x) {
+        if !x.is_null() {
+            let rgb = pf_u64(x)?
+            if rgb > 0xffffffu64 { return .None }
+            p.tile_accent = .Some(rgb.to_u32())
+        }
+    }
+    if pf_take(mut v, "tile_image") is .Some(x) {
+        if !x.is_null() { p.tile_image = .Some(pf_str(x)?) }
+    }
+    // A bad window size only falls back to the default.
+    if pf_take(mut v, "window_cols") is .Some(x) { p.window_cols = pf_u16(x) }
+    if pf_take(mut v, "window_height") is .Some(x) {
+        if pf_f64(x) is .Some(n) {
+            let h = n.to_f32()
+            if std.f32.is_finite(h) && h > 0.0 { p.window_height = .Some(h) }
+        }
+    }
+    let version = pf_u64(v.get("version")?)?
+    if version == 2u64 {
+        p.board = BoardState.parse_json(v)?
+    } else if version == 1u64 {
+        p.board = pf_parse_v1(v)?
+        p.legacy = true
+    } else {
+        return .None
+    }
+    p.disk = .Some(raw.clone())
+    p.initialized = true
+    .Some(())
+}
+
+/// The complete `state.json` text.
+pub fn Prefs.encode(p: Prefs) -> str {
+    let doc = p.board.to_json()
+    p.taskbar.write(mut doc)
+    if p.tile_style != TileStyle.IconColor { doc = doc.set("tile_style", SVal.Str(p.tile_style.name())) }
+    if p.tile_accent is .Some(rgb) { doc = doc.set("tile_accent", SVal.Int(rgb.to_i64())) }
+    if p.tile_image is .Some(image) { doc = doc.set("tile_image", SVal.Str(image.clone())) }
+    if p.window_cols is .Some(cols) { doc = doc.set("window_cols", SVal.Int(cols.to_i64())) }
+    if p.window_height is .Some(h) { doc = doc.set("window_height", SVal.Float(h.to_f64())) }
+    sval_encode(doc)
+}
+
+/// Catalog keys for a first run. Only apps that were actually found, never Teams.
+pub fn Prefs.seed(apps: [App]) -> Vec<str> {
+    let terms: Vec<str> = [
+        "edge", "firefox", "chrome", "outlook", "notepad", "calculator", "photos", "terminal",
+        "vscode", "visual studio code", "paint", "spotify", "clock", "camera", "word", "excel",
+        "snipping", "settings", "windowsstore",
+    ]
+    let pins: Vec<str> = []
+    for term in terms {
+        if pins.len() == 12u64 { break }
+        for a in apps {
+            if is_teams(a.source.identity) || pins.contains(a.key) { continue }
+            let hit = a.folded == term
+                || a.folded.starts_with("microsoft $term")
+                || (a.source.kind == 2i32 && lower_unicode(a.source.identity).contains(term))
+            if hit {
+                pins.push(a.key.clone())
+                break
+            }
+        }
+    }
+    pins
+}
+
+pub fn Prefs.same_pins_on_disk(p: Prefs) -> bool needs { std.sys.Fs } {
+    let fresh = Prefs.load(p.path)
+    fresh.board == p.board
+}
+
+/// Catalog keys of every pinned tile, in reading order.
+pub fn Prefs.keys(p: Prefs) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in p.board.apps() { out.push(a.key.clone()) }
+    out
+}
+
+/// Reconcile with a finished catalog and save if that changed anything.
+pub fn Prefs.prepare(mut p: Prefs, apps: [App]) -> bool needs { std.sys.Fs, win32.Ole32 } {
+    let before = p.board.clone()
+    if !p.prepare_catalog(apps, true) { return false }
+    if before == p.board && !p.legacy { return true }
+    p.save()
+}
+
+/// `prepare` without touching the file. The import uses it with `seed: false`, so nothing is
+/// seeded or migrated before the backup exists.
+pub fn Prefs.prepare_catalog(mut p: Prefs, apps: [App], seed: bool) -> bool needs { win32.Ole32 } {
+    if p.damaged { return false }
+    let known: Set<str> = Set.new()
+    let providers: Map<str, str> = Map.new()
+    for a in apps {
+        if !a.art_missing { let _ = known.insert(a.key.clone()) }
+        if catalog_provider(a.source) is .Some(kind) { providers.insert(a.key.clone(), kind) }
+    }
+    p.known = known.clone()
+    p.providers = providers
+    let next = p.board.clone()
+    if seed && !p.initialized && !apps.is_empty() {
+        for key in Prefs.seed(apps) {
+            let _ = next.pin_key(key)
+        }
+        p.initialized = true
+    }
+    if p.legacy {
+        let n: u64 = 0u64
+        for g in 0..next.groups.len() {
+            for i in 0..next.groups[g].items.len() {
+                let spot = bo_layout(next.groups[g].items[i])
+                spot.order = n
+                spot.anchor_x = (n % 6u64 * 2u64).to_u16()
+                spot.anchor_y = (n / 6u64 * 2u64).to_u16()
+                let moved = bo_with_layout(next.groups[g].items[i], spot)
+                next.groups[g].items[i] = moved
+                n += 1u64
+            }
+        }
+    }
+    reconcile_adapters(mut next, apps)
+    let settled = next.reconcile({ key => if known.contains(key) { .Some(true) } else { .None } })
+        && next.coalesce_plain_pins()
+    if !settled || !p.valid(next) {
+        p.board = BoardState {}
+        p.damaged = true
+        return false
+    }
+    p.board = next
+    p.ready = true
+    true
+}
+
+/// Structural validity plus the catalog rules: every pinned app is known, and only apps with a
+/// provider may be bound or larger than Medium.
+pub fn Prefs.valid(p: Prefs, b: BoardState) -> bool {
+    if !b.is_valid({ _ => true }) { return false }
+    for a in b.apps() {
+        if !p.known.contains(a.key) { return false }
+        let bound = a.adapter.parts()
+        if p.providers.lookup(a.key) is .Some(kind) {
+            if bound is .Some(parts) {
+                if !pf_kind_allows(kind, parts.0) { return false }
+            }
+        } else {
+            if bound.is_some() { return false }
+            if a.layout.size == TileSize.Wide || a.layout.size == TileSize.Large { return false }
+        }
+    }
+    true
+}
+
+priv fn pf_disk_is(p: Prefs, raw: Vec<u8>) -> bool {
+    match p.disk {
+        .Some(old) => std.bytes.eq(old.view_of(), raw.view_of())
+        .None => false
+    }
+}
+
+/// Write the current settings. Refused while the catalog is not ready, the state is damaged or
+/// invalid, or the file changed since it was last read; the candidate stays in memory for Retry.
+pub fn Prefs.save(mut p: Prefs) -> bool needs { std.sys.Fs } {
+    if !p.ready || p.damaged || !p.valid(p.board) { return false }
+    let .Some(path) = p.path.clone() else { return false }
+    match pf_read(path) {
+        .Data(raw) => if !pf_disk_is(p, raw) { return false }
+        .Missing => if p.disk.is_some() { return false }
+        .Failed => return false
+    }
+    if p.legacy {
+        let .Some(raw) = p.disk.clone() else { return false }
+        let .Some(backup) = pf_sibling(path, "state.v1.bak.json") else { return false }
+        if !pf_exists(backup) && !write_state_file(backup, raw.view_of()) { return false }
+        if !pf_file_is(backup, raw) { return false }
+    }
+    let bytes = std.bytes.of_str(p.encode())
+    if !write_state_file(path, bytes.view_of()) { return false }
+    p.disk = .Some(bytes)
+    p.legacy = false
+    p.initialized = true
+    true
+}
+
+/// Save again after a failure. A damaged state is reloaded first, in case it was repaired.
+pub fn Prefs.retry(mut p: Prefs, apps: [App]) -> bool needs { std.sys.Fs, win32.Ole32 } {
+    if !p.damaged { return p.save() }
+    let fresh = Prefs.load(p.path)
+    if !fresh.initialized || fresh.damaged { return false }
+    let saved = fresh.prepare(apps)
+    p = fresh
+    saved
+}
+
+/// Keep an immutable copy of the file as it is on disk. An existing backup is never replaced;
+/// one with the same content is reused.
+priv fn pf_backup_import(p: Prefs) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(raw) = p.disk.clone() else { return true }
+    let .Some(path) = p.path.clone() else { return false }
+    if !pf_file_is(path, raw) { return false }
+    let now = store_now()
+    for n in 0..1000u64 {
+        let ext = if n == 0u64 { "pre-import.bak.json" } else { "pre-import.$now.$n.bak.json" }
+        let backup = std.path.with_extension(path, ext) catch { _ => return false }
+        if pf_exists(backup) {
+            if pf_file_is(backup, raw) { return true }
+            continue
+        }
+        return write_state_file(backup, raw.view_of())
+    }
+    false
+}
+
+/// Back up, then adopt and save an imported board. Returns the previous board for undo. On any
+/// failure the settings stay as they were.
+pub fn Prefs.save_import(mut p: Prefs, next: BoardState) -> Option<BoardState> needs { std.sys.Fs, std.sys.Clock } {
+    if p.damaged || !p.ready || !p.valid(next) { return .None }
+    if !pf_backup_import(p) { return .None }
+    let old = p.board.clone()
+    p.board = next.clone()
+    if !p.save() {
+        p.board = old
+        return .None
+    }
+    .Some(old)
+}
+
+/// Catalog indices of recently opened apps, without those already shown in a folder.
+pub fn Prefs.recent_ids(p: Prefs, apps: [App]) -> Vec<u64> {
+    let foldered: Set<str> = Set.new()
+    for g in p.board.groups {
+        for item in g.items {
+            if item is .Folder(f) {
+                for a in f.children { let _ = foldered.insert(a.key.clone()) }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for r in p.board.recent {
+        if foldered.contains(r.key) { continue }
+        for i in 0..apps.len() {
+            if apps[i].key == r.key {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn Prefs.opened(mut p: Prefs, key: str) needs { std.sys.Clock } {
+    p.board.opened(key, store_now())
+}
+
+/// How long ago an app was opened. `clock` is in seconds since the Unix epoch.
+pub fn Prefs.age(p: Prefs, key: str, clock: u64) -> Option<str> {
+    for r in p.board.recent {
+        if r.key != key { continue }
+        let minutes = if clock > r.timestamp { (clock - r.timestamp) / 60u64 } else { 0u64 }
+        if minutes == 0u64 { return .Some("Just now") }
+        if minutes < 60u64 { return .Some("$minutes min ago") }
+        if minutes < 1440u64 { return .Some("${minutes / 60u64} h ago") }
+        return .Some("${minutes / 1440u64} d ago")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+priv const PF_TEST_PATH: str = "/ws/state.json"
+
+priv fn pf_test_app(identity: str) -> App {
+    App.new(Entry { aliases: [], kind: 2i32, name: "Sample", path: "", identity: identity.clone() })
+}
+
+priv fn pf_test_put(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/ws")?
+    std.sys.Fs.write(PF_TEST_PATH, std.bytes.of_str(text))?
+}
+
+priv fn pf_test_load() -> Prefs needs { std.sys.Fs } {
+    Prefs.load(.Some(PF_TEST_PATH))
+}
+
+priv fn pf_test_round_trip(b: BoardState) -> bool {
+    let .Some(v) = sval_parse_str(sval_encode(b.to_json())) else { return false }
+    let .Some(back) = BoardState.parse_json(v) else { return false }
+    back == b
+}
+
+// Replace one field of the only group's first item.
+priv fn pf_test_with_item_field(b: BoardState, field: str, value: SVal) -> SVal {
+    let g = b.groups[0].clone()
+    let items: Vec<SVal> = []
+    for i in 0..g.items.len() {
+        let row = g.items[i].to_json()
+        items.push(if i == 0u64 { row.set(field, value) } else { row })
+    }
+    let group: Vec<(str, SVal)> = [
+        ("id", SVal.Str(g.id.clone())),
+        ("label", SVal.Str(g.label.clone())),
+        ("items", SVal.Arr(items)),
+    ]
+    b.to_json().set("groups", SVal.Arr([SVal.Obj(group)]))
+}
+
+test "board JSON round trip covers folders, bindings, groups and recovery" {
+    let (b, ids) = bo_sample(12u64)
+    let f = b.create_folder(ids[0], ids[1]) ?? ""
+    assert b.position(ids[4], 4u16, 4u16, TileSize.Wide)
+    assert b.set_adapter(ids[4], AdapterBinding.Spotify("test"))
+    assert b.set_badge_mode(ids[5], BadgeMode.Hidden)
+    assert b.set_surface(ids[5], TileSurface.Light)
+    assert b.toggle_live(ids[6]) == .Some(true)
+    let g = b.new_group(ids[7], 1u64) ?? ""
+    assert b.rename_group(g, "Media")
+    b.dark = true
+    b.show_phone = false
+    b.app_view = AppView.List
+    b.bottom_folders[2] = false
+    b.opened(bo_key(4u64), 53u64)
+    assert pf_test_round_trip(b)
+    let gone = bo_key(1u64)
+    assert b.reconcile({ k => if k == gone { .None } else { .Some(true) } })
+    assert b.recovery.len() == 1u64
+    assert pf_test_round_trip(b)
+    let colors = folder_colors()
+    for c in colors {
+        assert b.set_folder_color(f, c)
+        assert pf_test_round_trip(b)
+    }
+}
+
+test "legacy flat items load as one unnamed group" {
+    let (b, _ids) = bo_sample(3u64)
+    let items: Vec<SVal> = []
+    for item in b.groups[0].items { items.push(item.to_json()) }
+    let flat = b.to_json().without("groups").set("items", SVal.Arr(items))
+    assert (BoardState.parse_json(flat) ?? BoardState {}) == b
+    // Both forms at once are ambiguous.
+    let empty: Vec<SVal> = []
+    assert BoardState.parse_json(b.to_json().set("items", SVal.Arr(empty))).is_none()
+    assert BoardState.parse_json(b.to_json().set("extra", SVal.Null)).is_none()
+    assert BoardState.parse_json(b.to_json().without("recovery")).is_none()
+}
+
+test "malformed items refuse the whole board" {
+    let (b, ids) = bo_sample(4u64)
+    let f = b.create_folder(ids[0], ids[1]) ?? ""
+    assert bo_layout(b.groups[0].items[0]).instance_id == f
+    let far: Vec<SVal> = [SVal.Int(11i64), SVal.Int(1i64)]
+    let low: Vec<SVal> = [SVal.Int(0i64), SVal.Int(65535i64)]
+    let short: Vec<SVal> = [SVal.Int(0i64)]
+    assert BoardState.parse_json(pf_test_with_item_field(b, "color", SVal.Null)).is_some()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "color", SVal.Str("Unknown"))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "size", SVal.Str("Tiny"))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "anchor", SVal.Arr(far))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "anchor", SVal.Arr(low))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "anchor", SVal.Arr(short))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "order", SVal.Int(99i64))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "instance_id", SVal.Str(ids[2].clone()))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "last_focused_child", SVal.Str("missing"))).is_none()
+    assert BoardState.parse_json(pf_test_with_item_field(b, "extra", SVal.Null)).is_none()
+}
+
+test "a complete state file round trips every setting" {
+    let p = Prefs.new(.None)
+    p.tile_style = TileStyle.Accent
+    p.tile_accent = .Some(0x136197u32)
+    p.tile_image = .Some("C:\\Pictures\\tile \"one\".png")
+    p.window_cols = .Some(8u16)
+    p.window_height = .Some(613.5)
+    p.taskbar.size = TaskbarSize.Compact
+    p.taskbar.touch_keyboard = InputAccessoryMode.Never
+    p.taskbar.clock.show_seconds = true
+    p.taskbar.tray_promoted.push("one")
+    let q = Prefs.new(.None)
+    let bytes = std.bytes.of_str(p.encode())
+    assert q.decode(bytes).is_some()
+    assert q.tile_style == TileStyle.Accent
+    assert q.tile_accent == .Some(0x136197u32)
+    assert q.tile_image == .Some("C:\\Pictures\\tile \"one\".png")
+    assert q.window_cols == .Some(8u16)
+    assert (q.window_height ?? 0.0) == 613.5
+    assert q.taskbar == p.taskbar
+    assert q.board == p.board
+    assert q.initialized
+}
+
+test "a partial file keeps defaults and tolerates null window sizes" {
+    let text = r#"{"version":2,"columns":12,"groups":[],"recovery":[],"recent":[],"dark":true,
+        "window_cols":null,"window_height":null,"tile_accent":null}"#
+    let p = Prefs.new(.None)
+    assert p.decode(std.bytes.of_str(text)).is_some()
+    assert p.board.dark
+    assert p.board.show_phone
+    assert p.board.app_view == AppView.Grid
+    assert p.tile_style == TileStyle.IconColor
+    assert p.taskbar == TaskbarPrefs.new()
+    let (w, h) = p.window_size()
+    assert w == 1044.0
+    assert h == 760.0
+    let q = Prefs.new(.None)
+    let accent = text.replace("\"tile_accent\":null", "\"tile_accent\":16777216")
+    assert q.decode(std.bytes.of_str(accent)).is_none()
+}
+
+test "a damaged file is never seeded over or replaced" {
+    provide { std.sys.MemFs, win32.Ole32 } {
+        let apps: Vec<App> = [pf_test_app("Edge")]
+        for bad in ["{", "[]", r#"{"version":1,"pins":["bad"]}"#, r#"{"version":2,"columns":8,"items":[]}"#, r#"{"version":3}"#] {
+            pf_test_put(bad)?
+            let p = pf_test_load()
+            assert p.damaged
+            assert !p.prepare(apps.view_of())
+            assert p.board.groups.is_empty()
+            assert !p.save()
+            assert !p.retry(apps.view_of())
+            assert std.sys.Fs.read_text(PF_TEST_PATH)? == bad
+        }
+    }
+}
+
+test "a first run seeds found apps and saves" {
+    provide { std.sys.MemFs, win32.Ole32 } {
+        std.sys.Fs.make_dir_all("/ws")?
+        let apps: Vec<App> = [pf_test_app("Edge"), pf_test_app("MSTeams_x!Edge")]
+        let p = pf_test_load()
+        assert !p.damaged
+        assert !p.save()
+        assert p.prepare(apps.view_of())
+        assert p.keys().len() == 1u64
+        assert p.board.is_pinned(apps[0].key)
+        assert p.same_pins_on_disk()
+        p.board.show_phone = false
+        p.window_cols = .Some(8u16)
+        assert p.save()
+        let q = pf_test_load()
+        assert !q.board.show_phone
+        assert q.window_size().0 == 890.0 + 116.0
+    }
+}
+
+test "version 1 migrates with an exact backup and recovers missing apps" {
+    provide { std.sys.MemFs, win32.Ole32 } {
+        let apps: Vec<App> = [pf_test_app("first"), pf_test_app("second")]
+        let absent = pf_test_app("absent")
+        let text = "{\"version\":1,\"pins\":[\"${apps[0].key}\",\"${absent.key}\",\"${apps[1].key}\"],\"recent\":[[\"${apps[0].key}\",123]],\"dark\":true}"
+        pf_test_put(text)?
+        let p = pf_test_load()
+        assert !p.damaged
+        assert p.prepare(apps.view_of())
+        assert p.board.dark
+        assert p.board.recent[0].timestamp == 123u64
+        assert p.board.recovery.len() == 1u64
+        assert p.keys().len() == 2u64
+        let backup = pf_sibling(PF_TEST_PATH, "state.v1.bak.json") ?? ""
+        assert std.sys.Fs.read_text(backup)? == text
+        let q = pf_test_load()
+        apps.push(absent)
+        assert q.prepare(apps.view_of())
+        assert q.board.recovery.is_empty()
+        assert q.keys().len() == 3u64
+        assert std.sys.Fs.read_text(backup)? == text
+    }
+}
+
+test "a file changed by someone else is not overwritten" {
+    provide { std.sys.MemFs, win32.Ole32 } {
+        std.sys.Fs.make_dir_all("/ws")?
+        let apps: Vec<App> = [pf_test_app("Edge")]
+        let p = pf_test_load()
+        assert p.prepare(apps.view_of())
+        let original = std.sys.Fs.read_text(PF_TEST_PATH)?
+        pf_test_put("damaged")?
+        p.board.dark = true
+        assert !p.save()
+        assert std.sys.Fs.read_text(PF_TEST_PATH)? == "damaged"
+        pf_test_put(original)?
+        assert p.retry(apps.view_of())
+        assert pf_test_load().board.dark
+    }
+}
+
+test "an app without artwork waits in recovery" {
+    provide { std.sys.MemFs, win32.Ole32 } {
+        std.sys.Fs.make_dir_all("/ws")?
+        let apps: Vec<App> = [pf_test_app("Edge")]
+        apps[0].art_missing = true
+        let p = pf_test_load()
+        assert p.prepare(apps.view_of())
+        assert p.board.groups.is_empty()
+        assert p.board.recovery.len() == 1u64
+        apps[0].art_missing = false
+        let q = pf_test_load()
+        assert q.prepare(apps.view_of())
+        assert q.board.is_pinned(apps[0].key)
+        assert q.board.recovery.is_empty()
+    }
+}
+
+test "import backups are immutable and conflicts do not commit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, win32.Ole32 } {
+        let first = sval_encode(BoardState {}.to_json())
+        pf_test_put(first)?
+        let apps: Vec<App> = [pf_test_app("one"), pf_test_app("two")]
+        let p = pf_test_load()
+        assert p.prepare_catalog(apps.view_of(), false)
+        let next = p.board.clone()
+        assert next.pin_key(apps[0].key).is_some()
+        assert p.save_import(next).is_some()
+        assert next.pin_key(apps[1].key).is_some()
+        assert p.save_import(next).is_some()
+        let backup = std.path.with_extension(PF_TEST_PATH, "pre-import.bak.json")?
+        assert std.sys.Fs.read_text(backup)? == first
+        assert std.sys.Fs.list("/ws")?.len() == 3u64
+        pf_test_put("conflict")?
+        assert p.save_import(BoardState {}).is_none()
+        assert p.board == next
+        assert std.sys.Fs.read_text(PF_TEST_PATH)? == "conflict"
+    }
+}
+
+test "providers follow the catalog identity" {
+    let spotify = Entry { aliases: [], kind: 2i32, name: "Music", path: AUMID_SPOTIFY, identity: AUMID_SPOTIFY }
+    assert catalog_provider(spotify) == .Some("Spotify")
+    assert provider_supports(spotify, "Spotify")
+    let outlook = Entry { aliases: [], kind: 0i32, name: "Outlook", path: r"C:\Outlook.lnk", identity: "C:\\Office\\OUTLOOK.EXE\n" }
+    assert catalog_provider(outlook) == .Some("Outlook")
+    assert provider_supports(outlook, "Mail")
+    assert provider_supports(outlook, "Calendar")
+    assert !provider_supports(outlook, "Outlook")
+    // A display name proves nothing.
+    let fake = Entry { aliases: [], kind: 0i32, name: "Spotify", path: r"C:\Spotify.lnk", identity: "C:\\Fake\\fake.exe\n" }
+    assert catalog_provider(fake).is_none()
+}
+
+test "reconcile_adapters binds, clears and shrinks" {
+    provide { win32.Ole32 } {
+        let entry = Entry { aliases: [], kind: 2i32, name: "Music", path: AUMID_SPOTIFY, identity: AUMID_SPOTIFY }
+        let apps: Vec<App> = [App.new(entry), pf_test_app("plain")]
+        let b = BoardState {}
+        let live = b.pin_key(apps[0].key) ?? ""
+        let plain = b.pin_key(apps[1].key) ?? ""
+        assert b.set_adapter(plain, AdapterBinding.Weather("stale"))
+        assert b.position(plain, 2u16, 0u16, TileSize.Wide)
+        reconcile_adapters(mut b, apps.view_of())
+        let bound = (b.app(live) ?? AppTile.plain("", 0u64)).adapter.parts()
+        assert bound is .Some(_)
+        if bound is .Some(p) {
+            assert p.0 == "Spotify"
+            assert p.1.starts_with("auto-")
+        }
+        let cleared = b.app(plain) ?? AppTile.plain("", 0u64)
+        assert cleared.adapter == AdapterBinding.None
+        assert cleared.layout.size == TileSize.Medium
+        // Disabled live tiles stay unbound.
+        let off = BoardState {}
+        let id = off.pin_key(apps[0].key) ?? ""
+        assert off.toggle_live(id) == .Some(true)
+        reconcile_adapters(mut off, apps.view_of())
+        assert (off.app(id) ?? AppTile.plain("", 0u64)).adapter == AdapterBinding.None
+    }
+}
+
+test "recent apps skip folder members and report their age" {
+    let p = Prefs.new(.None)
+    let apps: Vec<App> = [pf_test_app("one"), pf_test_app("two"), pf_test_app("three")]
+    let a = p.board.pin_key(apps[0].key) ?? ""
+    let b = p.board.pin_key(apps[1].key) ?? ""
+    p.board.opened(apps[0].key, 1000u64)
+    p.board.opened(apps[2].key, 2000u64)
+    assert p.recent_ids(apps.view_of()) == [2u64, 0u64]
+    assert p.board.create_folder(a, b).is_some()
+    assert p.recent_ids(apps.view_of()) == [2u64]
+    assert p.age(apps[0].key, 1030u64) == .Some("Just now")
+    assert p.age(apps[0].key, 1000u64 + 300u64) == .Some("5 min ago")
+    assert p.age(apps[0].key, 1000u64 + 7200u64) == .Some("2 h ago")
+    assert p.age(apps[0].key, 1000u64 + 172800u64) == .Some("2 d ago")
+    assert p.age(apps[1].key, 5000u64).is_none()
+}
+
+test "the state path follows LOCALAPPDATA and migrates the old profile once" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert state_path().is_none()
+        std.sys.Env.Test.set("LOCALAPPDATA", "/local")
+        let old = std.path.join("/local", "FluentMetro")
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.write(std.path.join(old, "state.json"), std.bytes.of_str("old"))?
+        let path = state_path() ?? ""
+        assert path == std.path.join(std.path.join("/local", "WindowSill"), "state.json")
+        assert std.sys.Fs.read_text(path)? == "old"
+        std.sys.Fs.write(path, std.bytes.of_str("new"))?
+        assert state_path() == .Some(path.clone())
+        assert std.sys.Fs.read_text(path)? == "new"
+    }
+}

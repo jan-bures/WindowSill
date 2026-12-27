@@ -1,0 +1,84 @@
+namespace windowsill
+
+// Windows 11 Taskbar strip with Start button, live running window pills,
+// AI Usage canvas ring gauges (`ui.canvas.Ctx`), battery/system status, and clock.
+
+pub fn draw_taskbar_window(s: AppState, mut v: ui.View<Msg>) {
+    let pal = palette(s.board.dark, s.accent_rgb)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let start_st = v.style(ui.Style {
+        bg: .Some(if s.start_visible { pal.accent } else { pal.card }),
+        hover_bg: .Some(pal.card_hover),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        color: .Some(if s.start_visible { pal.accent_fg } else { pal.fg }),
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt),
+        hover_bg: .Some(pal.card_hover),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(pal.fg),
+    })
+    let active_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        border: .Some(pal.accent),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        color: .Some(pal.fg),
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(pal.fg),
+    })
+
+    v.row("taskbar-strip", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
+        // Left/Center: Start + live top-level desktop windows
+        v.row("tb-left", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.button_styled("tb-start", "Start", start_st, Msg.ToggleStart)
+            let cap = std.num.min(s.live_windows.len(), 12u64)
+            for i in 0..cap {
+                let w = s.live_windows[i]
+                // 20 is a byte budget: back up to a character boundary before slicing.
+                let cut = w.title.floor_char_boundary(20u64)
+                let label = if w.title.len() > 22u64 { "${w.title[0..cut]}…" } else { w.title.clone() }
+                v.button_styled(
+                    "tb-win-$i",
+                    label,
+                    if w.active { active_st } else { item_st },
+                    Msg.FocusWindow(w.hwnd),
+                )
+            }
+        }
+        // Right: AI Usage ring gauge + Battery + Quick Settings + Clock
+        v.row("tb-right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.canvas_static(
+                "ai-gauge",
+                ui.Size { w: 22.0, h: 22.0 },
+                { mut c =>
+                    let track = ui.canvas.StrokeStyle.plain(pal.border)
+                    let fill = ui.canvas.StrokeStyle.plain(pal.accent)
+                    let center = ui.canvas.Pt.new(11.0, 11.0)
+                    c.ring(center, 8.0, 0.0, 6.283185, 1.0, track)
+                    c.ring(center, 8.0, -1.570796, 2.2, 1.0, fill)
+                },
+            )
+            if s.battery.present {
+                let b_txt = if s.battery.charging { "⚡ ${s.battery.percent}%" } else { "${s.battery.percent}%" }
+                v.button_styled("tb-bat", b_txt, pill_st, Msg.OpenSettingsUri("ms-settings:powersleep"))
+            }
+            v.button_styled("tb-qs", "Quick", pill_st, Msg.OpenSettingsUri("ms-actioncenter:controlcenter/"))
+            v.button_styled("tb-clock", s.clock_label, pill_st, Msg.OpenSettingsUri("ms-settings:dateandtime"))
+        }
+    }
+}

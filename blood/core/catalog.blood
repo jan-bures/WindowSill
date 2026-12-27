@@ -1,0 +1,641 @@
+namespace core
+
+/// Raw catalog entry discovered from User Start Menu (kind 0), Common Start Menu (kind 1),
+/// or AppsFolder UWP/MSIX packages (kind 2).
+@derive(Eq)
+pub struct Entry {
+    pub aliases: Vec<str> = []
+    pub kind: i32 = 0i32
+    pub name: str = ""
+    pub path: str = ""
+    pub identity: str = ""
+}
+
+/// Straight RGBA icon pixels with dimensions.
+pub struct Bitmap {
+    pub advertised: bool = false
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub rgba: Vec<u8> = []
+}
+
+/// Cached RGBA icon source (variants generated lazily by UI texture cache).
+pub struct Icon {
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub rgba: Vec<u8> = []
+}
+
+/// FNV-1a 64-bit stable persistence key for an Entry (`target.to_lowercase() + "\0" + args`).
+@overflow(wrap)
+pub fn Entry.key(e: Entry) -> str {
+    let split = e.identity.find("\n") catch { NotFound => e.identity.len() }
+    let target = lower_unicode(e.identity[0..split])
+    let args = if split < e.identity.len() { e.identity[split + 1..e.identity.len()] } else { "" }
+    let hash: u64 = 0xcbf29ce484222325u64
+    for i in 0..target.len() {
+        hash = (hash ^ target.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    hash = (hash ^ 0u64) * 0x100000001b3u64
+    for i in 0..args.len() {
+        hash = (hash ^ args.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    hex_u64(hash)
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for shift_ix in 0..16u64 {
+        let shift = (15u64 - shift_ix) * 4u64
+        let nib = ((v >> shift) & 0xFu64).to_u8()
+        out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+/// Lowercase ASCII and common Latin-extended characters used in Windows app names.
+pub fn lower_unicode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for ch in s.chars() {
+        let cp = ch.to_u64().to_u32()
+        push_utf8_cp(mut out, lower_cp(cp))
+    }
+    out.to_str() ?? ""
+}
+
+/// Lowercase one code point: ASCII, Latin-1, Latin Extended-A and the paired letters of Extended-B.
+priv fn lower_cp(cp: u32) -> u32 {
+    if (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0xC0u32 && cp <= 0xDEu32 && cp != 0xD7u32) {
+        return cp + 32u32
+    }
+    if cp < 0x100u32 { return cp }
+    if cp == 0x130u32 { return 0x69u32 }
+    if cp == 0x178u32 { return 0xFFu32 }
+    // Upper and lower case alternate, but which of the two is even changes between the blocks.
+    let even = (cp & 1u32) == 0u32
+    let upper_even = (cp <= 0x137u32)
+        || (cp >= 0x14Au32 && cp <= 0x177u32)
+        || (cp >= 0x1A0u32 && cp <= 0x1A5u32)
+        || (cp >= 0x1DEu32 && cp <= 0x1EFu32)
+        || (cp >= 0x1F8u32 && cp <= 0x21Fu32)
+        || (cp >= 0x222u32 && cp <= 0x233u32)
+        || (cp >= 0x246u32 && cp <= 0x24Fu32)
+    let upper_odd = (cp >= 0x139u32 && cp <= 0x148u32)
+        || (cp >= 0x179u32 && cp <= 0x17Eu32)
+        || cp == 0x1AFu32
+        || (cp >= 0x1CDu32 && cp <= 0x1DCu32)
+    if (upper_even && even) || (upper_odd && !even) { cp + 1u32 } else { cp }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub const CATEGORIES: [str; 7] = [
+    "Productivity",
+    "Development",
+    "Creativity",
+    "Games",
+    "Social & Media",
+    "Utilities",
+    "System & Other",
+]
+
+pub const LETTERS: str = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ…"
+
+pub struct App {
+    pub source: Entry
+    pub aumid: Option<str> = .None
+    pub key: str = ""
+    pub folded: str = ""
+    pub alias_folded: Vec<str> = []
+    pub category: u64 = 6u64
+    pub icon: Option<Icon> = .None
+    pub color: u32 = 0x136197u32
+    pub art_missing: bool = false
+}
+
+priv fn alias_stem(path: str) -> Option<str> {
+    let last_sep = rfind_sep(path)
+    let leaf = if last_sep < path.len() { path[last_sep + 1..path.len()].trim() } else { path.trim() }
+    if leaf.is_empty() {
+        return .None
+    }
+    let dot = rfind_byte(leaf, '.')
+    let stem = if dot < leaf.len() {
+        let ext = ascii_lower_str(leaf[dot + 1..leaf.len()])
+        if ext == "lnk" || ext == "url" {
+            leaf[0..dot].trim()
+        } else {
+            leaf
+        }
+    } else {
+        leaf
+    }
+    if stem.is_empty() {
+        .None
+    } else {
+        .Some(lower_unicode(stem))
+    }
+}
+
+priv fn rfind_sep(s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break n }
+        let b = s.byte(i - 1)
+        if b == '\\' || b == '/' { break i - 1 }
+        continue(i - 1)
+    }
+}
+
+priv fn rfind_byte(s: str, target: u8) -> u64 {
+    let n = s.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break n }
+        if s.byte(i - 1) == target { break i - 1 }
+        continue(i - 1)
+    }
+}
+
+pub fn App.new(move source: Entry) -> App {
+    let aumid: Option<str> = if source.kind == 2i32 && !source.identity.is_empty() {
+        .Some(source.identity.clone())
+    } else {
+        .None
+    }
+    let key = source.key()
+    let folded = lower_unicode(source.name)
+    let alias_folded: Vec<str> = []
+    for alias in source.aliases {
+        if alias_stem(alias) is .Some(name) {
+            if name != folded && !alias_folded.contains(name) {
+                alias_folded.push(name)
+            }
+        }
+    }
+    let category = classify_entry(source)
+    let palette: [u32; 6] = [0x136197u32, 0x236859u32, 0x604383u32, 0x82436bu32, 0x3e567du32, 0x8c4a29u32]
+    let slot = if key.len() > 1u64 { key.byte(1).to_u64() % 6u64 } else { 0u64 }
+    App {
+        source,
+        aumid,
+        key,
+        folded,
+        alias_folded,
+        category,
+        icon: .None,
+        color: palette[slot],
+        art_missing: false,
+    }
+}
+
+priv fn has_any(text: str, words: [str]) -> bool {
+    for w in words {
+        if text.contains(w) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn classify_bucket(text: str) -> Option<u64> {
+    if has_any(text, ["windows tools", "control panel", "settings", "windows security", "device manager", "task manager", "windows update", "system information", "management console"]) {
+        .Some(6u64)
+    } else if has_any(text, ["acrobat", "pdf reader", "sticky notes", "google drive", "obsidian", "thunderbird", "dropbox"]) {
+        .Some(0u64)
+    } else if has_any(text, ["password", "bitwarden", "keepass", "winzip", "remote desktop", "vpn", "disk cleanup", "file manager"]) {
+        .Some(5u64)
+    } else if has_any(text, ["steam", "epic games", "solitaire", "chess", "game pass", "games\\", "epicgames", "battlenet", "battle.net", "xbox", "uplay", "ubisoft", "\\games\\", "gog", "minecraft", "riot games", "itch:", "ea:"]) {
+        .Some(3u64)
+    } else if has_any(text, ["t3 code", "codex", "cursor", "android studio", "intellij", "pycharm", "notepad++", "git extensions", "postman", "visual studio", "visualstudio", "vscode", "jetbrains", "github", "git bash", "git gui", "docker", "python", "rustup", "node.js", "unity", "unreal", "terminal", "powershell", "developer", "sublime", "rider", "toolchain", "code.exe"]) {
+        .Some(1u64)
+    } else if has_any(text, ["clipchamp", "illustrator", "after effects", "premiere pro", "adobe", "figma", "designer", "photo", "paint", "blender", "affinity", "camera", "davinci", "gimp", "inkscape", "audacity", "krita", "autodesk", "obs studio"]) {
+        .Some(2u64)
+    } else if has_any(text, ["twitch", "sound recorder", "podcast", "teams", "whatsapp", "discord", "skype", "signal", "messenger", "spotify", "music", "video", "vlc", "media", "netflix", "telegram", "zoom", "slack", "youtube", "phone link", "yourphone", "contacts"]) {
+        .Some(4u64)
+    } else if has_any(text, ["office", "word", "excel", "powerpoint", "outlook", "onenote", "notion", "todo", "to do", "calendar", "mail", "workspace", "notebook", "libreoffice", "edge", "firefox", "chrome", "brave", "acrobat", "onedrive"]) {
+        .Some(0u64)
+    } else if has_any(text, ["security", "calculator", "notepad", "snip", "archive", "7-zip", "winrar", "utility", "utilities", "powertoys", "print", "storage", "backup", "files", "clock", "explorer"]) {
+        .Some(5u64)
+    } else {
+        .None
+    }
+}
+
+priv fn classify_entry(source: Entry) -> u64 {
+    let name = lower_unicode(source.name)
+    if classify_bucket(name) is .Some(b) {
+        return b
+    }
+    let split = source.identity.find("\n") catch { NotFound => source.identity.len() }
+    let id_line = source.identity[0..split]
+    let leaf_pos = rfind_sep(id_line)
+    let target = if leaf_pos < id_line.len() { id_line[leaf_pos + 1..id_line.len()] } else { id_line }
+    let prog_pat = "\\Programs\\"
+    let rel = if (source.path.find(prog_pat) catch { NotFound => source.path.len() }) < source.path.len() {
+        let p = source.path.find(prog_pat) catch { NotFound => 0u64 }
+        source.path[p + prog_pat.len()..source.path.len()]
+    } else {
+        source.path
+    }
+    let combined = lower_unicode("\\$rel $target")
+    classify_bucket(combined) ?? 6u64
+}
+
+pub fn App.set_icon(mut a: App, move bmp: Bitmap) {
+    let bins = Vec.filled(64u64 * 4u64, 0u64)
+    let px_count = bmp.rgba.len() / 4u64
+    for i in 0..px_count {
+        let base = i * 4u64
+        let alpha = bmp.rgba[base + 3]
+        if alpha <= 160u8 { continue }
+        let r = bmp.rgba[base]
+        let g = bmp.rgba[base + 1]
+        let b = bmp.rgba[base + 2]
+        let hi = std.num.max(r, std.num.max(g, b))
+        let lo = std.num.min(r, std.num.min(g, b))
+        if hi - lo < 35u8 { continue }
+        let slot = ((r >> 6).to_u64() * 16u64 + (g >> 6).to_u64() * 4u64 + (b >> 6).to_u64()) * 4u64
+        bins[slot] += r.to_u64()
+        bins[slot + 1] += g.to_u64()
+        bins[slot + 2] += b.to_u64()
+        bins[slot + 3] += 1u64
+    }
+    let best_slot: u64 = 64u64
+    let best_cnt: u64 = 3u64
+    for s in 0..64u64 {
+        let c = bins[s * 4u64 + 3u64]
+        if c > best_cnt {
+            best_cnt = c
+            best_slot = s
+        }
+    }
+    if best_slot < 64u64 {
+        let base = best_slot * 4u64
+        let r_sum = bins[base]
+        let g_sum = bins[base + 1]
+        let b_sum = bins[base + 2]
+        let max_sum = std.num.max(r_sum, std.num.max(g_sum, b_sum)).to_f64()
+        if max_sum > 0.0 {
+            let r = (21.0 + r_sum.to_f64() / max_sum * 140.0).to_u8()
+            let g = (21.0 + g_sum.to_f64() / max_sum * 140.0).to_u8()
+            let b = (21.0 + b_sum.to_f64() / max_sum * 140.0).to_u8()
+            loop (rr: u8 = r, gg: u8 = g, bb: u8 = b) {
+                if luminance(rr, gg, bb) <= 0.178 {
+                    a.color = (rr.to_u32() << 16) | (gg.to_u32() << 8) | bb.to_u32()
+                    break
+                }
+                continue(
+                    (rr.to_f64() * 0.94).to_u8(),
+                    (gg.to_f64() * 0.94).to_u8(),
+                    (bb.to_f64() * 0.94).to_u8(),
+                )
+            }
+        }
+    }
+    a.icon = .Some(Icon { w: bmp.w, h: bmp.h, rgba: bmp.rgba })
+    a.art_missing = false
+}
+
+priv fn srgb_lin(v: u8) -> f64 {
+    let x = v.to_f64() / 255.0
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        std.f64.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn luminance(r: u8, g: u8, b: u8) -> f64 {
+    srgb_lin(r) * 0.2126 + srgb_lin(g) * 0.7152 + srgb_lin(b) * 0.0722
+}
+
+@derive(Copy, Eq, Ord)
+pub struct MatchScore {
+    pub tier: u8
+    pub sub: u64
+}
+
+priv fn is_alnum_cp(cp: u32) -> bool {
+    let d0: u32 = '0'
+    let d9: u32 = '9'
+    let la: u32 = 'a'
+    let lz: u32 = 'z'
+    let ua: u32 = 'A'
+    let uz: u32 = 'Z'
+    (cp >= d0 && cp <= d9) || (cp >= la && cp <= lz) || (cp >= ua && cp <= uz) || cp >= 0xC0u32
+}
+
+priv fn split_alnum_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for ch in s.chars() {
+        let cp = ch.to_u64().to_u32()
+        if is_alnum_cp(cp) {
+            push_utf8_cp(mut cur, cp)
+        } else if !cur.is_empty() {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let sp: u32 = ' '
+    let tb: u32 = '\t'
+    let nl: u32 = '\n'
+    let cr: u32 = '\r'
+    for ch in s.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp == sp || cp == tb || cp == nl || cp == cr {
+            if !cur.is_empty() {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            push_utf8_cp(mut cur, cp)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn ends_with_non_alnum(s: str) -> bool {
+    let last: u32 = 0u32
+    let any = false
+    for ch in s.chars() {
+        last = ch.to_u64().to_u32()
+        any = true
+    }
+    any && !is_alnum_cp(last)
+}
+
+pub fn score_name(name: str, needle: str) -> Option<MatchScore> {
+    if name == needle {
+        return .Some(MatchScore { tier: 0u8, sub: 0u64 })
+    }
+    if name.starts_with(needle) {
+        return .Some(MatchScore { tier: 1u8, sub: name.len() })
+    }
+    let at = name.find(needle) catch { NotFound => name.len() + 1u64 }
+    if at <= name.len() {
+        let tier: u8 = if ends_with_non_alnum(name[0..at]) { 2u8 } else { 3u8 }
+        return .Some(MatchScore { tier, sub: at })
+    }
+    let tokens = split_ws(needle)
+    if tokens.len() > 1u64 {
+        let words = split_alnum_words(name)
+        let all_ok = true
+        for tok in tokens {
+            let hit = false
+            for w in words {
+                if w.starts_with(tok) {
+                    hit = true
+                    break
+                }
+            }
+            if !hit {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok {
+            return .Some(MatchScore { tier: 2u8, sub: 40u64 + name.len() })
+        }
+    }
+    // Initials match
+    let words = split_alnum_words(name)
+    let initials_buf = std.bytes.Bytes.new()
+    for w in words {
+        for ch in w.chars() {
+            push_utf8_cp(mut initials_buf, ch.to_u64().to_u32())
+            break
+        }
+    }
+    let initials = initials_buf.to_str() ?? ""
+    if initials.starts_with(needle) {
+        return .Some(MatchScore { tier: 4u8, sub: name.len() })
+    }
+    // Fuzzy subsequence match per whitespace token
+    let cost: u64 = 0u64
+    let name_cps: Vec<u32> = []
+    for ch in name.chars() { name_cps.push(ch.to_u64().to_u32()) }
+    for part in tokens {
+        let pos: u64 = 0u64
+        for target_ch in part.chars() {
+            let target_cp = target_ch.to_u64().to_u32()
+            let found = false
+            let skipped: u64 = 0u64
+            loop (idx: u64 = pos) {
+                if idx >= name_cps.len() { break }
+                if name_cps[idx] == target_cp {
+                    found = true
+                    pos = idx + 1u64
+                    break
+                }
+                skipped += 1u64
+                continue(idx + 1u64)
+            }
+            if !found {
+                return .None
+            }
+            cost += skipped
+        }
+    }
+    .Some(MatchScore { tier: 5u8, sub: cost })
+}
+
+priv fn exe_stem_score(identity: str, needle: str) -> Option<MatchScore> {
+    if needle.contains(" ") || needle.contains("\t") {
+        return .None
+    }
+    let nl = identity.find("\n") catch { NotFound => identity.len() }
+    let target = identity[0..nl].trim()
+    let trimmed = if target.starts_with("\"") && target.ends_with("\"") && target.len() >= 2u64 {
+        target[1..target.len() - 1].clone()
+    } else {
+        target.clone()
+    }
+    let sep = rfind_sep(trimmed)
+    let leaf = if sep < trimmed.len() { trimmed[sep + 1..trimmed.len()].clone() } else { trimmed.clone() }
+    if leaf.is_empty() || leaf.contains("!") {
+        return .None
+    }
+    let low = ascii_lower_str(leaf)
+    let stem = if low.ends_with(".exe") && low.len() > 4u64 {
+        low[0..low.len() - 4].clone()
+    } else {
+        low.clone()
+    }
+    if stem == needle || low == needle {
+        return .Some(MatchScore { tier: 0u8, sub: 1u64 })
+    }
+    if needle.len() >= 2u64 && (stem.starts_with(needle) || low.starts_with(needle)) {
+        return .Some(MatchScore { tier: 1u8, sub: 50u64 + stem.len() })
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct ScoredApp {
+    pub index: u64
+    pub score: MatchScore
+}
+
+priv fn min_score(a: Option<MatchScore>, b: MatchScore) -> Option<MatchScore> {
+    match a {
+        .Some(old) => if b < old { .Some(b) } else { .Some(old) }
+        .None => .Some(b)
+    }
+}
+
+pub fn ranked_scored(apps: [App], q: str) -> Vec<ScoredApp> {
+    let needle = lower_unicode(q.trim())
+    if needle.is_empty() {
+        return []
+    }
+    let scored: Vec<ScoredApp> = []
+    for i in 0..apps.len() {
+        let best = score_name(apps[i].folded, needle)
+        for alias in apps[i].alias_folded {
+            if score_name(alias, needle) is .Some(s) {
+                let adj = MatchScore {
+                    tier: s.tier,
+                    sub: if s.sub < std.u64.MAX { s.sub + 1u64 } else { s.sub },
+                }
+                best = min_score(best, adj)
+            }
+        }
+        if exe_stem_score(apps[i].source.identity, needle) is .Some(es) {
+            best = min_score(best, es)
+        }
+        if best is .Some(sc) {
+            scored.push(ScoredApp { index: i, score: sc })
+        }
+    }
+    scored.sort_by { (a: ScoredApp, b: ScoredApp) -> Ordering =>
+        let c = a.score.cmp(b.score)
+        if c == Ordering.Equal { a.index.cmp(b.index) } else { c }
+    }
+    scored
+}
+
+pub fn ranked(apps: [App], q: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for hit in ranked_scored(apps, q) {
+        out.push(hit.index)
+    }
+    out
+}
+
+pub fn is_teams(identity: str) -> bool {
+    let nl = identity.find("\n") catch { NotFound => identity.len() }
+    let raw = identity[0..nl].trim()
+    let unquoted = if raw.starts_with("\"") && raw.ends_with("\"") && raw.len() >= 2u64 {
+        raw[1..raw.len() - 1].clone()
+    } else {
+        raw.clone()
+    }
+    let target = ascii_lower_str(unquoted)
+    let args = if nl < identity.len() { ascii_lower_str(identity[nl + 1..identity.len()]) } else { "" }
+    let sep = rfind_sep(target)
+    let leaf = if sep < target.len() { target[sep + 1..target.len()].clone() } else { target.clone() }
+    if leaf == "update.exe" && target.ends_with("\\microsoft\\teams\\update.exe") && args.contains("teams.exe") {
+        return true
+    }
+    let bang = leaf.find("!") catch { NotFound => leaf.len() }
+    if bang < leaf.len() {
+        let pkg = leaf[0..bang]
+        let under = pkg.find("_") catch { NotFound => pkg.len() }
+        let fam = pkg[0..under]
+        let app_id = leaf[bang + 1..leaf.len()]
+        return is_teams_token(fam) || is_teams_token(app_id)
+    }
+    is_teams_token(leaf)
+}
+
+priv fn is_teams_token(s: str) -> bool {
+    let stem = if s.ends_with(".exe") && s.len() > 4u64 { s[0..s.len() - 4].clone() } else { s.clone() }
+    stem == "msteams" || stem == "ms-teams" || stem == "microsoftteams" || stem == "teams" || stem == "microsoft.teams"
+}
+
+test "lowercasing covers Czech and Latin Extended letters" {
+    assert lower_unicode("ŽŠČŘĚŮÁ") == "žščřěůá"
+    assert lower_unicode("ĎŤŇÉÍÓÚÝ") == "ďťňéíóúý"
+    assert lower_unicode("ĹĽŁŃŹŻŸ") == "ĺľłńźżÿ"
+    assert lower_unicode("ƠƯǍǞȘȚ") == "ơưǎǟșț"
+    // Letters that are already lowercase, and signs without case, stay as they are.
+    assert lower_unicode("žščřěůáďťňĺľłńźż") == "žščřěůáďťňĺľłńźż"
+    assert lower_unicode("×÷ßĸŉſ 7-Zip") == "×÷ßĸŉſ 7-zip"
+}
+
+test "entry key folds non-ASCII targets but keeps arguments" {
+    let upper = Entry { identity: "C:\\Hry\\ŽÁBA Řidič.exe\n--Úvod" }
+    let lower = Entry { identity: "c:\\hry\\žába řidič.exe\n--Úvod" }
+    let other = Entry { identity: "c:\\hry\\žába řidič.exe\n--úvod" }
+    // Same value as the Rust `Entry::key`, so saved boards keep resolving.
+    assert upper.key() == "c0ffedc115713256"
+    assert lower.key() == upper.key()
+    assert other.key() != upper.key()
+}
+
+test "catalog alias shortcut names and ranking" {
+    let apps: Vec<App> = [
+        App.new(Entry {
+            aliases: [
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\YT-DLP GUI.lnk",
+                r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\YDL GUI.lnk",
+            ],
+            kind: 0i32,
+            name: "YDL GUI",
+            identity: r"C:\Users\me\AppData\Local\YDL GUI\yt-dlp-gui.exe",
+            path: r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\YDL GUI.lnk",
+        }),
+        App.new(Entry {
+            aliases: [],
+            kind: 0i32,
+            name: "YT-DLP GUI",
+            identity: r"C:\Apps\other.exe",
+            path: r"C:\Start\YT-DLP GUI.lnk",
+        }),
+    ]
+    assert ranked(apps.view_of()[0..1], "yt-dlp gui") == [0u64]
+    assert ranked(apps.view_of()[0..1], "yt-dlp") == [0u64]
+    assert ranked(apps.view_of()[0..1], "ydl") == [0u64]
+    assert ranked(apps.view_of(), "yt-dlp gui") == [1u64, 0u64]
+    assert apps[0].alias_folded == ["yt-dlp gui"]
+    assert is_teams("MSTeams_8wekyb3d8bbwe!MSTeams")
+    assert !is_teams("TeamSpeak.exe")
+}

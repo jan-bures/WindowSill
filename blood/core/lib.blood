@@ -1,0 +1,7 @@
+namespace core
+
+pub fn version() -> str { "0.26.0-blood" }
+
+test "core version" {
+    assert version().starts_with("0.26")
+}

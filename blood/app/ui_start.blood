@@ -1,0 +1,371 @@
+namespace windowsill
+
+// Windows 11 Start Menu, Unified Search, Pinned Tile Board, All Apps, and Companion Card
+// built directly with Blood's built-in `ui` package (`ui.View<Msg>`, `ui.Style`, `ui.Box`).
+
+pub fn draw_start_window(s: AppState, mut v: ui.View<Msg>) {
+    let pal = palette(s.board.dark, s.accent_rgb)
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        pad: ui.Insets.all(14.0),
+    })
+    let heading_st = v.style(ui.Style {
+        color: .Some(pal.muted),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(pal.fg),
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(pal.muted),
+    })
+
+    v.row("start-shell", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        // Main Start & Search pane
+        v.col("start-main", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            draw_search_bar(s, pal, mut v)
+            if !s.query.trim().is_empty() {
+                draw_search_results(s, pal, heading_st, title_st, sub_st, mut v)
+            } else {
+                draw_home_board(s, pal, heading_st, title_st, sub_st, mut v)
+            }
+            draw_bottom_bar(s, pal, title_st, mut v)
+        }
+        // Optional Phone Link companion card
+        if s.board.show_phone {
+            draw_companion_card(s, pal, title_st, sub_st, mut v)
+        }
+    }
+}
+
+priv fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 18.0,
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(pal.fg),
+    })
+    v.row("search-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        v.field(
+            "search-input",
+            "Search apps, settings, commands, and math…",
+            s.query,
+            ui.FieldSpec {},
+            { move text => Msg.QueryChanged(text) },
+        )
+        if !s.query.is_empty() {
+            v.button_styled("clear-q", "Clear", pill_st, Msg.ClearQuery)
+        }
+        v.button_styled("toggle-phone", if s.board.show_phone { "Phone" } else { "+ Phone" }, pill_st, Msg.TogglePhone)
+        v.button_styled("toggle-theme", if s.board.dark { "Light" } else { "Dark" }, pill_st, Msg.ToggleTheme)
+    }
+}
+
+priv fn draw_search_results(
+    s: AppState,
+    pal: Palette,
+    heading_st: ui.StyleId,
+    title_st: ui.StyleId,
+    sub_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let sel_st = v.style(ui.Style {
+        bg: .Some(pal.card_hover),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.accent),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+
+    v.scroll("search-results", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        let row_ix: u64 = 0u64
+        for sec in s.outcome.sections {
+            match sec {
+                .Promoted => {
+                    v.text("sec-promoted", "Quick action", heading_st)
+                    for i in 0..s.outcome.promoted_len {
+                        let st = if row_ix == s.selected_row { sel_st } else { row_st }
+                        draw_quick_row(s.outcome.quick[i], i, st, title_st, sub_st, mut v)
+                        row_ix += 1u64
+                    }
+                }
+                .Apps => {
+                    v.text("sec-apps", "Apps", heading_st)
+                    for app_idx in s.outcome.matches {
+                        if app_idx >= s.apps.len() { continue }
+                        let st = if row_ix == s.selected_row { sel_st } else { row_st }
+                        let app = s.apps[app_idx]
+                        let badge_bg = v.style(ui.Style {
+                            bg: .Some(color_rgb(app.color)),
+                            radius: 6.0,
+                        })
+                        v.row_at("app-hit", app_idx, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+                            if s.app_images.get_view(app.key) is .Some(img) {
+                                v.image("app-ico", ui.Size { w: 28.0, h: 28.0 }, img.to_owned())
+                            } else {
+                                v.rect("app-ph", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: badge_bg })
+                            }
+                            v.col("app-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("name", app.source.name, title_st)
+                                let subtitle = if !app.alias_folded.is_empty() {
+                                    "App · ${core.CATEGORIES[app.category]} · alias match"
+                                } else {
+                                    "App · ${core.CATEGORIES[app.category]}"
+                                }
+                                v.text("sub", subtitle, sub_st)
+                            }
+                        }
+                        v.on_click(Msg.LaunchApp(app_idx))
+                        row_ix += 1u64
+                    }
+                }
+                .Settings => {
+                    v.text("sec-settings", "Settings", heading_st)
+                    for si in 0..s.outcome.settings.len() {
+                        let hit = s.outcome.settings[si]
+                        if hit.index >= s.settings.len() { continue }
+                        let entry = s.settings[hit.index]
+                        let st = if row_ix == s.selected_row { sel_st } else { row_st }
+                        v.row_at("set-hit", hit.index, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+                            v.col("set-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("title", entry.title, title_st)
+                                v.text("cat", entry.category, sub_st)
+                            }
+                        }
+                        v.on_click(Msg.LaunchSetting(hit.index))
+                        row_ix += 1u64
+                    }
+                }
+                .Commands => {
+                    v.text("sec-cmds", "Commands", heading_st)
+                    for ci in 0..s.outcome.commands.len() {
+                        let cmd = s.outcome.commands[ci]
+                        let st = if row_ix == s.selected_row { sel_st } else { row_st }
+                        v.row_at("cmd-hit", ci, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+                            v.col("cmd-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("name", cmd.name, title_st)
+                                v.text("path", cmd.path, sub_st)
+                            }
+                        }
+                        v.on_click(Msg.LaunchCommand(ci))
+                        row_ix += 1u64
+                    }
+                }
+                .FallbackRun => {
+                    v.text("sec-run", "Run", heading_st)
+                    for i in s.outcome.promoted_len..s.outcome.quick.len() {
+                        let st = if row_ix == s.selected_row { sel_st } else { row_st }
+                        draw_quick_row(s.outcome.quick[i], i, st, title_st, sub_st, mut v)
+                        row_ix += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_quick_row(
+    hit: core.QuickHit,
+    idx: u64,
+    st: ui.StyleId,
+    title_st: ui.StyleId,
+    sub_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    v.row_at("quick-hit", idx, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.col("q-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            match hit {
+                .Calc { expr, formatted, .. } => {
+                    v.text("val", "= $formatted", title_st)
+                    v.text("expr", "$expr · Click to copy", sub_st)
+                }
+                .Path { display, path, folder } => {
+                    v.text("disp", display, title_st)
+                    v.text("sub", if folder { "Folder · $path" } else { "File · $path" }, sub_st)
+                }
+                .Run { display, subtitle, .. } => {
+                    v.text("disp", display, title_st)
+                    v.text("sub", subtitle, sub_st)
+                }
+            }
+        }
+    }
+    v.on_click(Msg.LaunchQuick(idx))
+}
+
+priv fn draw_home_board(
+    s: AppState,
+    pal: Palette,
+    heading_st: ui.StyleId,
+    title_st: ui.StyleId,
+    sub_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let tab_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt),
+        hover_bg: .Some(pal.card_hover),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(pal.fg),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+
+    v.scroll("home-scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        // Pinned Tiles section
+        v.row("pin-hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("pin-lbl", "Pinned", heading_st)
+            v.row("view-tabs", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_styled("v-grid", "Grid", tab_st, Msg.SetAppView(core.AppView.Grid))
+                v.button_styled("v-cat", "Categories", tab_st, Msg.SetAppView(core.AppView.Category))
+                v.button_styled("v-list", "List", tab_st, Msg.SetAppView(core.AppView.List))
+            }
+        }
+        // Render pinned tiles across groups (first 24 shown in responsive 4-column grid)
+        let shown: u64 = 0u64
+        v.grid(
+            "pinned-grid",
+            ui.Box { w: .Fill, h: .Hug, gap: 8.0 },
+            [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)],
+        ) { mut v =>
+            for g in s.board.groups {
+                for item in g.items {
+                    if shown >= 24u64 { break }
+                    match item {
+                        .App(tile) => {
+                            if find_app_by_key(s.apps.view_of(), tile.key) is .Some(app_idx) {
+                                let app = s.apps[app_idx]
+                                let tile_st = v.style(ui.Style {
+                                    bg: .Some(color_rgba(app.color, 0.85)),
+                                    hover_bg: .Some(color_rgb(app.color)),
+                                    radius: 8.0,
+                                    pad: ui.Insets.all(10.0),
+                                })
+                                let white_txt = v.style(ui.Style { color: .Some(color_rgb(0xFFFFFFu32)) })
+                                v.col_at("tile", shown, ui.Box { w: .Fill, h: .Fixed(88.0), gap: 6.0, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+                                    if s.app_images.get_view(app.key) is .Some(img) {
+                                        v.image("t-ico", ui.Size { w: 32.0, h: 32.0 }, img.to_owned())
+                                    }
+                                    v.text("t-name", app.source.name, white_txt)
+                                }
+                                v.on_click(Msg.LaunchApp(app_idx))
+                                shown += 1u64
+                            }
+                        }
+                        .Folder(folder) => {
+                            v.col_at("folder", shown, ui.Box { w: .Fill, h: .Fixed(88.0), gap: 4.0, align: .Center, justify: .Center, style: card_st }) { mut v =>
+                                v.text("f-name", folder.label, title_st)
+                                v.text("f-cnt", "${folder.children.len()} apps", sub_st)
+                            }
+                            shown += 1u64
+                        }
+                    }
+                }
+            }
+        }
+
+        // All Apps section (live catalog count + interactive list)
+        v.text("all-hdr", "All apps (${s.apps.len()})", heading_st)
+        let cap = std.num.min(s.apps.len(), 60u64)
+        for i in 0..cap {
+            let app = s.apps[i]
+            v.row_at("all-app", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: card_st }) { mut v =>
+                if s.app_images.get_view(app.key) is .Some(img) {
+                    v.image("a-ico", ui.Size { w: 22.0, h: 22.0 }, img.to_owned())
+                }
+                v.text("a-name", app.source.name, title_st)
+            }
+            v.on_click(Msg.LaunchApp(i))
+        }
+    }
+}
+
+priv fn draw_bottom_bar(s: AppState, pal: Palette, title_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        color: .Some(pal.fg),
+    })
+    v.row("bottom-bar", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: bar_st }) { mut v =>
+        v.text("user-name", s.user_name, title_st)
+        v.row("sys-btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+            v.button_styled("btn-files", "Files", btn_st, Msg.OpenKnownFolder(1i32))
+            v.button_styled("btn-dl", "Downloads", btn_st, Msg.OpenKnownFolder(3i32))
+            v.button_styled("btn-set", "Settings", btn_st, Msg.OpenSettingsUri("ms-settings:"))
+            v.button_styled("btn-lock", "Lock", btn_st, Msg.LockWorkstation)
+        }
+    }
+}
+
+priv fn draw_companion_card(
+    s: AppState,
+    pal: Palette,
+    title_st: ui.StyleId,
+    sub_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let act_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt),
+        hover_bg: .Some(pal.card_hover),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        color: .Some(pal.fg),
+    })
+    v.col("phone-panel", ui.Box { w: .Fixed(258.0), h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
+        v.text("phone-title", "Phone Link", title_st)
+        v.text("phone-sub", if s.battery.present { "PC Battery ${s.battery.percent}%" } else { "Companion ready" }, sub_st)
+        v.button_styled("ph-msg", "Messages", act_st, Msg.OpenSettingsUri("ms-phone:"))
+        v.button_styled("ph-calls", "Calls", act_st, Msg.OpenSettingsUri("ms-phone:"))
+        v.button_styled("ph-photos", "Photos", act_st, Msg.OpenSettingsUri("ms-phone:"))
+        v.button_styled("ph-files", "Send files", act_st, Msg.OpenSettingsUri("ms-settings:mobile-devices"))
+    }
+}
+
+pub fn find_app_by_key(apps: [core.App], key: str) -> Option<u64> {
+    for i in 0..apps.len() {
+        if apps[i].key == key { return .Some(i) }
+    }
+    .None
+}

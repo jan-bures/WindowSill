@@ -1,0 +1,1808 @@
+namespace core
+
+// Board mutation and organization operations. Port of the editing half of `src/board.rs`.
+//
+// Contract shared by every mutator: `false` / `.None` means the edit was refused, and the
+// board may already be partly changed. Callers edit a disposable clone and commit it only on
+// success, exactly like the Rust editor does.
+//
+// Geometry runs on `Vec<Placement>` ("cells") that stay parallel to the owning items. The
+// result is then written back, so the item payloads are never touched by a layout pass.
+
+// ---------------------------------------------------------------------------------------------
+// Placement helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Reading order: row, then column, then the persisted order.
+pub fn Placement.compare_reading(a: Placement, b: Placement) -> Ordering {
+    let row = a.anchor_y.cmp(b.anchor_y)
+    if row != Ordering.Equal { return row }
+    let col = a.anchor_x.cmp(b.anchor_x)
+    if col != Ordering.Equal { return col }
+    a.order.cmp(b.order)
+}
+
+pub fn TileSize.caption(s: TileSize) -> str {
+    let (w, h) = s.units()
+    let name = s.name()
+    "$name (${w}×${h})"
+}
+
+/// How many search or feed rows a tile of this size can carry.
+pub fn TileSize.capacity(s: TileSize) -> u64 {
+    let (w, h) = s.units()
+    std.num.max(w.to_u64() * h.to_u64(), 2u64)
+}
+
+priv fn bo_has_control(s: str) -> bool {
+    for c in s.chars() {
+        let cp: u32 = c.to_u64().to_u32()
+        if cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32) { return true }
+    }
+    false
+}
+
+priv fn bo_same(parent: Option<str>, id: str) -> bool {
+    match parent {
+        .Some(p) => p == id
+        .None => false
+    }
+}
+
+priv fn bo_has_id(cells: [Placement], id: str) -> bool {
+    for p in cells {
+        if p.instance_id == id { return true }
+    }
+    false
+}
+
+priv fn bo_insert_at<T>(mut v: Vec<T>, index: u64, move x: T) {
+    v.push(x)
+    let i = v.len() - 1u64
+    while i > index {
+        v.swap(i, i - 1u64)
+        i -= 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cells <-> items
+// ---------------------------------------------------------------------------------------------
+
+priv fn bo_layout(item: BoardItem) -> Placement {
+    match item {
+        .App(a) => a.layout.clone()
+        .Folder(f) => f.layout.clone()
+    }
+}
+
+priv fn bo_with_layout(item: BoardItem, p: Placement) -> BoardItem {
+    match item {
+        .App(a) => {
+            let t = a.clone()
+            t.layout = p.clone()
+            BoardItem.App(t)
+        }
+        .Folder(f) => {
+            let t = f.clone()
+            t.layout = p.clone()
+            BoardItem.Folder(t)
+        }
+    }
+}
+
+priv fn bo_as_app(item: BoardItem) -> Option<AppTile> {
+    match item {
+        .App(a) => .Some(a.clone())
+        .Folder(_) => .None
+    }
+}
+
+priv fn bo_item_cells(items: Vec<BoardItem>) -> Vec<Placement> {
+    let out: Vec<Placement> = []
+    for item in items { out.push(bo_layout(item)) }
+    out
+}
+
+priv fn bo_tile_cells(tiles: Vec<AppTile>) -> Vec<Placement> {
+    let out: Vec<Placement> = []
+    for a in tiles { out.push(a.layout.clone()) }
+    out
+}
+
+// Write anchors back in place, leaving the item order and `order` alone.
+priv fn bo_write_items(mut items: Vec<BoardItem>, cells: Vec<Placement>) {
+    for i in 0..cells.len() {
+        let changed = bo_layout(items[i]) != cells[i]
+        if changed {
+            let next = bo_with_layout(items[i], cells[i])
+            items[i] = next
+        }
+    }
+}
+
+priv fn bo_write_tiles(mut tiles: Vec<AppTile>, cells: Vec<Placement>) {
+    for i in 0..cells.len() {
+        tiles[i].layout = cells[i].clone()
+    }
+}
+
+priv fn bo_reading_order(cells: Vec<Placement>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..cells.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        cells[a].compare_reading(cells[b])
+    }
+    order
+}
+
+// Adopt `cells`, sort by reading order and renumber.
+priv fn bo_commit_items(mut items: Vec<BoardItem>, cells: Vec<Placement>) {
+    let order = bo_reading_order(cells)
+    let next: Vec<BoardItem> = []
+    for rank in 0..order.len() {
+        let src = order[rank]
+        let p = cells[src].clone()
+        p.order = rank
+        next.push(bo_with_layout(items[src], p))
+    }
+    items = next
+}
+
+priv fn bo_commit_tiles(mut tiles: Vec<AppTile>, cells: Vec<Placement>) {
+    let order = bo_reading_order(cells)
+    let next: Vec<AppTile> = []
+    for rank in 0..order.len() {
+        let src = order[rank]
+        let t = tiles[src].clone()
+        t.layout = cells[src].clone()
+        t.layout.order = rank
+        next.push(t)
+    }
+    tiles = next
+}
+
+priv fn bo_normalize_items(mut items: Vec<BoardItem>) {
+    let cells = bo_item_cells(items)
+    compact_placements(mut cells)
+    bo_commit_items(mut items, cells)
+}
+
+priv fn bo_normalize_tiles(mut tiles: Vec<AppTile>) {
+    let cells = bo_tile_cells(tiles)
+    compact_placements(mut cells)
+    bo_commit_tiles(mut tiles, cells)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------------------------
+
+// Reserve the requested rectangle first and freeze every unaffected rectangle. Only the
+// intersecting subset takes part in the forward search.
+priv fn bo_place(mut cells: Vec<Placement>, index: u64, x: u16, y: u16, size: TileSize, cols: u16) -> bool {
+    let w = size.units().0
+    if index >= cells.len() || cols < w { return false }
+    cells[index].anchor_x = std.num.min(x, cols - w)
+    cells[index].anchor_y = y
+    cells[index].size = size
+    if !cells[index].is_valid(cols) { return false }
+    let request = cells[index].clone()
+    let occupied: Vec<Placement> = []
+    occupied.push(request.clone())
+    let displaced: Vec<u64> = []
+    for i in 0..cells.len() {
+        if i == index { continue }
+        if cells[i].overlaps(request) {
+            displaced.push(i)
+        } else {
+            occupied.push(cells[i].clone())
+        }
+    }
+    let rank = bo_reading_order(cells)
+    for i in rank {
+        if !displaced.contains(i) { continue }
+        let p = cells[i].clone()
+        if !p.fit(cols, occupied.view_of()) { return false }
+        cells[i] = p.clone()
+        occupied.push(p)
+    }
+    true
+}
+
+// `compact_placements`, but the rows `start..end` are kept even where they are empty.
+priv fn bo_compact_span(mut cells: Vec<Placement>, start: u16, end: u16) {
+    let order: Vec<u64> = []
+    for i in 0..cells.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        cells[a].anchor_y.cmp(cells[b].anchor_y)
+    }
+    let bottom: u16 = 0u16
+    let skipped: u16 = 0u16
+    for idx in order {
+        let y = cells[idx].anchor_y
+        if y > bottom { skipped += y - bottom }
+        bottom = std.num.max(bottom, y + cells[idx].size.units().1)
+        if y == start { bottom = std.num.max(bottom, end) }
+        cells[idx].anchor_y = y - skipped
+    }
+}
+
+/// A dragged selection. Its cells are relative to the upper-left corner and keep any holes of
+/// a nonrectangular selection. Port of Rust's `Block`.
+@derive(Eq)
+pub struct TileBlock {
+    pub cells: Vec<Placement> = []
+    pub origin_x: u16 = 0u16
+    pub origin_y: u16 = 0u16
+    pub span_w: u16 = 0u16
+    pub span_h: u16 = 0u16
+}
+
+pub fn TileBlock.from_grid(grid: [Placement], ids: [str]) -> Option<TileBlock> {
+    let picked: Vec<Placement> = []
+    for p in grid {
+        for id in ids {
+            if p.instance_id == id {
+                picked.push(p.clone())
+                break
+            }
+        }
+    }
+    if picked.is_empty() || picked.len() != ids.len() { return .None }
+    let order = bo_reading_order(picked)
+    let out = TileBlock { origin_x: std.u16.MAX, origin_y: std.u16.MAX }
+    for p in picked {
+        out.origin_x = std.num.min(out.origin_x, p.anchor_x)
+        out.origin_y = std.num.min(out.origin_y, p.anchor_y)
+    }
+    for i in order {
+        let p = picked[i].clone()
+        p.anchor_x -= out.origin_x
+        p.anchor_y -= out.origin_y
+        let (w, h) = p.size.units()
+        out.span_w = std.num.max(out.span_w, p.anchor_x + w)
+        out.span_h = std.num.max(out.span_h, p.anchor_y + h)
+        out.cells.push(p)
+    }
+    .Some(out)
+}
+
+pub fn TileBlock.contains(b: TileBlock, id: str) -> bool {
+    bo_has_id(b.cells.view_of(), id)
+}
+
+pub fn TileBlock.at(b: TileBlock, x: u16, y: u16) -> Vec<Placement> {
+    let out: Vec<Placement> = []
+    for c in b.cells {
+        let p = c.clone()
+        p.anchor_x += x
+        p.anchor_y += y
+        out.push(p)
+    }
+    out
+}
+
+// Reserve only the moved cells, then let each neighbour keep its own slot unless an earlier
+// placement actually intersects it. `grid` is what was visible, `cells` is canonical.
+priv fn bo_shift(
+    mut cells: Vec<Placement>,
+    grid: Vec<Placement>,
+    block: TileBlock,
+    x: u16,
+    y: u16,
+    cols: u16,
+    canonical: u16,
+) -> bool {
+    if cols < block.span_w { return false }
+    let px = std.num.min(x, cols - block.span_w)
+    let py = std.num.min(y, std.u16.MAX - block.span_h)
+    let placed = block.at(px, py)
+    let overflow: Vec<Placement> = []
+    let rank = bo_reading_order(grid)
+    for g in rank {
+        let cell = grid[g].clone()
+        if block.contains(cell.instance_id) { continue }
+        // A departing last child can have removed its folder from this grid.
+        let found = cells.find_index({ p => p.instance_id == cell.instance_id })
+        let .Some(at) = found else { continue }
+        let ox = cell.anchor_x
+        let oy = cell.anchor_y
+        if !cell.fit(cols, placed.view_of()) { return false }
+        let stayed = cell.anchor_x == ox && cell.anchor_y == oy
+        let projected = cells[at].anchor_x != ox || cells[at].anchor_y != oy
+        if cols < canonical && (cells[at].anchor_x >= cols || (stayed && projected)) {
+            overflow.push(cells[at].clone())
+        }
+        placed.push(cell)
+    }
+    // Preserve the canonical columns of unaffected narrow-view neighbours.
+    if !overflow.is_empty() {
+        let kept: Vec<Placement> = []
+        for p in placed {
+            if !bo_has_id(overflow.view_of(), p.instance_id) { kept.push(p.clone()) }
+        }
+        for o in overflow {
+            let p = o.clone()
+            if !p.fit(canonical, kept.view_of()) { return false }
+            kept.push(p)
+        }
+        placed = kept
+    }
+    for i in 0..cells.len() {
+        let hit = false
+        for p in placed {
+            if p.instance_id == cells[i].instance_id {
+                cells[i].anchor_x = p.anchor_x
+                cells[i].anchor_y = p.anchor_y
+                hit = true
+                break
+            }
+        }
+        if !hit { return false }
+    }
+    // Protect the vertical span of a sparse selection during compaction.
+    bo_compact_span(mut cells, py, py + block.span_h)
+    true
+}
+
+// Insert at the chosen slot. Later items advance only when needed to preserve their reading
+// order. Explicit gaps ahead remain untouched.
+priv fn bo_insert_child(mut children: Vec<AppTile>, tile: AppTile, index: u64, cols: u16) -> bool {
+    let child = tile.clone()
+    child.layout.anchor_x = 0u16
+    child.layout.anchor_y = 0u16
+    if !children.is_empty() {
+        let near = std.num.min(index, children.len() - 1u64)
+        child.layout.anchor_x = children[near].layout.anchor_x
+        child.layout.anchor_y = children[near].layout.anchor_y
+    }
+    bo_insert_at(mut children, index, move child)
+    let cells = bo_tile_cells(children)
+    let used: Vec<Placement> = []
+    for i in 0..cells.len() {
+        let p = cells[i].clone()
+        p.order = i
+        if !used.is_empty() {
+            let last = used[used.len() - 1u64].clone()
+            if p.compare_reading(last) == Ordering.Less {
+                p.anchor_x = last.anchor_x
+                p.anchor_y = last.anchor_y
+            }
+        }
+        if !p.fit(cols, used.view_of()) { return false }
+        cells[i] = p.clone()
+        used.push(p)
+    }
+    compact_placements(mut cells)
+    bo_commit_tiles(mut children, cells)
+    true
+}
+
+/// A tall neighbour can straddle the cut under an expanded folder. In that view alone, move it
+/// below the tray and keep complete earlier rows where they are. Returns the cut row.
+pub fn tray_row(mut grid: Vec<Placement>, folder: str, cols: u16, fixed: Option<u16>) -> Option<u16> {
+    let cut: u16 = 0u16
+    if fixed is .Some(row) {
+        cut = row
+    } else {
+        let .Some(i) = grid.find_index({ p => p.instance_id == folder }) else { return .None }
+        cut = grid[i].anchor_y + grid[i].size.units().1
+    }
+    let crossing: Vec<u64> = []
+    let used: Vec<Placement> = []
+    for i in 0..grid.len() {
+        let top = grid[i].anchor_y
+        if top < cut && top + grid[i].size.units().1 > cut {
+            crossing.push(i)
+        } else {
+            used.push(grid[i].clone())
+        }
+    }
+    for i in crossing {
+        let p = grid[i].clone()
+        p.anchor_y = cut
+        if !p.fit(cols, used.view_of()) { return .None }
+        grid[i] = p.clone()
+        used.push(p)
+    }
+    .Some(cut)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout undo / redo
+// ---------------------------------------------------------------------------------------------
+
+/// A layout undo must not roll back theme or launch history.
+@derive(Eq)
+pub struct LayoutSnapshot {
+    pub columns: u16
+    pub groups: Vec<TileGroup> = []
+    pub recovery: Vec<RecoveryEntry> = []
+}
+
+pub fn LayoutSnapshot.from_board(b: BoardState) -> LayoutSnapshot {
+    LayoutSnapshot {
+        columns: b.columns,
+        groups: b.groups.clone(),
+        recovery: b.recovery.clone(),
+    }
+}
+
+pub fn LayoutSnapshot.restore(s: LayoutSnapshot, mut b: BoardState) {
+    b.columns = s.columns
+    b.groups = s.groups.clone()
+    b.recovery = s.recovery.clone()
+}
+
+/// Undo and redo stacks over `LayoutSnapshot`. Record the board as it was before the edit.
+pub struct LayoutHistory {
+    pub past: Vec<LayoutSnapshot> = []
+    pub future: Vec<LayoutSnapshot> = []
+}
+
+pub fn LayoutHistory.record(mut h: LayoutHistory, previous: BoardState) {
+    h.past.push(LayoutSnapshot.from_board(previous))
+    h.future.clear()
+}
+
+pub fn LayoutHistory.clear(mut h: LayoutHistory) {
+    h.past.clear()
+    h.future.clear()
+}
+
+pub fn LayoutHistory.undo(mut h: LayoutHistory, mut b: BoardState) -> bool {
+    let .Some(old) = h.past.try_pop() else { return false }
+    h.future.push(LayoutSnapshot.from_board(b))
+    old.restore(mut b)
+    true
+}
+
+pub fn LayoutHistory.redo(mut h: LayoutHistory, mut b: BoardState) -> bool {
+    let .Some(next) = h.future.try_pop() else { return false }
+    h.past.push(LayoutSnapshot.from_board(b))
+    next.restore(mut b)
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lookup
+// ---------------------------------------------------------------------------------------------
+
+/// Every app tile an item owns: itself, or the folder's children.
+pub fn BoardItem.apps(item: BoardItem) -> Vec<AppTile> {
+    match item {
+        .App(a) => {
+            let one: Vec<AppTile> = []
+            one.push(a.clone())
+            one
+        }
+        .Folder(f) => f.children.clone()
+    }
+}
+
+pub fn BoardState.root_count(b: BoardState) -> u64 {
+    let n: u64 = 0u64
+    for g in b.groups { n += g.items.len() }
+    n
+}
+
+/// Pinned app tiles in reading order. Recovery entries are not included.
+pub fn BoardState.apps(b: BoardState) -> Vec<AppTile> {
+    let out: Vec<AppTile> = []
+    for g in b.groups {
+        for item in g.items {
+            match item {
+                .App(a) => out.push(a.clone())
+                .Folder(f) => for a in f.children { out.push(a.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn BoardState.group_index(b: BoardState, id: str) -> Option<u64> {
+    for i in 0..b.groups.len() {
+        if b.groups[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// `(group, item)` of a top-level tile.
+pub fn BoardState.root(b: BoardState, id: str) -> Option<(u64, u64)> {
+    for g in 0..b.groups.len() {
+        for i in 0..b.groups[g].items.len() {
+            if bo_layout(b.groups[g].items[i]).instance_id == id { return .Some((g, i)) }
+        }
+    }
+    .None
+}
+
+/// `(group, item, child)` of a tile inside a folder.
+pub fn BoardState.child(b: BoardState, id: str) -> Option<(u64, u64, u64)> {
+    for g in 0..b.groups.len() {
+        for i in 0..b.groups[g].items.len() {
+            match b.groups[g].items[i] {
+                .App(_) => {}
+                .Folder(f) => for j in 0..f.children.len() {
+                    if f.children[j].layout.instance_id == id { return .Some((g, i, j)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Index of the group that holds the tile, directly or inside a folder.
+pub fn BoardState.owner(b: BoardState, id: str) -> Option<u64> {
+    if b.root(id) is .Some(r) { return .Some(r.0) }
+    if b.child(id) is .Some(c) { return .Some(c.0) }
+    .None
+}
+
+priv fn bo_folder_at(b: BoardState, g: u64, i: u64) -> Option<FolderTile> {
+    match b.groups[g].items[i] {
+        .App(_) => .None
+        .Folder(f) => .Some(f.clone())
+    }
+}
+
+/// A copy of the folder. Write changes back with the folder operations below.
+pub fn BoardState.folder(b: BoardState, id: str) -> Option<FolderTile> {
+    let .Some(r) = b.root(id) else { return .None }
+    bo_folder_at(b, r.0, r.1)
+}
+
+/// The folder that contains `id`, if any.
+pub fn BoardState.parent_folder(b: BoardState, id: str) -> Option<str> {
+    let .Some(c) = b.child(id) else { return .None }
+    .Some(bo_layout(b.groups[c.0].items[c.1]).instance_id.clone())
+}
+
+pub fn BoardState.app(b: BoardState, id: str) -> Option<AppTile> {
+    for g in b.groups {
+        for item in g.items {
+            match item {
+                .App(a) => if a.layout.instance_id == id { return .Some(a.clone()) }
+                .Folder(f) => for a in f.children {
+                    if a.layout.instance_id == id { return .Some(a.clone()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn BoardState.layout(b: BoardState, id: str) -> Option<Placement> {
+    if b.root(id) is .Some(r) { return .Some(bo_layout(b.groups[r.0].items[r.1])) }
+    let .Some(a) = b.app(id) else { return .None }
+    .Some(a.layout.clone())
+}
+
+pub fn TileGroup.grid(g: TileGroup, cols: u16) -> Vec<Placement> {
+    let cells = bo_item_cells(g.items)
+    project_grid(cells.view_of(), cols)
+}
+
+/// Visible placements at `cols` columns: a folder's children, or every group stacked for
+/// keyboard navigation.
+pub fn BoardState.grid(b: BoardState, parent: Option<str>, cols: u16) -> Vec<Placement> {
+    let result: Vec<Placement> = []
+    if parent is .Some(id) {
+        let .Some(f) = b.folder(id) else { return result }
+        let cells = bo_tile_cells(f.children)
+        return project_grid(cells.view_of(), cols)
+    }
+    let rows: u32 = 0u32
+    let top: u32 = std.u16.MAX.to_u32()
+    for group in b.groups {
+        let start = rows
+        for cell in group.grid(cols) {
+            let p = cell.clone()
+            let h = p.size.units().1.to_u32()
+            let y = std.num.min(p.anchor_y.to_u32() + start, top - h)
+            p.anchor_y = y.to_u16()
+            rows = std.num.max(rows, y + h)
+            result.push(p)
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared mutation helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn bo_first_group(mut b: BoardState) {
+    if b.groups.is_empty() {
+        b.groups.push(TileGroup { id: "group-1", label: "", items: [] })
+    }
+}
+
+priv fn bo_dissolve(mut b: BoardState) {
+    b.groups.retain { g => !g.items.is_empty() }
+}
+
+// Recovered children of a folder that is going away become free-standing.
+priv fn bo_orphan(mut b: BoardState, parent: str) {
+    for i in 0..b.recovery.len() {
+        if bo_same(b.recovery[i].parent, parent) {
+            b.recovery[i].parent = .None
+        }
+    }
+}
+
+priv fn bo_reserved(b: BoardState, id: str) -> bool {
+    if b.layout(id).is_some() { return true }
+    for r in b.recovery {
+        if bo_layout(r.item).instance_id == id { return true }
+        for a in r.item.apps() {
+            if a.layout.instance_id == id { return true }
+        }
+    }
+    false
+}
+
+priv fn bo_free_group_id(b: BoardState) -> str {
+    let n: u64 = 1u64
+    while b.group_index("group-$n").is_some() { n += 1u64 }
+    "group-$n"
+}
+
+priv struct DetachedTile {
+    pub tile: AppTile
+    pub folder_x: u16
+    pub folder_y: u16
+}
+
+// Take a child out of its folder. An emptied folder is removed with it.
+priv fn bo_detach(mut b: BoardState, id: str) -> Option<DetachedTile> {
+    let .Some(c) = b.child(id) else { return .None }
+    let .Some(found) = bo_folder_at(b, c.0, c.1) else { return .None }
+    let f = found
+    let folder_x = f.layout.anchor_x
+    let folder_y = f.layout.anchor_y
+    let .Some(tile) = f.children.try_remove(c.2) else { return .None }
+    if f.children.is_empty() {
+        let _ = b.groups[c.0].items.try_remove(c.1)
+        bo_orphan(mut b, f.layout.instance_id)
+        bo_normalize_items(mut b.groups[c.0].items)
+    } else {
+        bo_normalize_tiles(mut f.children)
+        if bo_same(f.last_focused_child, id) {
+            let near = std.num.min(c.2, f.children.len() - 1u64)
+            let next_focus = f.children[near].layout.instance_id.clone()
+            f.last_focused_child = .Some(next_focus)
+        }
+        b.groups[c.0].items[c.1] = BoardItem.Folder(f)
+    }
+    .Some(DetachedTile { tile, folder_x, folder_y })
+}
+
+// Leave the source group in place, even empty, until the destination has been resolved.
+priv fn bo_take_tile(mut b: BoardState, id: str) -> Option<BoardItem> {
+    if b.root(id) is .Some(r) {
+        let g = r.0
+        let i = r.1
+        let taken = b.groups[g].items.try_remove(i)
+        bo_normalize_items(mut b.groups[g].items)
+        return taken
+    }
+    let .Some(d) = bo_detach(mut b, id) else { return .None }
+    .Some(BoardItem.App(d.tile.clone()))
+}
+
+// Fit `item` into the group at or after its own anchor and append it, without normalizing.
+priv fn bo_fit_into_group(mut b: BoardState, g: u64, item: BoardItem) -> bool {
+    let cols = b.columns
+    let p = bo_layout(item)
+    let occupied = b.groups[g].grid(cols)
+    if !p.fit(cols, occupied.view_of()) { return false }
+    b.groups[g].items.push(bo_with_layout(item, p))
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------------------------
+
+pub fn BoardState.rename_group(mut b: BoardState, id: str, label: str) -> bool {
+    if bo_has_control(label) { return false }
+    let .Some(g) = b.group_index(id) else { return false }
+    b.groups[g].label = label.trim()
+    true
+}
+
+pub fn BoardState.reorder_group(mut b: BoardState, id: str, to: u64) -> bool {
+    if to >= b.groups.len() { return false }
+    let .Some(from) = b.group_index(id) else { return false }
+    let .Some(group) = b.groups.try_remove(from) else { return false }
+    bo_insert_at(mut b.groups, to, move group)
+    true
+}
+
+/// Append a group's tiles below the group above it. Returns the surviving group's ID.
+pub fn BoardState.merge_above(mut b: BoardState, id: str) -> Option<str> {
+    let .Some(i) = b.group_index(id) else { return .None }
+    if i == 0u64 { return .None }
+    let above = i - 1u64
+    let .Some(group) = b.groups.try_remove(i) else { return .None }
+    if b.groups[above].items.is_empty() { return .None }
+    let rows: u32 = 0u32
+    for item in b.groups[above].items {
+        let p = bo_layout(item)
+        rows = std.num.max(rows, p.anchor_y.to_u32() + p.size.units().1.to_u32())
+    }
+    let cols = b.columns
+    for item in group.items {
+        let p = bo_layout(item)
+        let y = p.anchor_y.to_u32() + rows
+        if y > std.u16.MAX.to_u32() { return .None }
+        p.anchor_y = y.to_u16()
+        if !p.is_valid(cols) { return .None }
+        b.groups[above].items.push(bo_with_layout(item, p))
+    }
+    bo_normalize_items(mut b.groups[above].items)
+    .Some(b.groups[above].id.clone())
+}
+
+/// Move one tile into a new group at `slot`. Returns the new group's ID.
+pub fn BoardState.new_group(mut b: BoardState, id: str, slot: u64) -> Option<str> {
+    if slot > b.groups.len() { return .None }
+    let key = bo_free_group_id(b)
+    let .Some(item) = bo_take_tile(mut b, id) else { return .None }
+    let p = bo_layout(item)
+    p.anchor_x = 0u16
+    p.anchor_y = 0u16
+    p.order = 0u64
+    let items: Vec<BoardItem> = []
+    items.push(bo_with_layout(item, p))
+    let group = TileGroup { id: key.clone(), label: "", items }
+    bo_insert_at(mut b.groups, slot, move group)
+    bo_dissolve(mut b)
+    .Some(key)
+}
+
+/// Remove a group and unpin everything in it. A group normally disappears by itself when its
+/// last tile leaves, so this is the bulk form of `unpin`.
+pub fn BoardState.delete_group(mut b: BoardState, id: str) -> bool {
+    let .Some(g) = b.group_index(id) else { return false }
+    let .Some(group) = b.groups.try_remove(g) else { return false }
+    for item in group.items {
+        if item is .Folder(f) { bo_orphan(mut b, f.layout.instance_id) }
+    }
+    true
+}
+
+pub fn BoardState.move_to_group(mut b: BoardState, id: str, group: str) -> bool {
+    let .Some(to) = b.group_index(group) else { return false }
+    if b.root(id) is .Some(r) && r.0 == to { return true }
+    let .Some(item) = bo_take_tile(mut b, id) else { return false }
+    let p = bo_layout(item)
+    p.anchor_x = 0u16
+    p.anchor_y = 0u16
+    let moved = bo_with_layout(item, p)
+    if !bo_fit_into_group(mut b, to, moved) { return false }
+    bo_normalize_items(mut b.groups[to].items)
+    bo_dissolve(mut b)
+    true
+}
+
+/// Move a dragged selection into a new group at `slot`.
+pub fn BoardState.new_block_group(mut b: BoardState, block: TileBlock, slot: u64, x: u16, cols: u16) -> Option<str> {
+    if slot > b.groups.len() { return .None }
+    let key = bo_free_group_id(b)
+    let group = TileGroup { id: key.clone(), label: "", items: [] }
+    bo_insert_at(mut b.groups, slot, move group)
+    if !b.shift_block_to(block, .None, slot, x, 0u16, cols) { return .None }
+    .Some(key)
+}
+
+/// Collapse empty rows on the board and inside every folder. Horizontal gaps survive.
+pub fn BoardState.compact(mut b: BoardState) {
+    for g in 0..b.groups.len() {
+        let cells = bo_item_cells(b.groups[g].items)
+        compact_placements(mut cells)
+        bo_write_items(mut b.groups[g].items, cells)
+        for i in 0..b.groups[g].items.len() {
+            let .Some(found) = bo_folder_at(b, g, i) else { continue }
+            let f = found
+            let inner = bo_tile_cells(f.children)
+            compact_placements(mut inner)
+            bo_write_tiles(mut f.children, inner)
+            b.groups[g].items[i] = BoardItem.Folder(f)
+        }
+    }
+}
+
+/// Reflow every group in source order, even when a wider tile wraps past a gap.
+pub fn BoardState.pack_in_order(mut b: BoardState) -> bool {
+    let cols = b.columns
+    for g in 0..b.groups.len() {
+        let cells = bo_item_cells(b.groups[g].items)
+        let occupied: Vec<Placement> = []
+        let cx: u16 = 0u16
+        let cy: u16 = 0u16
+        for i in 0..cells.len() {
+            let p = cells[i].clone()
+            let width = p.size.units().0
+            if cols < width { return false }
+            p.order = i
+            if cx > cols - width {
+                cx = 0u16
+                cy += 1u16
+            }
+            p.anchor_x = cx
+            p.anchor_y = cy
+            if !p.fit(cols, occupied.view_of()) { return false }
+            cx = p.anchor_x + width
+            cy = p.anchor_y
+            cells[i] = p.clone()
+            occupied.push(p)
+        }
+        bo_write_items(mut b.groups[g].items, cells)
+    }
+    b.compact()
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drag and drop
+// ---------------------------------------------------------------------------------------------
+
+/// Drop a selection at `(x, y)` of a folder (`parent`) or of a group, as seen at `cols`
+/// columns. Neighbours only move when the selection actually lands on them.
+pub fn BoardState.shift_block_to(
+    mut b: BoardState,
+    block: TileBlock,
+    parent: Option<str>,
+    group: u64,
+    x: u16,
+    y: u16,
+    cols: u16,
+) -> bool {
+    if block.cells.is_empty() { return false }
+    // Only an edit may grow the canonical canvas. Resizing alone never rewrites anchors.
+    b.columns = std.num.max(b.columns, cols)
+    let canonical = b.columns
+    let first = block.cells[0].instance_id.clone()
+    let .Some(source) = b.owner(first) else { return false }
+    let from = b.parent_folder(first)
+    // Resolve the target before removing anything, so the group indices and the projected
+    // neighbours stay stable.
+    let target: Vec<Placement> = []
+    if parent is .Some(pid) {
+        if b.folder(pid).is_none() { return false }
+        target = b.grid(parent, cols)
+    } else {
+        if group >= b.groups.len() { return false }
+        target = b.groups[group].grid(cols)
+    }
+    let taken: Vec<BoardItem> = []
+    for cell in block.cells {
+        let id = cell.instance_id.clone()
+        if b.owner(id) != .Some(source) { return false }
+        let .Some(current) = b.layout(id) else { return false }
+        if current.size != cell.size { return false }
+        if from is .Some(folder) {
+            let .Some(c) = b.child(id) else { return false }
+            let .Some(found) = bo_folder_at(b, c.0, c.1) else { return false }
+            let f = found
+            if f.layout.instance_id != folder { return false }
+            let .Some(tile) = f.children.try_remove(c.2) else { return false }
+            b.groups[c.0].items[c.1] = BoardItem.Folder(f)
+            taken.push(BoardItem.App(tile))
+        } else {
+            let .Some(r) = b.root(id) else { return false }
+            let .Some(item) = b.groups[r.0].items.try_remove(r.1) else { return false }
+            taken.push(item)
+        }
+    }
+    let left_group = source != group || parent.is_some()
+    if from is .Some(folder) {
+        if !bo_same(parent, folder) {
+            let .Some(r) = b.root(folder) else { return false }
+            let .Some(found) = bo_folder_at(b, r.0, r.1) else { return false }
+            let f = found
+            if f.children.is_empty() {
+                let _ = b.groups[r.0].items.try_remove(r.1)
+                bo_orphan(mut b, folder)
+                if left_group { bo_normalize_items(mut b.groups[source].items) }
+            } else {
+                bo_normalize_tiles(mut f.children)
+                let lost = match f.last_focused_child {
+                    .Some(focus) => block.contains(focus)
+                    .None => false
+                }
+                if lost {
+                    let next_focus = f.children[0].layout.instance_id.clone()
+                    f.last_focused_child = .Some(next_focus)
+                }
+                b.groups[r.0].items[r.1] = BoardItem.Folder(f)
+            }
+        }
+    } else if left_group {
+        bo_normalize_items(mut b.groups[source].items)
+    }
+    if parent is .Some(pid) {
+        let .Some(r) = b.root(pid) else { return false }
+        let .Some(found) = bo_folder_at(b, r.0, r.1) else { return false }
+        let f = found
+        for item in taken {
+            match item {
+                .App(a) => f.children.push(a.clone())
+                .Folder(_) => return false
+            }
+        }
+        let cells = bo_tile_cells(f.children)
+        if !bo_shift(mut cells, target, block, x, y, cols, canonical) { return false }
+        bo_commit_tiles(mut f.children, cells)
+        b.groups[r.0].items[r.1] = BoardItem.Folder(f)
+    } else {
+        for item in taken { b.groups[group].items.push(item.clone()) }
+        let cells = bo_item_cells(b.groups[group].items)
+        if !bo_shift(mut cells, target, block, x, y, cols, canonical) { return false }
+        bo_commit_items(mut b.groups[group].items, cells)
+    }
+    bo_dissolve(mut b)
+    true
+}
+
+/// `shift_block_to` for a single tile.
+pub fn BoardState.shift_to(
+    mut b: BoardState,
+    id: str,
+    parent: Option<str>,
+    group: u64,
+    x: u16,
+    y: u16,
+    cols: u16,
+) -> bool {
+    let .Some(p) = b.layout(id) else { return false }
+    let cells: Vec<Placement> = []
+    cells.push(p.clone())
+    let ids: Vec<str> = []
+    ids.push(id.clone())
+    let .Some(block) = TileBlock.from_grid(cells.view_of(), ids.view_of()) else { return false }
+    b.shift_block_to(block, parent, group, x, y, cols)
+}
+
+/// Put a tile at `(x, y)` with `size` in canonical columns and push whatever it lands on.
+pub fn BoardState.position(mut b: BoardState, id: str, x: u16, y: u16, size: TileSize) -> bool {
+    let cols = b.columns
+    if b.root(id) is .Some(r) {
+        let g = r.0
+        let i = r.1
+        let cells = bo_item_cells(b.groups[g].items)
+        if !bo_place(mut cells, i, x, y, size, cols) { return false }
+        compact_placements(mut cells)
+        bo_commit_items(mut b.groups[g].items, cells)
+        return true
+    }
+    let .Some(c) = b.child(id) else { return false }
+    let .Some(found) = bo_folder_at(b, c.0, c.1) else { return false }
+    let f = found
+    let cells = bo_tile_cells(f.children)
+    if !bo_place(mut cells, c.2, x, y, size, cols) { return false }
+    compact_placements(mut cells)
+    bo_commit_tiles(mut f.children, cells)
+    b.groups[c.0].items[c.1] = BoardItem.Folder(f)
+    true
+}
+
+/// Wide and Large need something to show: a folder, or an app with a live provider.
+pub fn BoardState.can_expand(b: BoardState, id: str, apps: [App]) -> bool {
+    if b.folder(id).is_some() { return true }
+    let .Some(tile) = b.app(id) else { return false }
+    for a in apps {
+        if a.key == tile.key && catalog_provider(a.source).is_some() { return true }
+    }
+    false
+}
+
+/// Resize in place. Wide and Large fall back to Medium for a tile that cannot expand.
+pub fn BoardState.resize(mut b: BoardState, id: str, size: TileSize, apps: [App]) -> bool {
+    let .Some(p) = b.layout(id) else { return false }
+    let big = size == TileSize.Wide || size == TileSize.Large
+    let next = if big && !b.can_expand(id, apps) { TileSize.Medium } else { size }
+    b.position(id, p.anchor_x, p.anchor_y, next)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tile configuration
+// ---------------------------------------------------------------------------------------------
+
+/// Replace the pinned tile that has the same instance ID, wherever it lives. The caller keeps
+/// the layout unchanged; geometry goes through `position`, `resize` or `shift_to`.
+pub fn BoardState.replace_tile(mut b: BoardState, tile: AppTile) -> bool {
+    let id = tile.layout.instance_id.clone()
+    if b.child(id) is .Some(c) {
+        let .Some(found) = bo_folder_at(b, c.0, c.1) else { return false }
+        let f = found
+        f.children[c.2] = tile.clone()
+        b.groups[c.0].items[c.1] = BoardItem.Folder(f)
+        return true
+    }
+    let .Some(r) = b.root(id) else { return false }
+    if bo_folder_at(b, r.0, r.1).is_some() { return false }
+    b.groups[r.0].items[r.1] = BoardItem.App(tile.clone())
+    true
+}
+
+pub fn BoardState.set_surface(mut b: BoardState, id: str, surface: TileSurface) -> bool {
+    let .Some(found) = b.app(id) else { return false }
+    let t = found
+    t.surface = surface
+    b.replace_tile(t)
+}
+
+pub fn BoardState.set_badge_mode(mut b: BoardState, id: str, mode: BadgeMode) -> bool {
+    let .Some(found) = b.app(id) else { return false }
+    let t = found
+    t.badge_mode = mode
+    b.replace_tile(t)
+}
+
+/// Bind a tile to an account or source. Binding also turns the live tile back on.
+pub fn BoardState.set_adapter(mut b: BoardState, id: str, adapter: AdapterBinding) -> bool {
+    let .Some(found) = b.app(id) else { return false }
+    let t = found
+    t.live_disabled = false
+    t.adapter = adapter.clone()
+    b.replace_tile(t)
+}
+
+/// Flip the live tile. Returns the new `live_disabled` value. Callers then run
+/// `reconcile_adapters` and clear the layout history, as the Rust editor does.
+pub fn BoardState.toggle_live(mut b: BoardState, id: str) -> Option<bool> {
+    let .Some(found) = b.app(id) else { return .None }
+    let t = found
+    t.live_disabled = !t.live_disabled
+    let disabled = t.live_disabled
+    if !b.replace_tile(t) { return .None }
+    .Some(disabled)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pins
+// ---------------------------------------------------------------------------------------------
+
+/// The tile that Locate and Unpin act on. A plain pin wins. A single bound launch target still
+/// counts, including one inside a folder.
+pub fn BoardState.pin_for(b: BoardState, key: str) -> Option<AppTile> {
+    let matches: Vec<AppTile> = []
+    for a in b.apps() {
+        if a.key == key { matches.push(a.clone()) }
+    }
+    if matches.is_empty() { return .None }
+    if matches.len() == 1u64 { return .Some(matches[0].clone()) }
+    for a in matches {
+        if a.adapter == AdapterBinding.None { return .Some(a.clone()) }
+    }
+    .None
+}
+
+pub fn BoardState.is_pinned(b: BoardState, key: str) -> bool {
+    b.pin_for(key).is_some()
+}
+
+/// Pin another copy even when the app is already pinned.
+pub fn BoardState.additional_pin(mut b: BoardState, key: str) -> Option<str> {
+    let a = AppTile.plain(key, 0u64)
+    if bo_reserved(b, a.layout.instance_id) {
+        let n: u64 = 1u64
+        while bo_reserved(b, "a-$key-$n") { n += 1u64 }
+        a.layout.instance_id = "a-$key-$n"
+    }
+    bo_first_group(mut b)
+    let id = a.layout.instance_id.clone()
+    if !bo_fit_into_group(mut b, 0u64, BoardItem.App(a)) { return .None }
+    bo_normalize_items(mut b.groups[0].items)
+    .Some(id)
+}
+
+/// Rust's `BoardState::pin`: refuse a key that `pin_for` already finds, avoid IDs held by
+/// recovery entries, and keep the group normalized. `BoardState.pin` in `board.blood` only
+/// checks plain pins and does neither of the other two, so edits should use this one.
+pub fn BoardState.pin_key(mut b: BoardState, key: str) -> Option<str> {
+    if b.pin_for(key).is_some() { return .None }
+    b.additional_pin(key)
+}
+
+/// Remove a tile or a whole folder.
+pub fn BoardState.unpin(mut b: BoardState, id: str) -> bool {
+    if b.root(id) is .Some(r) {
+        let g = r.0
+        let i = r.1
+        let _ = b.groups[g].items.try_remove(i)
+        bo_orphan(mut b, id)
+        bo_normalize_items(mut b.groups[g].items)
+    } else {
+        if bo_detach(mut b, id).is_none() { return false }
+    }
+    bo_dissolve(mut b)
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Folders
+// ---------------------------------------------------------------------------------------------
+
+/// Drop `source` onto `target` and turn both into a folder at the target's place.
+pub fn BoardState.create_folder(mut b: BoardState, source: str, target: str) -> Option<str> {
+    if source == target || b.folder(source).is_some() || b.folder(target).is_some() { return .None }
+    let n: u64 = 1u64
+    while bo_reserved(b, "folder-$n") { n += 1u64 }
+    let id = "folder-$n"
+    let .Some(s) = b.root(source) else { return .None }
+    if b.root(target).is_none() { return .None }
+    let .Some(first) = b.groups[s.0].items.try_remove(s.1) else { return .None }
+    let .Some(over) = bo_as_app(first) else { return .None }
+    let .Some(t) = b.root(target) else { return .None }
+    let .Some(second) = b.groups[t.0].items.try_remove(t.1) else { return .None }
+    let .Some(under) = bo_as_app(second) else { return .None }
+    if s.0 != t.0 { bo_normalize_items(mut b.groups[s.0].items) }
+    let place = bo_layout(second)
+    let cols = b.columns
+    let size = if place.anchor_x == cols - 1u16 { TileSize.Small } else { TileSize.Medium }
+    let children: Vec<AppTile> = []
+    if !bo_insert_child(mut children, under, 0u64, cols) { return .None }
+    if !bo_insert_child(mut children, over, 1u64, cols) { return .None }
+    let folder = FolderTile {
+        color: FolderColor.Default,
+        layout: Placement {
+            instance_id: id.clone(),
+            anchor_x: place.anchor_x,
+            anchor_y: place.anchor_y,
+            order: t.1,
+            size,
+        },
+        label: "New folder",
+        children,
+        last_focused_child: .None,
+    }
+    b.groups[t.0].items.push(BoardItem.Folder(folder))
+    if !b.position(id, place.anchor_x, place.anchor_y, size) { return .None }
+    bo_dissolve(mut b)
+    .Some(id)
+}
+
+pub fn BoardState.rename_folder(mut b: BoardState, id: str, label: str) -> bool {
+    let trimmed = label.trim()
+    if bo_has_control(trimmed) { return false }
+    let .Some(r) = b.root(id) else { return false }
+    let .Some(found) = bo_folder_at(b, r.0, r.1) else { return false }
+    let f = found
+    f.label = trimmed
+    b.groups[r.0].items[r.1] = BoardItem.Folder(f)
+    true
+}
+
+pub fn BoardState.set_folder_color(mut b: BoardState, id: str, color: FolderColor) -> bool {
+    let .Some(r) = b.root(id) else { return false }
+    let .Some(found) = bo_folder_at(b, r.0, r.1) else { return false }
+    let f = found
+    f.color = color
+    b.groups[r.0].items[r.1] = BoardItem.Folder(f)
+    true
+}
+
+/// Remember which child had keyboard focus. `.None` clears it.
+pub fn BoardState.set_folder_focus(mut b: BoardState, id: str, child: Option<str>) -> bool {
+    let .Some(r) = b.root(id) else { return false }
+    let .Some(found) = bo_folder_at(b, r.0, r.1) else { return false }
+    let f = found
+    if child is .Some(cid) {
+        let cells = bo_tile_cells(f.children)
+        if !bo_has_id(cells.view_of(), cid) { return false }
+    }
+    f.last_focused_child = child.clone()
+    b.groups[r.0].items[r.1] = BoardItem.Folder(f)
+    true
+}
+
+/// Move a top-level app into a folder at `index`.
+pub fn BoardState.add_to_folder(mut b: BoardState, id: str, parent: str, index: u64) -> bool {
+    let .Some(r) = b.root(id) else { return false }
+    let .Some(dest) = b.folder(parent) else { return false }
+    if b.folder(id).is_some() || index > dest.children.len() { return false }
+    let .Some(tile) = b.app(id) else { return false }
+    let _ = b.groups[r.0].items.try_remove(r.1)
+    bo_normalize_items(mut b.groups[r.0].items)
+    bo_dissolve(mut b)
+    let cols = b.columns
+    let .Some(p) = b.root(parent) else { return false }
+    let f = dest
+    // Normalizing the group can have moved the folder itself.
+    f.layout = bo_layout(b.groups[p.0].items[p.1])
+    if !bo_insert_child(mut f.children, tile, index, cols) { return false }
+    b.groups[p.0].items[p.1] = BoardItem.Folder(f)
+    true
+}
+
+/// Move a child to another slot of its own folder.
+pub fn BoardState.reorder_in_folder(mut b: BoardState, id: str, index: u64) -> bool {
+    let .Some(c) = b.child(id) else { return false }
+    let .Some(found) = bo_folder_at(b, c.0, c.1) else { return false }
+    let f = found
+    if index >= f.children.len() { return false }
+    if c.2 == index { return true }
+    let .Some(tile) = f.children.try_remove(c.2) else { return false }
+    if !bo_insert_child(mut f.children, tile, index, b.columns) { return false }
+    b.groups[c.0].items[c.1] = BoardItem.Folder(f)
+    true
+}
+
+/// Move a child back to the board: next to its folder, or to `dest`.
+pub fn BoardState.move_out(mut b: BoardState, id: str, dest: Option<(u16, u16)>) -> bool {
+    let .Some(g) = b.owner(id) else { return false }
+    let .Some(d) = bo_detach(mut b, id) else { return false }
+    let a = d.tile.clone()
+    if dest is .Some(at) {
+        let size = a.layout.size
+        b.groups[g].items.push(BoardItem.App(a))
+        return b.position(id, at.0, at.1, size)
+    }
+    a.layout.anchor_x = d.folder_x
+    a.layout.anchor_y = d.folder_y
+    if !bo_fit_into_group(mut b, g, BoardItem.App(a)) { return false }
+    bo_normalize_items(mut b.groups[g].items)
+    true
+}
+
+/// Dissolve a folder and put its children where it was. Returns the first child's ID.
+pub fn BoardState.ungroup(mut b: BoardState, id: str) -> Option<str> {
+    let .Some(r) = b.root(id) else { return .None }
+    let .Some(f) = bo_folder_at(b, r.0, r.1) else { return .None }
+    if f.children.is_empty() { return .None }
+    let _ = b.groups[r.0].items.try_remove(r.1)
+    bo_orphan(mut b, id)
+    let x = f.layout.anchor_x
+    let y = f.layout.anchor_y
+    for child in f.children {
+        let a = child.clone()
+        a.layout.anchor_x = x
+        a.layout.anchor_y = y
+        if !bo_fit_into_group(mut b, r.0, BoardItem.App(a)) { return .None }
+        let last = b.groups[r.0].items.len() - 1u64
+        let p = bo_layout(b.groups[r.0].items[last])
+        x = p.anchor_x
+        y = p.anchor_y
+    }
+    bo_normalize_items(mut b.groups[r.0].items)
+    .Some(f.children[0].layout.instance_id.clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Catalog reconciliation and validation
+// ---------------------------------------------------------------------------------------------
+
+priv fn bo_drop_stale_focus(mut f: FolderTile) {
+    let keep = match f.last_focused_child {
+        .None => true
+        .Some(id) => {
+            let cells = bo_tile_cells(f.children)
+            bo_has_id(cells.view_of(), id)
+        }
+    }
+    if !keep { f.last_focused_child = .None }
+}
+
+/// Match the board with a finished enumeration. `lookup` answers `.Some(true)` for an app that
+/// is present, `.Some(false)` for one that must be dropped, and `.None` for one that is missing
+/// for now. Missing tiles wait in `recovery`; they are never resolved by name.
+pub fn BoardState.reconcile(mut b: BoardState, lookup: str -> Option<bool>) -> bool {
+    let cols = b.columns
+    let pending = b.recovery.clone()
+    b.recovery = []
+    for r in pending {
+        if r.parent is .Some(parent) {
+            let .Some(at) = b.root(parent) else { return false }
+            let .Some(found) = bo_folder_at(b, at.0, at.1) else { return false }
+            let f = found
+            match r.item {
+                .Folder(_) => return false
+                .App(saved) => {
+                    let a = saved.clone()
+                    let cells = bo_tile_cells(f.children)
+                    let occupied = project_grid(cells.view_of(), cols)
+                    if !a.layout.fit(cols, occupied.view_of()) { return false }
+                    f.children.push(a)
+                }
+            }
+            bo_normalize_tiles(mut f.children)
+            b.groups[at.0].items[at.1] = BoardItem.Folder(f)
+            continue
+        }
+        let any_present = false
+        let all_missing = true
+        for a in r.item.apps() {
+            let hit = lookup(a.key)
+            if hit.is_some() { all_missing = false }
+            if hit == .Some(true) { any_present = true }
+        }
+        if any_present {
+            bo_first_group(mut b)
+            if !bo_fit_into_group(mut b, 0u64, r.item) { return false }
+        } else if all_missing {
+            b.recovery.push(RecoveryEntry { item: r.item.clone(), parent: .None })
+        } else {
+            // Dropped again by the pass below.
+            bo_first_group(mut b)
+            b.groups[0].items.push(r.item.clone())
+        }
+    }
+    for g in 0..b.groups.len() {
+        let items = b.groups[g].items.clone()
+        let keep: Vec<BoardItem> = []
+        for item in items {
+            match item {
+                .App(a) => {
+                    let hit = lookup(a.key)
+                    if hit == .Some(true) {
+                        keep.push(item.clone())
+                    } else if hit.is_none() {
+                        b.recovery.push(RecoveryEntry { item: item.clone(), parent: .None })
+                    }
+                }
+                .Folder(folder) => {
+                    let f = folder.clone()
+                    let present: Vec<AppTile> = []
+                    let missing: Vec<AppTile> = []
+                    let known: Vec<AppTile> = []
+                    for a in folder.children {
+                        let hit = lookup(a.key)
+                        if hit == .Some(false) { continue }
+                        known.push(a.clone())
+                        if hit.is_none() { missing.push(a.clone()) } else { present.push(a.clone()) }
+                    }
+                    if known.is_empty() { continue }
+                    if present.is_empty() {
+                        // The whole folder is waiting, so keep it together.
+                        f.children = known
+                        bo_drop_stale_focus(mut f)
+                        bo_normalize_tiles(mut f.children)
+                        b.recovery.push(RecoveryEntry { item: BoardItem.Folder(f), parent: .None })
+                        continue
+                    }
+                    let parent = f.layout.instance_id.clone()
+                    for a in missing {
+                        b.recovery.push(RecoveryEntry {
+                            item: BoardItem.App(a.clone()),
+                            parent: .Some(parent.clone()),
+                        })
+                    }
+                    f.children = present
+                    bo_normalize_tiles(mut f.children)
+                    bo_drop_stale_focus(mut f)
+                    keep.push(BoardItem.Folder(f))
+                }
+            }
+        }
+        b.groups[g].items = keep
+        bo_normalize_items(mut b.groups[g].items)
+    }
+    bo_dissolve(mut b)
+    true
+}
+
+/// Clearing several invalid bindings can produce identical plain pins. Keep the first one
+/// instead of rejecting the whole layout.
+pub fn BoardState.coalesce_plain_pins(mut b: BoardState) -> bool {
+    let seen: Set<str> = Set.new()
+    let duplicates: Vec<str> = []
+    for a in b.apps() {
+        if a.adapter == AdapterBinding.None && !seen.insert(a.key.clone()) {
+            duplicates.push(a.layout.instance_id.clone())
+        }
+    }
+    for id in duplicates {
+        if !b.unpin(id) { return false }
+    }
+    true
+}
+
+priv fn bo_valid_grid(cells: Vec<Placement>, cols: u16) -> bool {
+    for i in 0..cells.len() {
+        if cells[i].order != i || !cells[i].is_valid(cols) { return false }
+        for j in 0..i {
+            if cells[j].overlaps(cells[i]) { return false }
+        }
+    }
+    true
+}
+
+priv fn bo_valid_item(
+    item: BoardItem,
+    cols: u16,
+    mut ids: Set<str>,
+    mut bindings: Set<str>,
+    allowed: str -> bool,
+) -> bool {
+    if item is .Folder(f) {
+        if !ids.insert(f.layout.instance_id.clone()) || !f.layout.is_valid(cols) { return false }
+        if bo_has_control(f.label) || f.children.is_empty() { return false }
+        let cells = bo_tile_cells(f.children)
+        if !bo_valid_grid(cells, cols) { return false }
+        if f.last_focused_child is .Some(focus) {
+            if !bo_has_id(cells.view_of(), focus) { return false }
+        }
+    }
+    for a in item.apps() {
+        if !a.layout.is_valid(cols) || !ids.insert(a.layout.instance_id.clone()) { return false }
+        if !is_catalog_key(a.key) || !allowed(a.key) { return false }
+        let binding = "${a.key}|"
+        if a.adapter.parts() is .Some(p) {
+            let provider = p.0.clone()
+            let account = p.1.clone()
+            if !opaque_id(account) { return false }
+            binding = "${a.key}|$provider|$account"
+        }
+        // One launch target per binding, so a key has at most one plain pin.
+        if !bindings.insert(binding) { return false }
+    }
+    true
+}
+
+/// The full structural check a layout must pass before it is saved or adopted.
+pub fn BoardState.is_valid(b: BoardState, allowed: str -> bool) -> bool {
+    if b.version != 2u16 || b.columns < 4u16 || b.columns % 2u16 != 0u16 { return false }
+    let cols = b.columns
+    let group_ids: Set<str> = Set.new()
+    for g in b.groups {
+        if !opaque_id(g.id) || !group_ids.insert(g.id.clone()) { return false }
+        if bo_has_control(g.label) || g.items.is_empty() { return false }
+        let cells = bo_item_cells(g.items)
+        if !bo_valid_grid(cells, cols) { return false }
+    }
+    for r in b.recent {
+        if !is_catalog_key(r.key) { return false }
+    }
+    for r in b.recovery {
+        if r.parent is .Some(parent) {
+            if b.folder(parent).is_none() || r.item is .Folder(_) { return false }
+        }
+    }
+    let ids: Set<str> = Set.new()
+    let bindings: Set<str> = Set.new()
+    for g in b.groups {
+        for item in g.items {
+            if !bo_valid_item(item, cols, mut ids, mut bindings, allowed) { return false }
+        }
+    }
+    for r in b.recovery {
+        if !bo_valid_item(r.item, cols, mut ids, mut bindings, allowed) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+priv fn bo_key(i: u64) -> str {
+    let s: str = ""
+    s.push_hex_u64(i, 16u64)
+    s
+}
+
+// `n` medium pins, six to a row, plus their instance IDs.
+priv fn bo_sample(n: u64) -> (BoardState, Vec<str>) {
+    let b = BoardState {}
+    let ids: Vec<str> = []
+    for i in 0..n {
+        let key = bo_key(i)
+        ids.push(b.pin_key(key) ?? "")
+    }
+    (b, ids)
+}
+
+priv fn bo_put(mut b: BoardState, i: u64, size: TileSize, x: u16, y: u16) {
+    let p = bo_layout(b.groups[0].items[i])
+    p.size = size
+    p.anchor_x = x
+    p.anchor_y = y
+    let next = bo_with_layout(b.groups[0].items[i], p)
+    b.groups[0].items[i] = next
+}
+
+priv fn bo_at(b: BoardState, id: str, x: u16, y: u16) -> bool {
+    let .Some(p) = b.layout(id) else { return false }
+    p.anchor_x == x && p.anchor_y == y
+}
+
+priv fn bo_ok(b: BoardState) -> bool {
+    b.is_valid({ _ => true })
+}
+
+priv fn bo_child_count(b: BoardState, id: str) -> u64 {
+    let .Some(f) = b.folder(id) else { return 0u64 }
+    f.children.len()
+}
+
+test "tile captions and capacity" {
+    assert TileSize.Wide.caption() == "Wide (4×2)"
+    assert TileSize.Small.capacity() == 2u64
+    assert TileSize.Medium.capacity() == 4u64
+    assert TileSize.Wide.capacity() == 8u64
+    assert TileSize.Large.capacity() == 16u64
+}
+
+test "pin_key fills rows of six and refuses duplicates" {
+    let (b, ids) = bo_sample(8u64)
+    assert ids.len() == 8u64
+    assert bo_at(b, ids[5], 10u16, 0u16)
+    assert bo_at(b, ids[6], 0u16, 2u16)
+    assert b.pin_key(bo_key(3u64)).is_none()
+    assert b.is_pinned(bo_key(3u64))
+    let extra = b.additional_pin(bo_key(3u64))
+    assert extra == .Some("a-0000000000000003-1")
+    // Two plain pins of one key are not a legal layout.
+    assert !bo_ok(b)
+    assert b.coalesce_plain_pins()
+    assert bo_ok(b)
+    assert b.apps().len() == 8u64
+}
+
+test "pin_for prefers a plain pin over bound ones" {
+    let (b, ids) = bo_sample(1u64)
+    let key = bo_key(0u64)
+    assert b.set_adapter(ids[0], AdapterBinding.Spotify("one"))
+    assert b.is_pinned(key)
+    let second = b.additional_pin(key) ?? ""
+    assert (b.pin_for(key) ?? AppTile.plain("", 0u64)).layout.instance_id == second
+    assert b.set_adapter(second, AdapterBinding.Spotify("two"))
+    assert b.pin_for(key).is_none()
+    assert bo_ok(b)
+}
+
+test "position reserves the slot and displaces only what it hits" {
+    let (b, ids) = bo_sample(14u64)
+    assert b.position(ids[2], 8u16, 9u16, TileSize.Small)
+    assert b.position(ids[0], 0u16, 0u16, TileSize.Wide)
+    assert bo_at(b, ids[1], 4u16, 0u16)
+    assert bo_at(b, ids[2], 8u16, 6u16)
+    assert b.position(ids[5], 11u16, 1u16, TileSize.Large)
+    assert bo_at(b, ids[5], 8u16, 1u16)
+    assert bo_ok(b)
+    let original = b.grid(.None, 12u16)
+    for cols in [4u16, 6u16, 8u16] {
+        let cells = b.grid(.None, cols)
+        assert cells.len() == original.len()
+        for i in 0..cells.len() {
+            assert cells[i].anchor_x + cells[i].size.units().0 <= cols
+            for j in 0..i { assert !cells[j].overlaps(cells[i]) }
+        }
+    }
+    assert b.grid(.None, 12u16) == original
+}
+
+test "rows compact and previews leave the source board alone" {
+    let (b, ids) = bo_sample(2u64)
+    assert b.position(ids[1], 0u16, 30u16, TileSize.Medium)
+    assert bo_at(b, ids[1], 0u16, 2u16)
+    assert b.position(ids[0], 0u16, 0u16, TileSize.Small)
+    assert bo_at(b, ids[1], 0u16, 1u16)
+    let (base, keys) = bo_sample(13u64)
+    for src in [0u64, 12u64] {
+        let preview = base.clone()
+        assert preview.shift_to(keys[src], .None, 0u64, 0u16, 2u16, 12u16)
+        assert bo_at(preview, keys[6], 2u16, 2u16)
+        assert bo_at(preview, keys[11], 0u16, 4u16)
+        assert bo_at(preview, keys[1], 2u16, 0u16)
+        assert bo_ok(preview)
+        assert bo_at(base, keys[6], 0u16, 2u16)
+    }
+}
+
+test "a tile dropped flush against odd columns keeps its neighbours" {
+    let (b, ids) = bo_sample(5u64)
+    bo_put(mut b, 0u64, TileSize.Medium, 0u16, 0u16)
+    bo_put(mut b, 1u64, TileSize.Small, 2u16, 0u16)
+    bo_put(mut b, 2u64, TileSize.Small, 2u16, 1u16)
+    bo_put(mut b, 3u64, TileSize.Medium, 3u16, 0u16)
+    bo_put(mut b, 4u64, TileSize.Medium, 8u16, 0u16)
+    assert b.shift_to(ids[4], .None, 0u64, 5u16, 0u16, 12u16)
+    assert bo_ok(b)
+    assert bo_at(b, ids[2], 2u16, 1u16)
+    assert bo_at(b, ids[3], 3u16, 0u16)
+    assert bo_at(b, ids[4], 5u16, 0u16)
+}
+
+test "a narrow drag keeps unaffected canonical columns" {
+    let (b, ids) = bo_sample(12u64)
+    assert b.shift_to(ids[0], .None, 0u64, 2u16, 0u16, 6u16)
+    assert bo_at(b, ids[5], 10u16, 0u16)
+    assert bo_ok(b)
+}
+
+test "a sparse block keeps its hole in a new group" {
+    let (b, ids) = bo_sample(4u64)
+    for i in 0..4u64 { bo_put(mut b, i, TileSize.Small, 0u16, i.to_u16()) }
+    let grid = b.grid(.None, 12u16)
+    let picked: Vec<str> = [ids[0].clone(), ids[3].clone()]
+    let block = TileBlock.from_grid(grid.view_of(), picked.view_of()) ?? TileBlock {}
+    assert block.cells.len() == 2u64
+    assert block.span_h == 4u16
+    let key = b.new_block_group(block, 1u64, 0u16, 12u16)
+    assert key == .Some("group-2")
+    assert bo_at(b, ids[3], 0u16, 3u16)
+    assert bo_at(b, ids[1], 0u16, 0u16)
+    assert bo_ok(b)
+}
+
+test "blocks move into and out of a folder and dissolve it only when empty" {
+    let (b, ids) = bo_sample(5u64)
+    let f = b.create_folder(ids[1], ids[0]) ?? ""
+    assert f == "folder-1"
+    assert b.position(ids[2], 4u16, 0u16, TileSize.Wide)
+    let root_grid = b.grid(.None, 12u16)
+    let incoming_ids: Vec<str> = [ids[2].clone(), ids[3].clone()]
+    let incoming = TileBlock.from_grid(root_grid.view_of(), incoming_ids.view_of()) ?? TileBlock {}
+    assert b.shift_block_to(incoming, .Some(f.clone()), 0u64, 1u16, 0u16, 12u16)
+    for p in incoming.at(1u16, 0u16) {
+        assert bo_at(b, p.instance_id, p.anchor_x, p.anchor_y)
+    }
+    let folder_grid = b.grid(.Some(f.clone()), 12u16)
+    let outgoing_ids: Vec<str> = [ids[1].clone(), ids[2].clone(), ids[3].clone()]
+    let outgoing = TileBlock.from_grid(folder_grid.view_of(), outgoing_ids.view_of()) ?? TileBlock {}
+    assert b.shift_block_to(outgoing, .None, 0u64, 0u16, 2u16, 12u16)
+    assert bo_child_count(b, f) == 1u64
+    assert (b.layout(ids[2]) ?? Placement { instance_id: "" }).size == TileSize.Wide
+    assert b.shift_to(ids[0], .None, 0u64, 5u16, 0u16, 12u16)
+    assert b.folder(f).is_none()
+    assert bo_ok(b)
+}
+
+test "folder ownership, renaming, reordering and dissolution" {
+    let (b, ids) = bo_sample(4u64)
+    assert b.position(ids[0], 1u16, 0u16, TileSize.Large)
+    assert b.set_surface(ids[0], TileSurface.Light)
+    let f = b.create_folder(ids[0], ids[1]) ?? ""
+    assert b.create_folder(f, ids[2]).is_none()
+    assert b.rename_folder(f, "   ")
+    assert (b.folder(f) ?? FolderTile { layout: Placement { instance_id: "" }, label: "x" }).label == ""
+    assert !b.rename_folder(f, "a\nb")
+    assert !b.add_to_folder(f, f, 0u64)
+    assert !b.add_to_folder(ids[1], f, 0u64)
+    assert b.add_to_folder(ids[2], f, 0u64)
+    assert b.reorder_in_folder(ids[0], 0u64)
+    assert b.child(ids[0]) is .Some(_)
+    assert b.position(f, 0u16, 0u16, TileSize.Small)
+    assert b.set_folder_color(f, FolderColor.Teal)
+    assert b.set_folder_focus(f, .Some(ids[1].clone()))
+    assert !b.set_folder_focus(f, .Some(ids[3].clone()))
+    assert bo_ok(b)
+    let before = b.clone()
+    assert b.unpin(ids[1])
+    assert b.unpin(ids[2])
+    assert bo_child_count(b, f) == 1u64
+    assert b.move_out(ids[0], .None)
+    assert b.folder(f).is_none()
+    let tile = b.app(ids[0]) ?? AppTile.plain("", 0u64)
+    assert tile.surface == TileSurface.Light
+    assert tile.layout.size == TileSize.Large
+    assert before.ungroup(f).is_some()
+    assert before.root_count() == 4u64
+    assert bo_ok(before)
+}
+
+test "groups transfer, reorder, merge and dissolve" {
+    let (b, ids) = bo_sample(8u64)
+    let g = b.new_group(ids[6], 1u64) ?? ""
+    assert g == "group-2"
+    assert b.move_to_group(ids[7], g)
+    assert b.rename_group(g, " Games ")
+    assert b.groups[1].label == "Games"
+    assert !b.rename_group(g, "a\tb")
+    assert b.shift_to(ids[0], .None, 1u64, 0u16, 0u16, 12u16)
+    assert bo_at(b, ids[6], 2u16, 0u16)
+    assert b.position(ids[0], 0u16, 0u16, TileSize.Wide)
+    let f = b.create_folder(ids[0], ids[2]) ?? ""
+    assert b.add_to_folder(ids[7], f, 0u64)
+    assert b.move_to_group(f, g)
+    assert b.move_out(ids[0], .None)
+    assert b.owner(ids[0]) == .Some(1u64)
+    assert b.ungroup(f).is_some()
+    assert b.owner(ids[2]) == .Some(1u64)
+    assert b.reorder_group(g, 0u64)
+    assert b.group_index(g) == .Some(0u64)
+    assert b.reorder_group(g, 1u64)
+    assert b.merge_above(g) == .Some("group-1")
+    assert b.groups.len() == 1u64
+    assert b.apps().len() == 8u64
+    assert bo_ok(b)
+    let solo = b.new_group(ids[1], 1u64) ?? ""
+    assert b.unpin(ids[1])
+    assert b.group_index(solo).is_none()
+    assert b.delete_group("group-1")
+    assert b.groups.is_empty()
+}
+
+test "resize falls back to Medium without a live provider" {
+    let (b, ids) = bo_sample(2u64)
+    let none: Vec<App> = []
+    assert b.resize(ids[0], TileSize.Large, none.view_of())
+    assert (b.layout(ids[0]) ?? Placement { instance_id: "", size: TileSize.Small }).size == TileSize.Medium
+    assert b.resize(ids[0], TileSize.Small, none.view_of())
+    assert (b.layout(ids[0]) ?? Placement { instance_id: "" }).size == TileSize.Small
+    let f = b.create_folder(ids[0], ids[1]) ?? ""
+    assert b.resize(f, TileSize.Wide, none.view_of())
+    assert (b.layout(f) ?? Placement { instance_id: "" }).size == TileSize.Wide
+    assert bo_ok(b)
+}
+
+test "live toggle and binding" {
+    let (b, ids) = bo_sample(1u64)
+    assert b.toggle_live(ids[0]) == .Some(true)
+    assert b.set_adapter(ids[0], AdapterBinding.Weather("auto-1"))
+    assert !(b.app(ids[0]) ?? AppTile.plain("", 0u64)).live_disabled
+    assert b.set_badge_mode(ids[0], BadgeMode.Count)
+    assert (b.app(ids[0]) ?? AppTile.plain("", 0u64)).badge_mode == BadgeMode.Count
+    assert b.toggle_live("missing").is_none()
+}
+
+test "undo and redo restore the layout but keep theme and history" {
+    let (b, ids) = bo_sample(5u64)
+    let f = b.create_folder(ids[0], ids[1]) ?? ""
+    let before = b.clone()
+    let history = LayoutHistory {}
+    history.record(b)
+    assert b.add_to_folder(ids[2], f, 0u64)
+    history.record(b)
+    assert b.ungroup(f).is_some()
+    b.dark = true
+    b.opened(bo_key(1u64), 123u64)
+    assert history.undo(mut b)
+    assert bo_child_count(b, f) == 3u64
+    assert history.undo(mut b)
+    assert b.groups == before.groups
+    assert !history.undo(mut b)
+    assert b.dark
+    assert b.recent.len() == 1u64
+    assert history.redo(mut b)
+    assert bo_child_count(b, f) == 3u64
+}
+
+test "missing apps wait in recovery and return to their folder" {
+    let (b, ids) = bo_sample(3u64)
+    let f = b.create_folder(ids[0], ids[1]) ?? ""
+    let gone = bo_key(1u64)
+    assert b.reconcile({ k => if k == gone { .None } else { .Some(true) } })
+    assert b.recovery.len() == 1u64
+    assert b.app(ids[1]).is_none()
+    assert bo_ok(b)
+    assert b.reconcile({ _ => .Some(true) })
+    assert bo_child_count(b, f) == 2u64
+    assert b.reconcile({ _ => .None })
+    assert b.groups.is_empty()
+    assert b.reconcile({ _ => .Some(true) })
+    assert bo_ok(b)
+    assert b.apps().len() == 3u64
+    assert b.reconcile({ _ => .Some(false) })
+    assert b.groups.is_empty()
+    assert b.recovery.is_empty()
+}
+
+test "pack_in_order keeps source order across wide tiles" {
+    let (b, ids) = bo_sample(3u64)
+    b.columns = 6u16
+    bo_put(mut b, 0u64, TileSize.Wide, 0u16, 0u16)
+    bo_put(mut b, 1u64, TileSize.Wide, 4u16, 0u16)
+    bo_put(mut b, 2u64, TileSize.Medium, 8u16, 0u16)
+    assert b.pack_in_order()
+    assert bo_at(b, ids[0], 0u16, 0u16)
+    assert bo_at(b, ids[1], 0u16, 2u16)
+    assert bo_at(b, ids[2], 4u16, 2u16)
+    assert bo_ok(b)
+}
+
+test "tray_row pushes a straddling neighbour below the cut" {
+    let grid: Vec<Placement> = [
+        Placement { instance_id: "folder-1", size: TileSize.Medium },
+        Placement { instance_id: "tall", anchor_x: 2u16, order: 1u64, size: TileSize.Large },
+    ]
+    assert tray_row(mut grid, "folder-1", 12u16, .None) == .Some(2u16)
+    assert grid[1].anchor_y == 2u16
+    assert tray_row(mut grid, "missing", 12u16, .None).is_none()
+}

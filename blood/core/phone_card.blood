@@ -1,0 +1,1128 @@
+namespace core
+
+// Port of `src/phone_card.rs`: a deliberately small reader for Phone Link's Start card.
+// No generic card interpreter, network requests, image paths, persistence or diagnostics.
+// Phone Link publishes one AdaptiveCard JSON file; there is no database behind it.
+
+pub const PHONE_CARD_LIMIT: u64 = 2097152
+/// Seconds-scale refresh used when no directory change arrives, in nanoseconds.
+pub const PHONE_REFRESH_NS: u64 = 30000000000
+/// A change waits this long so a half-written card settles, in nanoseconds.
+pub const PHONE_SETTLE_NS: u64 = 150000000
+priv const PC_RETRY_NS: u64 = 200000000
+priv const PC_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub struct PhoneCard {
+    pub hero_images: Vec<Icon> = []
+    pub hero_url: Option<str> = .None
+    pub hero_tooltip: Option<str> = .None
+    pub device_title: str = ""
+    pub status_items: Vec<PhoneBadge> = []
+    pub actions: Vec<PhoneAction> = []
+    pub recent_heading: Option<str> = .None
+    pub recent: Vec<PhoneRecent> = []
+    pub overflow_actions: Vec<PhoneOverflow> = []
+}
+
+/// An icon with its dark-theme variant when it is a single neutral ink.
+pub struct PhoneIcon {
+    pub pixels: Icon
+    pub dark_icon: Option<Icon> = .None
+    pub is_mono: bool = false
+    pub needs_backing: bool = false
+}
+
+pub struct PhoneBadge {
+    pub icon: Option<PhoneIcon> = .None
+    pub text: Option<str> = .None
+    pub tooltip: str = ""
+}
+
+pub struct PhoneAction {
+    pub icon: PhoneIcon
+    pub label: str = ""
+    pub tooltip: str = ""
+    pub url: str = ""
+}
+
+/// A recent message, call, notification or photo row.
+pub struct PhoneRecent {
+    pub icon: Icon = Icon {}
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub tooltip: str = ""
+    pub url: str = ""
+    pub preview: Option<PhonePreview> = .None
+}
+
+@derive(Eq)
+pub struct PhonePreview {
+    pub heading: str = ""
+    pub body: str = ""
+    pub time: str = ""
+    pub counter: str = ""
+}
+
+@derive(Eq)
+pub struct PhoneOverflow {
+    pub title: str = ""
+    pub glyph: str = ""
+    pub settings: bool = false
+    pub url: str = ""
+}
+
+/// A link on the card. Indexes belong to the snapshot that was displayed.
+@derive(Copy, Eq)
+pub enum PhoneLink {
+    Hero
+    Action(u64)
+    Recent(u64)
+    Overflow(u64)
+}
+
+@derive(Copy, Eq)
+pub enum PhoneBluetooth {
+    NoDevice
+    Disconnected
+    Connected
+    Ambiguous
+    Failed
+}
+
+// ---------------------------------------------------------------------------
+// Card accessors
+// ---------------------------------------------------------------------------
+
+priv fn pc_positive_u32(s: str) -> Option<u32> {
+    let n = pc_u32(s)?
+    if n > 0 { .Some(n) } else { .None }
+}
+
+priv fn pc_u32(s: str) -> Option<u32> {
+    let n = std.text.parse_u64(s) catch { _ => return .None }
+    if n > 4294967295 { return .None }
+    .Some(n.to_u32())
+}
+
+/// Splits at the first `sep`.
+priv fn pc_split(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) catch { NotFound => return .None }
+    .Some((s[0..at].clone(), s[at + sep.len()..s.len()].clone()))
+}
+
+/// Splits at the last `sep`.
+priv fn pc_rsplit(s: str, sep: str) -> Option<(str, str)> {
+    let at = std.text.rfind(s, sep) catch { NotFound => return .None }
+    .Some((s[0..at].clone(), s[at + sep.len()..s.len()].clone()))
+}
+
+priv fn pc_after(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+/// Unread notifications across rows that carry a preview.
+pub fn PhoneCard.notification_count(c: PhoneCard) -> u32 {
+    let sum: u32 = 0
+    for r in c.recent {
+        let .Some(p) = r.preview.clone() else { continue }
+        let n: Option<u32> = .None
+        if pc_rsplit(p.counter, " of ") is .Some(parts) { n = pc_positive_u32(parts.1.trim()) }
+        if n.is_none() {
+            if pc_after(r.subtitle, "New notifications:") is .Some(rest) {
+                let words = rest.split_whitespace()
+                if !words.is_empty() { n = pc_positive_u32(words[0]) }
+            }
+        }
+        sum = std.u32.saturating_add(sum, n ?? 1)
+    }
+    sum
+}
+
+pub fn PhoneCard.url(c: PhoneCard, link: PhoneLink) -> Option<str> {
+    match link {
+        .Hero => c.hero_url.clone()
+        .Action(i) => if i < c.actions.len() { .Some(c.actions[i].url.clone()) } else { .None }
+        .Recent(i) => if i < c.recent.len() { .Some(c.recent[i].url.clone()) } else { .None }
+        .Overflow(i) => {
+            if i < c.overflow_actions.len() { .Some(c.overflow_actions[i].url.clone()) } else { .None }
+        }
+    }
+}
+
+/// Battery percentage, read from the status badge that shows a percent.
+pub fn PhoneCard.battery(c: PhoneCard) -> Option<u8> {
+    for b in c.status_items {
+        let .Some(raw) = b.text.clone() else { continue }
+        let t = raw.trim()
+        if !t.ends_with("%") { continue }
+        let digits = t[0..t.len() - 1].trim()
+        if pc_u32(digits) is .Some(n) && n <= 100 { return .Some(n.to_u8()) }
+    }
+    .None
+}
+
+/// Focus keys in display order. The overflow button is always last.
+pub fn PhoneCard.focus_keys(c: PhoneCard) -> Vec<str> {
+    let keys: Vec<str> = []
+    if c.hero_url.is_some() { keys.push("phone-preview") }
+    for i in 0..c.actions.len() { keys.push("phone-action-$i") }
+    for i in 0..c.recent.len() { keys.push("phone-recent-$i") }
+    keys.push("phone-more")
+    keys
+}
+
+/// The focus key above or below `current`; `.None` when focus is outside the card.
+pub fn PhoneCard.navigate(c: PhoneCard, current: str, down: bool) -> Option<str> {
+    let keys = c.focus_keys()
+    for i in 0..keys.len() {
+        if keys[i] == current {
+            let next = if down { std.num.min(i + 1, keys.len() - 1) } else { std.u64.saturating_sub(i, 1) }
+            return .Some(keys[next].clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// URI allowlist
+// ---------------------------------------------------------------------------
+
+/// Unicode control characters and whitespace.
+priv fn pc_blank(c: u64) -> bool {
+    if c <= 0x20 || (c >= 0x7f && c <= 0xa0) || c == 0x1680 { return true }
+    if c >= 0x2000 && c <= 0x200a { return true }
+    c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// Only Phone Link and Windows Settings URIs may leave the card.
+pub fn phone_uri_allowed(uri: str) -> bool {
+    let .Some(parts) = pc_split(uri, ":") else { return false }
+    let scheme = std.text.ascii_lower_str(parts.0)
+    if scheme != "ms-phone" && scheme != "ms-settings" { return false }
+    let units: u64 = 0
+    for ch in uri.chars() {
+        let c = ch.to_u64()
+        if pc_blank(c) { return false }
+        units += if c > 0xffff { 2 } else { 1 }
+    }
+    units <= 2048
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+/// UTF-8 length of a code point.
+priv fn pc_width(c: u64) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv fn pc_kind(v: SVal) -> str { v.str_field("type") ?? "" }
+
+priv fn pc_items(v: SVal, key: str) -> Option<Vec<SVal>> {
+    let field = v.get(key)?
+    match field {
+        .Arr(xs) => .Some(xs.clone())
+        _ => .None
+    }
+}
+
+/// Trimmed, non-empty text capped at 2048 characters.
+priv fn pc_text(v: SVal, field: str) -> Option<str> {
+    let raw = v.str_field(field)?
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let count: u64 = 0
+    let end: u64 = 0
+    for ch in s.chars() {
+        if count == 2048 { return .Some(s[0..end].clone()) }
+        end += pc_width(ch.to_u64())
+        count += 1
+    }
+    .Some(s)
+}
+
+priv fn pc_tip(v: SVal) -> Option<str> {
+    let tip = pc_text(v, "tooltip")
+    if tip.is_some() { return tip }
+    pc_text(v, "altText")
+}
+
+priv fn pc_style(v: SVal, name: str) -> bool {
+    (v.str_field("customStyle") ?? "") == name || (v.str_field("style") ?? "") == name
+}
+
+/// The allowed target of an `Action.OpenUrl`.
+priv fn pc_url(action: Option<SVal>) -> Option<str> {
+    let a = action?
+    let uri = a.str_field("url")?
+    if pc_kind(a) != "Action.OpenUrl" || !phone_uri_allowed(uri) { return .None }
+    .Some(uri)
+}
+
+/// Walks layout children only. A preview has its own scope and cannot supply a parent
+/// row's title, link or icon.
+priv fn pc_walk(v: SVal, mut out: Vec<SVal>, depth: u64) -> bool {
+    if depth > 20 || out.len() >= 4096 { return false }
+    out.push(v.clone())
+    let .Some(kind) = v.str_field("type") else { return false }
+    let field = if kind == "AdaptiveCard" {
+        "body"
+    } else if kind == "Container" || kind == "Column" {
+        "items"
+    } else if kind == "ColumnSet" {
+        "columns"
+    } else if kind == "ImageSet" {
+        "images"
+    } else {
+        return true
+    }
+    let .Some(children) = pc_items(v, field) else { return true }
+    for c in children {
+        if !pc_walk(c, mut out, depth + 1) { return false }
+    }
+    true
+}
+
+priv fn pc_nodes(v: SVal) -> Option<Vec<SVal>> {
+    let out: Vec<SVal> = []
+    if pc_walk(v, mut out, 0) { .Some(out) } else { .None }
+}
+
+priv fn pc_first(nodes: Vec<SVal>, kind: str) -> Option<SVal> {
+    for n in nodes {
+        if pc_kind(n) == kind { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn pc_first_tip(nodes: Vec<SVal>) -> Option<str> {
+    for n in nodes {
+        let tip = pc_tip(n)
+        if tip.is_some() { return tip }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Embedded images
+// ---------------------------------------------------------------------------
+
+priv fn pc_digit(b: u8) -> Option<u32> {
+    for i in 0..PC_ALPHABET.len() {
+        if PC_ALPHABET.byte(i) == b { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Strict padded base64: rejects stray bits, inner padding and missing padding.
+priv fn pc_base64(s: str) -> Option<Vec<u8>> {
+    if s.is_empty() || s.len() > PHONE_CARD_LIMIT || s.len() % 4 != 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len() / 4 * 3)
+    let i: u64 = 0
+    while i < s.len() {
+        let last = i + 4 == s.len()
+        let a = pc_digit(s.byte(i))?
+        let b = pc_digit(s.byte(i + 1))?
+        out.push_byte(((a << 2) | (b >> 4)).to_u8())
+        if last && s.byte(i + 2) == '=' && s.byte(i + 3) == '=' && (b & 15) == 0 { break }
+        let c = pc_digit(s.byte(i + 2))?
+        out.push_byte((((b << 4) & 0xff) | (c >> 2)).to_u8())
+        if last && s.byte(i + 3) == '=' && (c & 3) == 0 { break }
+        let d = pc_digit(s.byte(i + 3))?
+        out.push_byte((((c << 6) & 0xff) | d).to_u8())
+        i += 4
+    }
+    .Some(out.into_vec())
+}
+
+/// Size after fitting inside a `bound` square, never enlarging.
+priv fn pc_fit(w: u32, h: u32, bound: u32) -> (u32, u32) {
+    let long = std.num.max(w, h)
+    if long <= bound || long == 0 { return (w, h) }
+    let scale = bound.to_f64() / long.to_f64()
+    let fw = std.num.max((w.to_f64() * scale).round().to_u64(), 1)
+    let fh = std.num.max((h.to_f64() * scale).round().to_u64(), 1)
+    (std.num.min(fw, bound.to_u64()).to_u32(), std.num.min(fh, bound.to_u64()).to_u32())
+}
+
+/// Decodes a data URI. The declared subtype is ignored because Phone Link labels JPEG
+/// photos as PNG. Remote and file URLs are never followed.
+priv fn pc_image(node: SVal, bound: u32) -> Option<Icon> {
+    let raw = node.str_field("url")?
+    let parts = pc_split(raw, ",")?
+    if !parts.0.starts_with("data:image/") || !parts.0.ends_with(";base64") { return .None }
+    let bytes = pc_base64(parts.1)?
+    let full = image.decode(bytes.view_of(), image.Caps.default()) catch { _ => return .None }
+    if full.w == 0 || full.h == 0 { return .None }
+    let size = pc_fit(full.w, full.h, bound)
+    if size.0 == full.w && size.1 == full.h {
+        return .Some(Icon { w: full.w, h: full.h, rgba: full.pixels.clone() })
+    }
+    let small = image.resize(full, size.0, size.1) catch { _ => return .None }
+    .Some(Icon { w: small.w, h: small.h, rgba: small.pixels.clone() })
+}
+
+/// All visible ink must be neutral and dark. Even one saturated pixel disqualifies a
+/// badged icon. Never run this on a thumbnail or hero.
+priv fn pc_themed(pixels: Icon) -> PhoneIcon {
+    let ink: u64 = 0
+    let other: u64 = 0
+    let count = pixels.rgba.len() / 4
+    for i in 0..count {
+        let r = pixels.rgba[i * 4]
+        let g = pixels.rgba[i * 4 + 1]
+        let b = pixels.rgba[i * 4 + 2]
+        let alpha = pixels.rgba[i * 4 + 3].to_u64()
+        if alpha == 0 { continue }
+        let hi = std.num.max(r, std.num.max(g, b))
+        let lo = std.num.min(r, std.num.min(g, b))
+        if hi > 128 || hi - lo > 12 { other += alpha } else { ink += alpha }
+    }
+    let mono = ink > 0 && other == 0
+    let dark: Option<Icon> = .None
+    if mono {
+        let rgba = pixels.rgba.clone()
+        for i in 0..count {
+            rgba[i * 4] = 248
+            rgba[i * 4 + 1] = 250
+            rgba[i * 4 + 2] = 255
+        }
+        dark = .Some(Icon { w: pixels.w, h: pixels.h, rgba: rgba })
+    }
+    PhoneIcon { pixels: pixels.clone(), dark_icon: dark, is_mono: mono, needs_backing: other > 0 && ink > other }
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+priv fn pc_preview(v: SVal) -> Option<PhonePreview> {
+    if pc_kind(v) != "AdaptiveCard" { return .None }
+    let all = pc_nodes(v)?
+    let heading: Option<str> = .None
+    let body: Option<str> = .None
+    let footer: Vec<str> = []
+    // Blocks are consumed in order: heading, then body, then the footer texts.
+    for n in all {
+        if pc_kind(n) != "TextBlock" { continue }
+        if heading.is_none() {
+            if pc_style(n, "previewHeading") { heading = .Some(pc_text(n, "text")?) }
+        } else if body.is_none() {
+            if pc_style(n, "previewBody") { body = .Some(pc_text(n, "text")?) }
+        } else if pc_text(n, "text") is .Some(t) {
+            footer.push(t)
+        }
+    }
+    .Some(PhonePreview {
+        heading: heading?,
+        body: body?,
+        time: footer.get_cloned(0) ?? "",
+        counter: footer.get_cloned(1) ?? "",
+    })
+}
+
+priv struct PcRow {
+    url: str
+    tooltip: str
+    icon: SVal
+    labels: Vec<str>
+}
+
+priv fn pc_row(v: SVal) -> Option<PcRow> {
+    if pc_kind(v) != "ColumnSet" { return .None }
+    let url = pc_url(v.get("selectAction"))?
+    let layout = pc_nodes(v)?
+    let icon = pc_first(layout, "Image")?
+    let labels: Vec<str> = []
+    for n in layout {
+        if labels.len() == 2 { break }
+        if pc_kind(n) != "TextBlock" { continue }
+        if pc_text(n, "text") is .Some(t) { labels.push(t) }
+    }
+    if labels.is_empty() { return .None }
+    let tooltip = pc_tip(v) ?? labels[0].clone()
+    .Some(PcRow { url: url, tooltip: tooltip, icon: icon, labels: labels })
+}
+
+// ---------------------------------------------------------------------------
+// English copy for a localized card
+// ---------------------------------------------------------------------------
+
+priv struct PcCopy {
+    label: str
+    tip: str
+}
+
+priv fn pc_action_word(s: str) -> Option<PcCopy> {
+    if s == "messages" || s == "messaging" || s == "Zprávy" || s == "Messages" {
+        return .Some(PcCopy { label: "Messages", tip: "Open Messages in Phone Link" })
+    }
+    if s == "calls" || s == "calling" || s == "Volání" || s == "Calls" {
+        return .Some(PcCopy { label: "Calls", tip: "Open Calls in Phone Link" })
+    }
+    if s == "photos" || s == "Fotky" || s == "Fotografie" || s == "Photos" {
+        return .Some(PcCopy { label: "Photos", tip: "Open Photos in Phone Link" })
+    }
+    let files: [str; 6] = ["filetransfer", "send-files", "sendfiles", "Odeslat soubory", "Poslat soubory", "Send files"]
+    for f in files {
+        if s == f { return .Some(PcCopy { label: "Send files", tip: "Send files to your phone" }) }
+    }
+    .None
+}
+
+/// Names an action from its URI, then from its label.
+priv fn pc_action_copy(url: str, label: str) -> Option<PcCopy> {
+    let path = std.text.ascii_lower_str(url)
+    if pc_after(path, "ms-phone:") is .Some(rest) {
+        let from: u64 = 0
+        for i in 0..rest.len() + 1 {
+            let end = i == rest.len()
+            let cut = end
+            if !end {
+                let b = rest.byte(i)
+                cut = b == '/' || b == '?' || b == '&' || b == '='
+            }
+            if !cut { continue }
+            let word = pc_action_word(rest[from..i])
+            if word.is_some() { return word }
+            from = i + 1
+        }
+    }
+    pc_action_word(label)
+}
+
+priv fn pc_chrome(s: str) -> str {
+    let table: [(str, str); 18] = [
+        ("Poslední", "Recent"),
+        ("Baterie", "Battery"),
+        ("Úroveň baterie", "Battery level"),
+        ("Stav baterie", "Battery level"),
+        ("Připojeno", "Connected"),
+        ("Odpojeno", "Disconnected"),
+        ("Bluetooth zapnuto", "Bluetooth on"),
+        ("Bluetooth zapnutý", "Bluetooth on"),
+        ("Bluetooth vypnuto", "Bluetooth off"),
+        ("Bluetooth vypnutý", "Bluetooth off"),
+        ("Bluetooth připojeno", "Bluetooth connected"),
+        ("Otevřít obrazovku telefonu", "Open phone screen"),
+        ("Otevřít Propojení s telefonem", "Open Phone Link"),
+        ("Odeslat soubory", "Send files"),
+        ("Poslat soubory", "Send files"),
+        ("Nastavení nabídky Start", "Start settings"),
+        ("Skrýt mobilní zařízení", "Hide mobile device"),
+        ("Spravovat mobilní zařízení", "Manage mobile devices"),
+    ]
+    for row in table {
+        if s == row.0 { return row.1.clone() }
+    }
+    if s == "Nastavení" || s == "Nastavení Propojení s telefonem" { return "Phone Link settings" }
+    if pc_after(s, "Baterie: ") is .Some(level) { return "Battery: $level" }
+    s.clone()
+}
+
+priv fn pc_chrome_opt(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(t) => .Some(pc_chrome(t))
+        .None => .None
+    }
+}
+
+priv fn pc_wall_time(s: str) -> bool {
+    if !s.contains(":") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ':' && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn pc_when(s: str) -> str {
+    if s == "Právě teď" || s == "Teď" { return "Just now" }
+    if pc_after(s, "Dnes v ") is .Some(t) && pc_wall_time(t) { return "Today at $t" }
+    if pc_after(s, "Včera v ") is .Some(t) && pc_wall_time(t) { return "Yesterday at $t" }
+    if pc_after(s, "Před ") is .Some(rest) && rest.ends_with(" min") {
+        let n = rest[0..rest.len() - 4].clone()
+        if pc_u32(n).is_some() { return "${n}m ago" }
+    }
+    s.clone()
+}
+
+priv fn pc_recent_label(label: str) -> str {
+    if label == "Nová fotka" { return "New photo" }
+    if label == "Nové oznámení" { return "New notification" }
+    if label == "Zmeškaný hovor" { return "Missed call" }
+    if label == "Příchozí hovor" { return "Incoming call" }
+    if label == "Odchozí hovor" { return "Outgoing call" }
+    if pc_split(label, ": ") is .Some(p) {
+        if (p.0 == "Nová oznámení" || p.0 == "Nových oznámení") && pc_u32(p.1).is_some() {
+            return "New notifications: ${p.1}"
+        }
+    }
+    if pc_split(label, " ") is .Some(p) {
+        let known = p.1 == "nové oznámení" || p.1 == "nová oznámení" || p.1 == "nových oznámení"
+        if known && pc_u32(p.0) is .Some(n) {
+            return if n == 1 { "1 new notification" } else { "$n new notifications" }
+        }
+    }
+    pc_when(label)
+}
+
+priv fn pc_recent_copy(s: str) -> str {
+    if pc_split(s, " · ") is .Some(p) {
+        return "${pc_recent_label(p.0)} · ${pc_when(p.1)}"
+    }
+    pc_recent_label(s)
+}
+
+priv fn pc_counter(s: str) -> str {
+    let parts = pc_split(s, " z(e) ")
+    if parts.is_none() { parts = pc_split(s, " z ") }
+    if parts is .Some(p) {
+        if pc_u32(p.0).is_some() && pc_u32(p.1).is_some() { return "${p.0} of ${p.1}" }
+    }
+    s.clone()
+}
+
+/// Translates Phone Link's own chrome. App and contact titles, preview headings and
+/// bodies are opaque; only photo rows have a generated title.
+priv fn pc_english(mut c: PhoneCard) {
+    if pc_after(c.device_title, "Zařízení ") is .Some(rest) {
+        if pc_rsplit(rest, " uživatele ") is .Some(p) && !p.0.is_empty() && !p.1.is_empty() {
+            c.device_title = "${p.1}'s ${p.0}"
+        }
+    }
+    c.hero_tooltip = pc_chrome_opt(c.hero_tooltip)
+    for i in 0..c.status_items.len() {
+        c.status_items[i].tooltip = pc_chrome(c.status_items[i].tooltip)
+        c.status_items[i].text = pc_chrome_opt(c.status_items[i].text)
+    }
+    for i in 0..c.actions.len() {
+        if pc_action_copy(c.actions[i].url, c.actions[i].label) is .Some(copy) {
+            c.actions[i].label = copy.label.clone()
+            c.actions[i].tooltip = copy.tip.clone()
+        }
+    }
+    c.recent_heading = pc_chrome_opt(c.recent_heading)
+    for i in 0..c.recent.len() {
+        let url = c.recent[i].url.clone()
+        let photo = url == "ms-phone:photos" || url.starts_with("ms-phone:photos?")
+        if photo || c.recent[i].tooltip != c.recent[i].title {
+            c.recent[i].tooltip = pc_recent_copy(c.recent[i].tooltip)
+        }
+        if photo { c.recent[i].title = pc_recent_copy(c.recent[i].title) }
+        c.recent[i].subtitle = pc_recent_copy(c.recent[i].subtitle)
+        if c.recent[i].preview.clone() is .Some(p) {
+            c.recent[i].preview = .Some(PhonePreview {
+                heading: p.heading.clone(),
+                body: p.body.clone(),
+                time: pc_when(p.time),
+                counter: pc_counter(p.counter),
+            })
+        }
+    }
+    for i in 0..c.overflow_actions.len() {
+        c.overflow_actions[i].title = pc_chrome(c.overflow_actions[i].title)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+priv fn pc_status_badge(col: SVal) -> Option<PhoneBadge> {
+    let layout = pc_nodes(col)?
+    let badge = PhoneBadge { tooltip: pc_first_tip(layout) ?? "" }
+    if pc_first(layout, "Image") is .Some(n) {
+        if pc_image(n, 64) is .Some(px) { badge.icon = .Some(pc_themed(px)) }
+    }
+    if pc_first(layout, "TextBlock") is .Some(n) { badge.text = pc_text(n, "text") }
+    .Some(badge)
+}
+
+/// First visible character of a glyph string, or the default "open" glyph.
+priv fn pc_glyph(v: SVal) -> str {
+    let fallback = std.text.from_utf8_lossy([0xee, 0xa2, 0xa7])
+    let raw = v.str_field("glyph") ?? ""
+    for ch in raw.chars() {
+        let c = ch.to_u64()
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return fallback }
+        return raw[0..pc_width(c)].clone()
+    }
+    fallback
+}
+
+/// Parses a companion card. `.None` for an unknown layout or an incomplete card, so a
+/// partly written file never replaces a good snapshot.
+pub fn parse_phone_card(bytes: [u8]) -> Option<PhoneCard> {
+    if bytes.len() > PHONE_CARD_LIMIT { return .None }
+    let bom = bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf
+    let card = sval_parse(if bom { bytes[3..bytes.len()] } else { bytes })?
+    if pc_kind(card) != "AdaptiveCard" || (card.str_field("version") ?? "") != "1.1" { return .None }
+    let body = pc_items(card, "body")?
+    let sets: Vec<SVal> = []
+    for n in body {
+        if pc_kind(n) == "ColumnSet" { sets.push(n.clone()) }
+    }
+    if sets.len() < 2 { return .None }
+    let out = PhoneCard {}
+
+    let hero = pc_nodes(sets[0])?
+    let stack: Option<SVal> = .None
+    for n in hero {
+        if stack.is_none() && pc_kind(n) == "ImageSet" && (n.bool_field("stacked") ?? false) {
+            stack = .Some(n.clone())
+        }
+        if out.hero_url.is_none() { out.hero_url = pc_url(n.get("selectAction")) }
+    }
+    let photos = pc_items(stack?, "images")?
+    for i in 0..std.num.min(photos.len(), 4) {
+        if pc_image(photos[i], 256) is .Some(px) { out.hero_images.push(px) }
+    }
+    if out.hero_images.is_empty() { return .None }
+    out.hero_tooltip = pc_first_tip(hero)
+    out.device_title = pc_text(pc_first(body, "TextBlock")?, "text")?
+
+    let columns = pc_items(sets[1], "columns")?
+    for i in 0..std.num.min(columns.len(), 24) {
+        let badge = pc_status_badge(columns[i])?
+        if badge.icon.is_some() || badge.text.is_some() { out.status_items.push(badge) }
+    }
+
+    let area: Option<SVal> = .None
+    for n in body {
+        if area.is_none() && pc_kind(n) == "Container" && pc_style(n, "scroll") { area = .Some(n.clone()) }
+    }
+    let scroll = pc_nodes(area?)?
+    let lists: Vec<SVal> = []
+    let heading: Option<SVal> = .None
+    for n in scroll {
+        if pc_kind(n) == "Container" && pc_style(n, "list") { lists.push(n.clone()) }
+        if heading.is_none() && pc_kind(n) == "TextBlock" && pc_style(n, "heading") { heading = .Some(n.clone()) }
+    }
+    if lists.is_empty() { return .None }
+    let action_rows = pc_items(lists[0], "items")?
+    for i in 0..std.num.min(action_rows.len(), 12) {
+        let .Some(row) = pc_row(action_rows[i]) else { continue }
+        let .Some(px) = pc_image(row.icon, 64) else { continue }
+        out.actions.push(PhoneAction {
+            icon: pc_themed(px),
+            label: row.labels[0].clone(),
+            tooltip: row.tooltip.clone(),
+            url: row.url.clone(),
+        })
+    }
+    if out.actions.is_empty() { return .None }
+    if heading is .Some(n) { out.recent_heading = pc_text(n, "text") }
+
+    if lists.len() > 1 {
+        let rows = pc_items(lists[1], "items") ?? []
+        for i in 0..std.num.min(rows.len(), 64) {
+            let .Some(row) = pc_row(rows[i]) else { continue }
+            let .Some(px) = pc_image(row.icon, 96) else { continue }
+            let preview: Option<PhonePreview> = .None
+            if rows[i].get("preview") is .Some(p) { preview = pc_preview(p) }
+            out.recent.push(PhoneRecent {
+                icon: px,
+                title: row.labels[0].clone(),
+                subtitle: row.labels.get_cloned(1) ?? "",
+                tooltip: row.tooltip.clone(),
+                url: row.url.clone(),
+                preview: preview,
+            })
+        }
+    }
+
+    let extra = pc_items(card, "companionActions") ?? []
+    let settings: Vec<PhoneOverflow> = []
+    for i in 0..std.num.min(extra.len(), 16) {
+        let .Some(url) = pc_url(.Some(extra[i].clone())) else { continue }
+        let .Some(title) = pc_text(extra[i], "title") else { continue }
+        let category = extra[i].str_field("category") ?? ""
+        let row = PhoneOverflow { title: title, glyph: pc_glyph(extra[i]), settings: category == "settings", url: url }
+        // Settings always follow plain actions, each in published order.
+        if category == "actions" { out.overflow_actions.push(row) }
+        else if category == "settings" { settings.push(row) }
+    }
+    for row in settings { out.overflow_actions.push(row.clone()) }
+    pc_english(mut out)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Discovery and Bluetooth
+// ---------------------------------------------------------------------------
+
+/// Folder that Phone Link publishes its Start card in. Watch this one for changes.
+pub fn phone_card_dir() -> Option<str> needs { std.sys.Env } {
+    let root = std.sys.Env.var_non_empty("LOCALAPPDATA")?
+    .Some("$root\\Packages\\Microsoft.YourPhone_8wekyb3d8bbwe\\LocalState\\StartMenu")
+}
+
+pub fn phone_card_path() -> Option<str> needs { std.sys.Env } {
+    let dir = phone_card_dir()?
+    .Some("$dir\\StartMenuCompanion.json")
+}
+
+/// Reads the card, refusing links, directories, empty files and anything over 2 MiB.
+pub fn read_phone_card() -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let path = phone_card_path()?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PHONE_CARD_LIMIT) catch { _ => return .None }
+    if bytes.is_empty() || bytes.len() > PHONE_CARD_LIMIT { return .None }
+    .Some(bytes.into_vec())
+}
+
+pub fn PhoneBluetooth.from_code(code: i32) -> PhoneBluetooth {
+    if code == 0 { return .Disconnected }
+    if code == 1 { return .Connected }
+    if code == -1 { return .NoDevice }
+    if code == -2 { return .Ambiguous }
+    .Failed
+}
+
+/// Connection label; `.None` when the state is unknown and must not be shown.
+pub fn PhoneBluetooth.label(b: PhoneBluetooth) -> Option<str> {
+    match b {
+        .Connected => .Some("Connected")
+        .Disconnected => .Some("Disconnected")
+        _ => .None
+    }
+}
+
+pub fn phone_bluetooth() -> PhoneBluetooth needs { win32.Kernel32, win32.MediaTrayBt } {
+    PhoneBluetooth.from_code(win32.fold_bluetooth_state())
+}
+
+// ---------------------------------------------------------------------------
+// Companion state
+// ---------------------------------------------------------------------------
+
+/// Snapshot, focus and refresh timing. The shell owns the worker and the directory
+/// watch; this state decides when a read is due and what it changes.
+pub struct PhoneCompanion {
+    pub card: Option<PhoneCard> = .None
+    pub hover: Option<u64> = .None
+    pub focus: Option<u64> = .None
+    priv due: Option<u64> = .None
+    priv periodic: u64 = 0
+    priv retries: u64 = 0
+    /// Hash of the last delivered bytes; `.Some(.None)` is a delivered missing file.
+    priv last: Option<Option<u64>> = .None
+}
+
+pub fn PhoneCompanion.start(now: u64) -> PhoneCompanion {
+    PhoneCompanion { due: .Some(now), periodic: now + PHONE_REFRESH_NS }
+}
+
+/// Forces a fresh read, even when the bytes did not change.
+pub fn PhoneCompanion.refresh(mut c: PhoneCompanion, now: u64) {
+    c.last = .None
+    c.due = .Some(now)
+    c.retries = 0
+}
+
+/// Records a directory change notification.
+pub fn PhoneCompanion.changed(mut c: PhoneCompanion, now: u64) {
+    c.due = .Some(now + PHONE_SETTLE_NS)
+    c.retries = 0
+}
+
+/// True when the card should be read now.
+pub fn PhoneCompanion.is_due(mut c: PhoneCompanion, now: u64) -> bool {
+    if now >= c.periodic {
+        c.periodic = now + PHONE_REFRESH_NS
+        c.due = .Some(now)
+    }
+    if c.due is .Some(at) { at <= now } else { false }
+}
+
+/// Applies a read. An unreadable card is retried twice before it clears the snapshot.
+/// Returns true when the visible card changed; close any menu built from the old one.
+pub fn PhoneCompanion.accept(mut c: PhoneCompanion, bytes: Option<Vec<u8>>, now: u64) -> bool {
+    c.due = .None
+    let print: Option<u64> = .None
+    if bytes is .Some(b) { print = .Some(std.hash.fnv1a(b.view_of())) }
+    if c.last == .Some(print) { return false }
+    let next: Option<PhoneCard> = .None
+    if bytes is .Some(b) { next = parse_phone_card(b.view_of()) }
+    if next.is_none() && c.retries < 2 {
+        c.retries += 1
+        c.due = .Some(now + PC_RETRY_NS * c.retries)
+        return false
+    }
+    c.card = next
+    c.last = .Some(print)
+    c.retries = 0
+    c.hover = .None
+    c.focus = .None
+    true
+}
+
+/// Reads and applies the card when it is due.
+pub fn PhoneCompanion.poll(mut c: PhoneCompanion, now: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !c.is_due(now) { return false }
+    let bytes = read_phone_card()
+    c.accept(bytes, now)
+}
+
+/// Drops the snapshot and every pending read when the session locks.
+pub fn PhoneCompanion.lock(mut c: PhoneCompanion) { c = PhoneCompanion {} }
+
+/// The URI to launch for a link. `.None` while locked, stale or not allowed.
+pub fn PhoneCompanion.open(c: PhoneCompanion, link: PhoneLink) -> Option<str> {
+    let .Some(card) = c.card.clone() else { return .None }
+    let uri = card.url(link)?
+    if phone_uri_allowed(uri) { .Some(uri) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv const PCT_BLACK: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEElEQVR42mNgYGD4D8UQBgAd9AP9IOBZJwAAAABJRU5ErkJggg=="
+priv const PCT_BLUE: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNgCP3/HwAEAQJUY8qbJQAAAABJRU5ErkJggg=="
+priv const PCT_TALL: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAABQCAYAAABrjzfBAAAAT0lEQVR42u3OIQEAAAgDsJekf5RTAoGYmF8y7WuCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKClxbOkQ80vw3v4AAAAABJRU5ErkJggg=="
+
+priv fn pct_obj(rows: Vec<(str, SVal)>) -> SVal { SVal.Obj(rows.clone()) }
+
+/// A Fluent icon glyph from the U+E000 private use block.
+priv fn pct_glyph(b: u8, c: u8) -> str { std.text.from_utf8_lossy([0xee, b, c]) }
+
+priv fn pct_s(s: str) -> SVal { SVal.Str(s.clone()) }
+
+priv fn pct_text(text: str, style: str) -> SVal {
+    pct_obj([("type", pct_s("TextBlock")), ("text", pct_s(text)), ("style", pct_s(style))])
+}
+
+priv fn pct_image(url: str, tip: str) -> SVal {
+    pct_obj([("type", pct_s("Image")), ("url", pct_s(url)), ("tooltip", pct_s(tip))])
+}
+
+priv fn pct_box(kind: str, field: str, items: Vec<SVal>, style: str) -> SVal {
+    pct_obj([("type", pct_s(kind)), (field.clone(), SVal.Arr(items.clone())), ("customStyle", pct_s(style))])
+}
+
+priv fn pct_column(items: Vec<SVal>) -> SVal { pct_box("Column", "items", items, "") }
+
+priv fn pct_open(url: str) -> SVal { pct_obj([("type", pct_s("Action.OpenUrl")), ("url", pct_s(url))]) }
+
+priv fn pct_row(url: str, picture: str, first: str, second: str) -> SVal {
+    let labels: Vec<SVal> = [pct_text(first, "")]
+    if !second.is_empty() { labels.push(pct_text(second, "")) }
+    let set = pct_box("ColumnSet", "columns", [pct_column([pct_image(picture, "")]), pct_column(labels)], "")
+    set.set("selectAction", pct_open(url)).set("tooltip", pct_s(first))
+}
+
+priv fn pct_extra(url: str, title: str, category: str, glyph: str) -> SVal {
+    pct_open(url).set("title", pct_s(title)).set("category", pct_s(category)).set("glyph", pct_s(glyph))
+}
+
+/// The published layout with synthetic content, optionally in Czech.
+priv fn pct_card(czech: bool) -> SVal {
+    let photos = pct_box("ImageSet", "images", [pct_image(PCT_TALL, ""), pct_image(PCT_BLUE, "")], "").set("stacked", SVal.Bool(true))
+    let hero_tip = if czech { "Otevřít obrazovku telefonu" } else { "Open phone screen" }
+    let hero_column = pct_column([photos]).set("selectAction", pct_open("ms-phone:remoting?ref=StartMenu"))
+    let hero = pct_box("ColumnSet", "columns", [hero_column], "").set("tooltip", pct_s(hero_tip))
+    let status = pct_box("ColumnSet", "columns", [
+        pct_column([pct_image(PCT_BLUE, if czech { "Připojeno" } else { "Connected" })]),
+        pct_column([]),
+        pct_column([pct_text("83%", "")]).set("tooltip", pct_s(if czech { "Úroveň baterie" } else { "Battery level" })),
+    ], "")
+    let actions = pct_box("Container", "items", [
+        pct_row("ms-phone:messages?ref=StartMenu", PCT_BLUE, if czech { "Zprávy" } else { "Messages" }, ""),
+        pct_row("ms-phone:calling?ref=StartMenu", PCT_BLACK, if czech { "Volání" } else { "Calls" }, ""),
+        pct_row("ms-phone:photos?ref=StartMenu", PCT_BLACK, if czech { "Fotky" } else { "Photos" }, ""),
+        pct_row("ms-phone:filetransfer?ref=StartMenu", PCT_BLACK, if czech { "Odeslat soubory" } else { "Send files" }, ""),
+    ], "list")
+    let preview = pct_box("AdaptiveCard", "body", [
+        pct_text("Design review", "previewHeading"),
+        pct_text("The new layouts are ready.", "previewBody"),
+        pct_text(if czech { "Před 7 min" } else { "2 min ago" }, "previewHeading"),
+        pct_text("1 z(e) 2", "previewHeading"),
+    ], "")
+    let recent = pct_box("Container", "items", [
+        pct_row("ms-phone:remoting?app=chat", PCT_BLUE, "Studio chat", if czech { "Nová oznámení: 2 · Dnes v 0:04" } else { "New message · 2 min ago" }).set("preview", preview),
+        pct_row("ms-phone:remoting?app=calendar", PCT_BLUE, "Nové oznámení", if czech { "Zmeškaný hovor" } else { "Team lunch · 12:30" }),
+        pct_row("ms-phone:photos?mediaid=42", PCT_TALL, if czech { "Nová fotka" } else { "Lake at sunset" }, if czech { "Včera v 23:15" } else { "Photos · Yesterday" }),
+        pct_row("https://example.invalid", PCT_BLUE, "Blocked", ""),
+    ], "list")
+    let scroll = pct_box("Container", "items", [
+        actions,
+        pct_text(if czech { "Poslední" } else { "Recent" }, "heading"),
+        recent,
+    ], "scroll")
+    let title = if czech { "Zařízení Galaxy uživatele Alex" } else { "Studio Fold" }
+    let extras: Vec<SVal> = [
+        pct_extra("ms-phone:settings?target=StartMenu", if czech { "Nastavení" } else { "Phone Link settings" }, "settings", pct_glyph(0x9c, 0x93)),
+        pct_extra("ms-phone:startup?ref=StartMenu", "Open Phone Link", "actions", pct_glyph(0xa3, 0xaa)),
+        pct_extra("ms-phone:filetransfer?ref=More", "Send files", "actions", ""),
+        pct_extra("https://example.invalid", "Blocked", "actions", "x"),
+        pct_extra("ms-phone:startup", "Unknown", "other", "x"),
+    ]
+    let spacer = pct_box("Container", "items", [], "")
+    let card = pct_box("AdaptiveCard", "body", [hero, spacer, pct_text(title, ""), status, scroll], "")
+    card.set("version", pct_s("1.1")).set("companionActions", SVal.Arr(extras))
+}
+
+priv fn pct_bytes(card: SVal) -> Vec<u8> { std.bytes.of_str(sval_encode(card)) }
+
+priv fn pct_parse(card: SVal) -> Option<PhoneCard> {
+    let bytes = pct_bytes(card)
+    parse_phone_card(bytes.view_of())
+}
+
+test "phone card reads the published layout" {
+    let parsed = pct_parse(pct_card(false))
+    assert parsed.is_some()
+    let c = parsed ?? PhoneCard {}
+    assert c.hero_images.len() == 2
+    assert c.hero_images[0].w == 40 && c.hero_images[0].h == 80
+    assert c.hero_tooltip == .Some("Open phone screen")
+    assert c.hero_url == .Some("ms-phone:remoting?ref=StartMenu")
+    assert c.device_title == "Studio Fold"
+    assert c.status_items.len() == 2
+    assert c.status_items[1].text == .Some("83%") && c.status_items[1].tooltip == "Battery level"
+    assert c.battery() == .Some(83)
+    assert c.actions.len() == 4
+    assert c.actions[0].label == "Messages" && c.actions[3].label == "Send files"
+    assert c.recent_heading == .Some("Recent")
+    assert c.recent.len() == 3
+    assert c.recent[2].url == "ms-phone:photos?mediaid=42"
+    let p = c.recent[0].preview ?? PhonePreview {}
+    assert p.heading == "Design review" && p.body.contains("layouts")
+    assert p.time == "2 min ago" && p.counter == "1 of 2"
+    assert c.recent[2].preview.is_none()
+    assert c.notification_count() == 2
+    assert c.overflow_actions.len() == 3
+    assert c.overflow_actions[0].glyph == pct_glyph(0xa3, 0xaa) && c.overflow_actions[1].glyph == pct_glyph(0xa2, 0xa7)
+    assert !c.overflow_actions[1].settings && c.overflow_actions[2].settings
+}
+
+test "phone card translates Czech chrome and keeps content" {
+    let parsed = pct_parse(pct_card(true))
+    assert parsed.is_some()
+    let c = parsed ?? PhoneCard {}
+    assert c.device_title == "Alex's Galaxy"
+    assert c.hero_tooltip == .Some("Open phone screen")
+    assert c.status_items[0].tooltip == "Connected"
+    assert c.recent_heading == .Some("Recent")
+    assert c.actions[0].label == "Messages" && c.actions[1].label == "Calls"
+    assert c.actions[2].label == "Photos" && c.actions[3].label == "Send files"
+    assert c.actions[3].tooltip == "Send files to your phone"
+    assert c.recent[0].subtitle == "New notifications: 2 · Today at 0:04"
+    assert c.recent[1].title == "Nové oznámení" && c.recent[1].subtitle == "Missed call"
+    assert c.recent[2].title == "New photo" && c.recent[2].subtitle == "Yesterday at 23:15"
+    let p = c.recent[0].preview ?? PhonePreview {}
+    assert p.time == "7m ago"
+    assert c.overflow_actions[2].title == "Phone Link settings"
+}
+
+test "phone card copy handles counts and times" {
+    assert pc_recent_copy("Nových oznámení: 6") == "New notifications: 6"
+    assert pc_recent_copy("1 nové oznámení") == "1 new notification"
+    assert pc_recent_copy("5 nových oznámení") == "5 new notifications"
+    assert pc_recent_copy("Příchozí hovor · Právě teď") == "Incoming call · Just now"
+    assert pc_when("Dnes v noci") == "Dnes v noci"
+    assert pc_chrome("Baterie: 83 %") == "Battery: 83 %"
+    let copy = pc_action_copy("ms-phone:home?page=messages", "?")
+    assert copy is .Some(c) && c.label == "Messages"
+    assert pc_action_copy("ms-phone:home", "?").is_none()
+}
+
+test "phone card URIs stay on the allowlist" {
+    let good: [str; 3] = ["MS-PHONE:", "ms-phone:photos?mediaid=42", "Ms-Settings:personalization-start"]
+    for u in good { assert phone_uri_allowed(u) }
+    let nbsp = std.text.from_utf8_lossy([0xc2, 0xa0])
+    let control = std.text.from_utf8_lossy([0xc2, 0x80])
+    assert !phone_uri_allowed("ms-phone:$nbsp") && !phone_uri_allowed("ms-settings:$control")
+    let bad: [str; 10] = [
+        "file:x",
+        "http:x",
+        "https:x",
+        "cmd:x",
+        "javascript:x",
+        " ms-phone:",
+        "ms-phone:x y",
+        "ms-phone:\n",
+        "ms-phone-evil:",
+        "x:ms-phone:",
+    ]
+    for u in bad { assert !phone_uri_allowed(u) }
+    let fits = std.text.repeat("a", 2039)
+    let long = std.text.repeat("a", 2040)
+    let wide = std.text.repeat("😀", 1020)
+    assert phone_uri_allowed("ms-phone:$fits")
+    assert !phone_uri_allowed("ms-phone:$long") && !phone_uri_allowed("ms-phone:$wide")
+    let submit = pct_obj([("type", pct_s("Action.Submit")), ("url", pct_s("ms-phone:"))])
+    assert pc_url(.Some(submit)).is_none()
+}
+
+test "phone card icons keep badges and alpha" {
+    let mono = pc_themed(Icon { w: 1, h: 1, rgba: [0, 0, 0, 120] })
+    assert mono.is_mono && mono.pixels.rgba == [0, 0, 0, 120]
+    let dark = mono.dark_icon ?? Icon {}
+    assert dark.rgba == [248, 250, 255, 120]
+    let badged = pc_themed(Icon { w: 2, h: 1, rgba: [0, 0, 0, 255, 0, 170, 0, 200] })
+    assert !badged.is_mono && badged.dark_icon.is_none() && badged.needs_backing
+}
+
+test "phone card rejects malformed and oversized data" {
+    let bad: [str; 7] = ["", "AQ", "A===", "A0==", "AA==AAAA", "AA!+", "AAB="]
+    for s in bad { assert pc_base64(s).is_none() }
+    assert pc_base64("TWE=") == .Some([77, 97])
+    assert pc_base64("TWFu") == .Some([77, 97, 110])
+    let huge: Vec<u8> = Vec.filled(PHONE_CARD_LIMIT + 1, 0)
+    assert parse_phone_card(huge.view_of()).is_none()
+    let empty = std.bytes.of_str("{}")
+    assert parse_phone_card(empty.view_of()).is_none()
+    let cut = std.bytes.of_str("{")
+    assert parse_phone_card(cut.view_of()).is_none()
+    assert pct_parse(pct_card(false).set("version", pct_s("1.2"))).is_none()
+    assert pc_image(pct_image("https://example.invalid/icon.png", ""), 64).is_none()
+    let small = pc_image(pct_image(PCT_TALL, ""), 32) ?? Icon {}
+    assert small.w == 16 && small.h == 32
+    assert pc_fit(150, 192, 32) == (25, 32)
+}
+
+test "phone companion settles, retries and clears" {
+    let c = PhoneCompanion.start(0)
+    assert c.is_due(0)
+    assert !c.accept(.None, 0) && !c.is_due(100000000)
+    assert c.is_due(200000000) && !c.accept(.None, 200000000)
+    assert c.is_due(600000000) && c.accept(.None, 600000000)
+    assert c.card.is_none()
+    c.changed(700000000)
+    assert !c.is_due(800000000) && c.is_due(850000000)
+    let good = pct_bytes(pct_card(false))
+    assert c.accept(.Some(good.clone()), 850000000)
+    c.hover = .Some(1)
+    assert !c.accept(.Some(good.clone()), 900000000) && c.hover == .Some(1)
+    c.refresh(900000000)
+    assert c.accept(.Some(good), 900000000) && c.hover.is_none()
+    assert c.open(.Hero) == .Some("ms-phone:remoting?ref=StartMenu")
+    assert c.open(.Recent(9)).is_none()
+    assert c.is_due(31000000000)
+    c.lock()
+    assert c.card.is_none() && c.open(.Hero).is_none()
+}
+
+test "phone card keyboard focus walks every row" {
+    let c = PhoneCard { hero_url: .Some("ms-phone:"), recent: [PhoneRecent {}, PhoneRecent {}] }
+    assert c.focus_keys() == ["phone-preview", "phone-recent-0", "phone-recent-1", "phone-more"]
+    assert c.navigate("phone-preview", false) == .Some("phone-preview")
+    assert c.navigate("phone-preview", true) == .Some("phone-recent-0")
+    assert c.navigate("phone-more", true) == .Some("phone-more")
+    assert c.navigate("search", true).is_none()
+}
+
+test "phone card path comes from local app data" {
+    provide { std.sys.Env.Test } {
+        assert phone_card_path().is_none()
+        std.sys.Env.Test.set("LOCALAPPDATA", r"C:\Local")
+        assert phone_card_path() == .Some(r"C:\Local\Packages\Microsoft.YourPhone_8wekyb3d8bbwe\LocalState\StartMenu\StartMenuCompanion.json")
+    }
+    assert PhoneBluetooth.from_code(1).label() == .Some("Connected")
+    assert PhoneBluetooth.from_code(-2) == PhoneBluetooth.Ambiguous
+    assert PhoneBluetooth.from_code(-3).label().is_none()
+}

@@ -1,0 +1,161 @@
+namespace win32
+
+/// Win32 DATA_BLOB for CryptProtectData / CryptUnprotectData (DPAPI).
+@repr(C) @derive(Copy)
+pub struct DataBlob {
+    pub cb_data: u32 = 0u32
+    pub pb_data: u64 = 0u64
+}
+
+pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1u32
+
+pub shareable extern service Crypt32 {
+    fn crypt_protect_data(
+        data_in: DataBlob,
+        desc: u64,
+        entropy: u64,
+        reserved: u64,
+        prompt: u64,
+        flags: u32,
+        mut data_out: DataBlob,
+    ) -> i32 = "CryptProtectData"
+
+    fn crypt_unprotect_data(
+        data_in: DataBlob,
+        desc_out: u64,
+        entropy: u64,
+        reserved: u64,
+        prompt: u64,
+        flags: u32,
+        mut data_out: DataBlob,
+    ) -> i32 = "CryptUnprotectData"
+}
+
+pub shareable extern service Ole32 {
+    fn co_initialize_ex(reserved: u64, coinit: u32) -> i32 = "CoInitializeEx"
+    fn co_uninitialize() = "CoUninitialize"
+    fn co_task_mem_free(ptr: u64) = "CoTaskMemFree"
+    fn co_create_guid(mut guid: Guid) -> i32 = "CoCreateGuid"
+    fn co_create_instance(
+        clsid: Guid,
+        outer: u64,
+        clsctx: u32,
+        iid: Guid,
+        mut out: u64,
+    ) -> i32 = "CoCreateInstance"
+    fn prop_variant_clear(mut pv: PropVariant) -> i32 = "PropVariantClear"
+}
+
+pub shareable extern service Kernel32Mem {
+    fn local_alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn local_free(ptr: u64) -> u64 = "LocalFree"
+    fn rtl_zero_memory(ptr: u64, len: u64) = "RtlZeroMemory"
+    fn rtl_copy_memory(dst: u64, @ptr src: [u8], len: u64) = "RtlMoveMemory"
+}
+
+/// Minimal 24-byte PROPVARIANT layout on x86_64 Windows.
+@repr(C) @derive(Copy)
+pub struct PropVariant {
+    pub vt: u16 = 0u16
+    pub r1: u16 = 0u16
+    pub r2: u16 = 0u16
+    pub r3: u16 = 0u16
+    pub val_lo: u64 = 0u64
+    pub val_hi: u64 = 0u64
+}
+
+/// Seal or unseal bytes with current-user DPAPI without UI prompts.
+/// Direct 1:1 Blood port of `native/security.cpp::fm_protect`.
+pub fn protect_bytes(seal: bool, input: [u8]) -> Option<Vec<u8>> needs { Crypt32, Kernel32Mem, std.Unsafe } {
+    if input.len() == 0u64 || input.len() > 0x7FFFFFFFu64 {
+        return .None
+    }
+    let in_len = input.len()
+    let in_ptr = Kernel32Mem.local_alloc(0u32, in_len)
+    if in_ptr == 0u64 {
+        return .None
+    }
+    defer {
+        Kernel32Mem.rtl_zero_memory(in_ptr, in_len)
+        let _ = Kernel32Mem.local_free(in_ptr)
+    }
+    Kernel32Mem.rtl_copy_memory(in_ptr, input, in_len)
+    let blob_in = DataBlob {
+        cb_data: in_len.to_u32(),
+        pb_data: in_ptr,
+    }
+    let blob_out = DataBlob {}
+    let ok = if seal {
+        Crypt32.crypt_protect_data(blob_in, 0u64, 0u64, 0u64, 0u64, CRYPTPROTECT_UI_FORBIDDEN, mut blob_out)
+    } else {
+        Crypt32.crypt_unprotect_data(blob_in, 0u64, 0u64, 0u64, 0u64, CRYPTPROTECT_UI_FORBIDDEN, mut blob_out)
+    }
+    if ok == 0i32 || blob_out.pb_data == 0u64 || blob_out.cb_data == 0u32 {
+        return .None
+    }
+    let n = blob_out.cb_data.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let p = std.ffi.Ptr.from_raw<u8>(blob_out.pb_data)
+    for i in 0..n {
+        out.push(p.add(i).read())
+    }
+    Kernel32Mem.rtl_zero_memory(blob_out.pb_data, n)
+    let _ = Kernel32Mem.local_free(blob_out.pb_data)
+    .Some(out)
+}
+
+/// Generate a fresh GUID as 16 raw bytes (`fm_binding_id`).
+pub fn create_guid() -> Option<Guid> needs { Ole32 } {
+    let g = Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] }
+    if Ole32.co_create_guid(mut g) >= 0i32 {
+        .Some(g)
+    } else {
+        .None
+    }
+}
+
+/// Format a GUID as 32 lowercase hex digits.
+pub fn guid_hex(g: Guid) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_hex_u32(mut b, g.data1)
+    push_hex_u16(mut b, g.data2)
+    push_hex_u16(mut b, g.data3)
+    for x in g.data4 {
+        push_hex_u8(mut b, x)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(hex_digit((v >> 4) & 0xFu8))
+    out.push_byte(hex_digit(v & 0xFu8))
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    push_hex_u8(mut out, ((v >> 8) & 0xFFu16).to_u8())
+    push_hex_u8(mut out, (v & 0xFFu16).to_u8())
+}
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    push_hex_u16(mut out, ((v >> 16) & 0xFFFFu32).to_u16())
+    push_hex_u16(mut out, (v & 0xFFFFu32).to_u16())
+}
+
+test "dpapi roundtrip and guid" {
+    provide { Crypt32, Kernel32Mem, Ole32, std.Unsafe } {
+        let plain = std.bytes.of_str("windowsill-dpapi-secret")
+        let sealed = protect_bytes(true, plain)
+        assert sealed.is_some()
+        let .Some(cipher) = sealed else { return }
+        let unsealed = protect_bytes(false, cipher)
+        assert unsealed.is_some()
+        let .Some(back) = unsealed else { return }
+        assert back == plain
+        let g = create_guid()
+        assert g.is_some()
+    }
+}

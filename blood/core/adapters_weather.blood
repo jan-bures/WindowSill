@@ -1,0 +1,625 @@
+namespace core
+
+// Pure-Blood port of `src/adapters/weather.rs` (Open-Meteo geocoding/forecast,
+// WMO code labels, unit/compass/weekday helpers, and regional defaults).
+
+@derive(Eq)
+pub struct HourForecast {
+    pub time: str = ""
+    pub temp: str = ""
+    pub temp_val: f32 = 0.0
+    pub weather_code: u64 = 0
+    pub precip_prob: Option<u32> = .None
+    pub is_day: bool = true
+}
+
+@derive(Eq)
+pub struct DayForecast {
+    pub label: str = ""
+    pub weather_code: u64 = 0
+    pub low: str = ""
+    pub high: str = ""
+    pub low_val: f32 = 0.0
+    pub high_val: f32 = 0.0
+    pub precip_prob: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct Forecast {
+    pub city: str = ""
+    pub temp: str = ""
+    pub temp_val: f32 = 0.0
+    pub condition: str = ""
+    pub range: str = ""
+    pub model: u64 = 0
+    pub weather_code: u64 = 0
+    pub is_day: bool = true
+    pub fahrenheit: bool = false
+    pub feels_like: Option<str> = .None
+    pub humidity: Option<u32> = .None
+    pub wind: Option<str> = .None
+    pub uv_index: Option<u32> = .None
+    pub sunrise: Option<str> = .None
+    pub sunset: Option<str> = .None
+    pub hours: Vec<(str, str)> = []
+    pub hourly_detail: Vec<HourForecast> = []
+    pub days: Vec<DayForecast> = []
+    pub valid_until: u64 = 0
+}
+
+priv fn weather_num(v: SVal) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+priv fn weather_array(v: SVal) -> Vec<SVal> {
+    match v {
+        .Arr(xs) => {
+            let out: Vec<SVal> = []
+            for x in xs {
+                out.push(x.clone())
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn weather_at(xs: [SVal], i: u64) -> SVal {
+    if i < xs.len() {
+        xs[i].clone()
+    } else {
+        SVal.Null
+    }
+}
+
+priv fn weather_str_nonempty(s: SVal) -> Option<str> {
+    match s {
+        .Str(raw) => {
+            if raw.is_empty() { return .None }
+            for ch in raw.chars() {
+                let cp = ch.to_u64().to_u32()
+                if cp < 32u32 || cp == 127u32 { return .None }
+            }
+            .Some(raw.clone())
+        }
+        _ => .None
+    }
+}
+
+priv fn weather_coords(city: SVal) -> Result<(f64, f64), Error> {
+    let lat_opt = weather_num(city.get("latitude") ?? SVal.Null)
+    let lon_opt = weather_num(city.get("longitude") ?? SVal.Null)
+    let .Some(lat) = lat_opt else { return .Err(.Failed) }
+    let .Some(lon) = lon_opt else { return .Err(.Failed) }
+    if lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return .Err(.Failed)
+    }
+    .Ok((lat, lon))
+}
+
+priv fn weather_cond(code: u64) -> str {
+    match code {
+        0 => "Clear"
+        1 => "Mostly clear"
+        2 => "Partly cloudy"
+        3 => "Overcast"
+        45 | 48 => "Fog"
+        c if c >= 51 && c <= 57 => "Drizzle"
+        c if c >= 61 && c <= 67 => "Rain"
+        c if c >= 71 && c <= 77 => "Snow"
+        c if c >= 80 && c <= 82 => "Showers"
+        85 | 86 => "Snow showers"
+        c if c >= 95 && c <= 99 => "Thunderstorms"
+        _ => "Unknown"
+    }
+}
+
+priv fn weather_temp_number(v: SVal, f: bool) -> Result<f32, Error> {
+    let .Some(t) = weather_num(v) else { return .Err(.Failed) }
+    if t.abs() >= 150.0 { return .Err(.Failed) }
+    if f { .Ok((t * 1.8 + 32.0).to_f32()) } else { .Ok(t.to_f32()) }
+}
+
+priv fn weather_degrees(v: SVal, f: bool) -> Result<str, Error> {
+    let t = weather_temp_number(v, f)?
+    .Ok("${t.round().to_i64()}°")
+}
+
+pub fn weather_temp_value(v: SVal, f: bool) -> Result<f32, Error> {
+    weather_temp_number(v, f)
+}
+
+pub fn weather_degrees_label(v: SVal, f: bool) -> Result<str, Error> {
+    weather_degrees(v, f)
+}
+
+pub fn weather_compass(deg: f64) -> str {
+    let dirs: [str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    let r = deg % 360.0
+    let r2 = if r < 0.0 { r + 360.0 } else { r }
+    let idx = (((r2 + 22.5) / 45.0).to_i64() % 8i64 + 8i64) % 8i64
+    dirs[idx.to_u64()].clone()
+}
+
+pub fn weather_weekday_label(iso_date: str, index: u64) -> str {
+    if index == 0 { return "Today" }
+    let days: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let parts = iso_date.split("-")
+    if parts.len() < 3u64 {
+        return "Day ${index + 1}"
+    }
+    let y_opt = std.text.parse_i64(parts[0].clone()) catch { _ => return "Day ${index + 1}" }
+    let m_opt = std.text.parse_i64(parts[1].clone()) catch { _ => return "Day ${index + 1}" }
+    let d_opt = std.text.parse_i64(parts[2].clone()) catch { _ => return "Day ${index + 1}" }
+    let m = m_opt
+    let d = d_opt
+    if m < 1i64 || m > 12i64 || d < 1i64 || d > 31i64 {
+        return "Day ${index + 1}"
+    }
+    let t: [i64; 12] = [0i64, 3i64, 2i64, 5i64, 0i64, 3i64, 5i64, 1i64, 4i64, 6i64, 2i64, 4i64]
+    let y = if m < 3i64 { y_opt - 1i64 } else { y_opt }
+    let raw = (y + y / 4i64 - y / 100i64 + y / 400i64 + t[(m - 1i64).to_u64()] + d) % 7i64
+    let dow = (raw + 7i64) % 7i64
+    days[dow.to_u64()].clone()
+}
+
+pub fn weather_search_from(raw: SVal) -> Vec<SVal> {
+    let out: Vec<SVal> = []
+    let results = weather_array(raw.get("results") ?? SVal.Null)
+    let limit = if results.len() < 6u64 { results.len() } else { 6u64 }
+    for i in 0..limit {
+        let row = results[i].clone()
+        let .Ok((lat, lon)) = weather_coords(row) else { continue }
+        let .Some(name) = weather_str_nonempty(row.get("name") ?? SVal.Null) else { continue }
+        let .Some(country) = weather_str_nonempty(row.get("country") ?? SVal.Null) else { continue }
+        let .Some(zone) = weather_str_nonempty(row.get("timezone") ?? SVal.Null) else { continue }
+        let area = weather_str_nonempty(row.get("admin1") ?? SVal.Null) ?? "-"
+        let label = "$name  $area  $country  $zone"
+        out.push(SVal.Obj([
+            ("name", SVal.Str(name.clone())),
+            ("label", SVal.Str(label)),
+            ("latitude", SVal.Float(lat)),
+            ("longitude", SVal.Float(lon)),
+            ("timezone", SVal.Str(zone)),
+        ]))
+    }
+    out
+}
+
+pub fn search(query: str) -> Result<Vec<SVal>, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    let q = query.trim()
+    if q.is_empty() || q.len() > 256u64 {
+        return .Err(.Failed)
+    }
+    for ch in q.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp < 32u32 || cp == 127u32 {
+            return .Err(.Failed)
+        }
+    }
+    let url = "https://geocoding-api.open-meteo.com/v1/search?name=${encode(q)}&count=6&language=en&format=json"
+    let raw = json_get(url, .None)?
+    .Ok(weather_search_from(raw))
+}
+
+pub fn weather_destination(g: SVal) -> Result<str, Error> {
+    let city = g.get("city") ?? SVal.Null
+    let (lat, lon) = weather_coords(city)?
+    let f = g.bool_field("fahrenheit") == .Some(true)
+    let unit = if f { "fahrenheit" } else { "celsius" }
+    .Ok("https://open-meteo.com/en/docs#latitude=$lat&longitude=$lon&hourly=temperature_2m&daily=temperature_2m_max,temperature_2m_min&timezone=auto&temperature_unit=$unit")
+}
+
+priv fn weather_shift(ts: u64, delta: i64) -> Option<u64> {
+    if delta >= 0i64 {
+        .Some(ts + delta.to_u64())
+    } else {
+        let d = (-delta).to_u64()
+        if ts < d { .None } else { .Some(ts - d) }
+    }
+}
+
+priv fn weather_parse_time(v: SVal, offset: i64) -> Option<u64> needs { win32.Kernel32Time } {
+    let s = match v {
+        .Str(raw) => raw.clone()
+        _ => return .None
+    }
+    let .Some(ts) = timestamp(s) else { return .None }
+    weather_shift(ts, -offset)
+}
+
+priv fn weather_clock(v: SVal) -> Option<str> {
+    let s = match v {
+        .Str(raw) => raw.clone()
+        _ => return .None
+    }
+    if s.len() < 16u64 { return .None }
+    .Some(s[11u64..16u64].clone())
+}
+
+priv fn weather_precip(v: SVal) -> Option<u32> {
+    let .Some(x) = weather_num(v) else { return .None }
+    if x < 0.0 || x > 100.0 { return .None }
+    .Some(x.round().to_u64().to_u32())
+}
+
+pub fn forecast_from(raw: SVal, g: SVal, now: u64) -> Result<Forecast, Error> needs { win32.Kernel32Time } {
+    let city = g.get("city") ?? SVal.Null
+    let (lat, lon) = weather_coords(city)?
+    let _ = lat
+    let _ = lon
+    let .Some(offset_f) = weather_num(raw.get("utc_offset_seconds") ?? SVal.Null) else {
+        return .Err(.Failed)
+    }
+    let offset = offset_f.to_i64()
+    if offset < -50400i64 || offset > 50400i64 {
+        return .Err(.Failed)
+    }
+    let current = raw.get("current") ?? SVal.Null
+    let daily = raw.get("daily") ?? SVal.Null
+    let hourly = raw.get("hourly") ?? SVal.Null
+    let .Some(model) = weather_parse_time(current.get("time") ?? SVal.Null, offset) else {
+        return .Err(.Failed)
+    }
+    let times = weather_array(hourly.get("time") ?? SVal.Null)
+    if times.is_empty() { return .Err(.Failed) }
+    let last_time = times[times.len() - 1u64].clone()
+    let .Some(last_parsed) = weather_parse_time(last_time, offset) else { return .Err(.Failed) }
+    let .Some(first_parsed) = weather_parse_time(times[0], offset) else { return .Err(.Failed) }
+    let horizon = model + 7200u64
+    let tail = last_parsed + 3600u64
+    let valid_until = if horizon < tail { horizon } else { tail }
+    if model > now + 300u64 || valid_until <= now || first_parsed > now {
+        return .Err(.Failed)
+    }
+    let f = g.bool_field("fahrenheit") == .Some(true)
+    let .Some(current_code) = current.u64_field("weather_code") else { return .Err(.Failed) }
+    let is_day = match current.u64_field("is_day") {
+        .Some(v) => v != 0u64
+        .None => true
+    }
+    let temp_val = weather_temp_number(current.get("temperature_2m") ?? SVal.Null, f)?
+    let hour_temps = weather_array(hourly.get("temperature_2m") ?? SVal.Null)
+    let hour_codes = weather_array(hourly.get("weather_code") ?? SVal.Null)
+    let hour_precip = weather_array(hourly.get("precipitation_probability") ?? SVal.Null)
+    let hour_day = weather_array(hourly.get("is_day") ?? SVal.Null)
+
+    let hours: Vec<(str, str)> = []
+    let hourly_detail: Vec<HourForecast> = []
+    for i in 0..times.len() {
+        let t = times[i].clone()
+        let .Some(pt) = weather_parse_time(t, offset) else { return .Err(.Failed) }
+        if pt <= now { continue }
+        let .Some(clock) = weather_clock(t) else { return .Err(.Failed) }
+        let tv = weather_temp_number(weather_at(hour_temps, i), f)?
+        let temp_str = "${tv.round().to_i64()}°"
+        if hours.len() < 5u64 {
+            hours.push((clock.clone(), temp_str.clone()))
+        }
+        let hcode = match weather_at(hour_codes, i) {
+            .Float(x) => x.to_u64()
+            .Int(n) if n >= 0i64 => n.to_u64()
+            _ => current_code
+        }
+        let hday = match weather_at(hour_day, i) {
+            .Float(x) => x.to_i64() != 0i64
+            .Int(n) => n != 0i64
+            _ => true
+        }
+        hourly_detail.push(HourForecast {
+            time: clock,
+            temp: temp_str,
+            temp_val: tv,
+            weather_code: hcode,
+            precip_prob: weather_precip(weather_at(hour_precip, i)),
+            is_day: hday,
+        })
+        if hourly_detail.len() == 8u64 { break }
+    }
+    if hours.len() < 4u64 { return .Err(.Failed) }
+
+    let feel: Option<str> = match weather_degrees(current.get("apparent_temperature") ?? SVal.Null, f) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+    let humidity = weather_precip(current.get("relative_humidity_2m") ?? SVal.Null)
+    let wind: Option<str> = match weather_num(current.get("wind_speed_10m") ?? SVal.Null) {
+        .Some(kmh) => {
+            if kmh.is_finite() && kmh >= 0.0 && kmh < 400.0 {
+                let dir = match weather_num(current.get("wind_direction_10m") ?? SVal.Null) {
+                    .Some(d) => if d.is_finite() { " ${weather_compass(d)}" } else { "" }
+                    .None => ""
+                }
+                if f {
+                    .Some("${(kmh * 0.621371).round().to_i64()} mph$dir")
+                } else {
+                    .Some("${kmh.round().to_i64()} km/h$dir")
+                }
+            } else { .None }
+        }
+        .None => .None
+    }
+    let uv_index: Option<u32> = match weather_num(weather_at(weather_array(daily.get("uv_index_max") ?? SVal.Null), 0)) {
+        .Some(x) => if x.is_finite() && x >= 0.0 && x <= 20.0 { .Some(x.round().to_u64().to_u32()) } else { .None }
+        .None => .None
+    }
+    let sunrise = weather_clock(weather_at(weather_array(daily.get("sunrise") ?? SVal.Null), 0))
+    let sunset = weather_clock(weather_at(weather_array(daily.get("sunset") ?? SVal.Null), 0))
+
+    let maxs = weather_array(daily.get("temperature_2m_max") ?? SVal.Null)
+    let mins = weather_array(daily.get("temperature_2m_min") ?? SVal.Null)
+    let dates = weather_array(daily.get("time") ?? SVal.Null)
+    let day_codes = weather_array(daily.get("weather_code") ?? SVal.Null)
+    let day_precip = weather_array(daily.get("precipitation_probability_max") ?? SVal.Null)
+    let days: Vec<DayForecast> = []
+    let count0 = if maxs.len() < mins.len() { maxs.len() } else { mins.len() }
+    let count = if count0 < 6u64 { count0 } else { 6u64 }
+    for i in 0..count {
+        let .Ok(hi) = weather_temp_number(maxs[i], f) else { continue }
+        let .Ok(lo) = weather_temp_number(mins[i], f) else { continue }
+        let label = if i < dates.len() {
+            match dates[i] {
+                .Str(ds) => weather_weekday_label(ds, i)
+                _ => if i == 0u64 { "Today" } else { "Day ${i + 1}" }
+            }
+        } else {
+            if i == 0u64 { "Today" } else { "Day ${i + 1}" }
+        }
+        let dcode = match weather_at(day_codes, i) {
+            .Float(x) => x.to_u64()
+            .Int(n) if n >= 0i64 => n.to_u64()
+            _ => current_code
+        }
+        days.push(DayForecast {
+            label,
+            weather_code: dcode,
+            low: "${lo.round().to_i64()}°",
+            high: "${hi.round().to_i64()}°",
+            low_val: lo,
+            high_val: hi,
+            precip_prob: weather_precip(weather_at(day_precip, i)),
+        })
+    }
+
+    let .Some(city_name) = city.str_field("name") else { return .Err(.Failed) }
+    let max0 = weather_degrees(weather_at(maxs, 0), f)?
+    let min0 = weather_degrees(weather_at(mins, 0), f)?
+    let unit_suffix = if f { "F" } else { "C" }
+    .Ok(Forecast {
+        city: city_name,
+        temp: "${temp_val.round().to_i64()}°$unit_suffix",
+        temp_val,
+        condition: weather_cond(current_code),
+        range: "H $max0   L $min0",
+        model,
+        weather_code: current_code,
+        is_day,
+        fahrenheit: f,
+        feels_like: feel,
+        humidity,
+        wind,
+        uv_index,
+        sunrise,
+        sunset,
+        hours,
+        hourly_detail,
+        days,
+        valid_until,
+    })
+}
+
+pub fn forecast(g: SVal, now: u64) -> Result<Forecast, Error> needs { win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe, std.sys.Clock } {
+    let city = g.get("city") ?? SVal.Null
+    let (lat, lon) = weather_coords(city)?
+    let url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,wind_direction_10m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset&hourly=temperature_2m,weather_code,precipitation_probability,is_day&timezone=auto&forecast_days=6"
+    let raw = json_get(url, .None)?
+    forecast_from(raw, g, now)
+}
+
+pub fn default_grant() -> SVal {
+    default_for("", "", false)
+}
+
+pub fn default_for(country: str, zone: str, fahrenheit: bool) -> SVal {
+    let key = match (country, zone) {
+        ("US" | "" | "XX", "Pacific Standard Time") => "US-P"
+        ("US" | "" | "XX", "Mountain Standard Time") => "US-M"
+        ("US" | "" | "XX", "Central Standard Time") => "US-C"
+        ("US" | "" | "XX", "US Mountain Standard Time") => "US-AZ"
+        ("US" | "" | "XX", "Alaskan Standard Time") => "US-AK"
+        ("US" | "" | "XX", "Hawaiian Standard Time") => "US-HI"
+        ("CA", "Pacific Standard Time") => "CA-P"
+        ("AU", "W. Australia Standard Time") => "AU-W"
+        (_, _) => country.clone()
+    }
+    let (name, lat, lon, tz): (str, f64, f64, str) = match key {
+        "CZ" => ("Prague", 50.0755, 14.4378, "Europe/Prague")
+        "SK" => ("Bratislava", 48.1486, 17.1077, "Europe/Bratislava")
+        "DE" => ("Berlin", 52.52, 13.405, "Europe/Berlin")
+        "GB" => ("London", 51.5074, -0.1278, "Europe/London")
+        "FR" => ("Paris", 48.8566, 2.3522, "Europe/Paris")
+        "IE" => ("Dublin", 53.35, -6.26, "Europe/Dublin")
+        "NL" => ("Amsterdam", 52.37, 4.90, "Europe/Amsterdam")
+        "BE" => ("Brussels", 50.85, 4.35, "Europe/Brussels")
+        "LU" => ("Luxembourg", 49.61, 6.13, "Europe/Luxembourg")
+        "AT" => ("Vienna", 48.21, 16.37, "Europe/Vienna")
+        "CH" => ("Bern", 46.95, 7.45, "Europe/Zurich")
+        "PL" => ("Warsaw", 52.23, 21.01, "Europe/Warsaw")
+        "HU" => ("Budapest", 47.50, 19.04, "Europe/Budapest")
+        "RO" => ("Bucharest", 44.43, 26.10, "Europe/Bucharest")
+        "BG" => ("Sofia", 42.70, 23.32, "Europe/Sofia")
+        "HR" => ("Zagreb", 45.81, 15.98, "Europe/Zagreb")
+        "SI" => ("Ljubljana", 46.06, 14.51, "Europe/Ljubljana")
+        "RS" => ("Belgrade", 44.82, 20.46, "Europe/Belgrade")
+        "UA" => ("Kyiv", 50.45, 30.52, "Europe/Kyiv")
+        "LT" => ("Vilnius", 54.69, 25.28, "Europe/Vilnius")
+        "LV" => ("Riga", 56.95, 24.11, "Europe/Riga")
+        "EE" => ("Tallinn", 59.44, 24.75, "Europe/Tallinn")
+        "FI" => ("Helsinki", 60.17, 24.94, "Europe/Helsinki")
+        "SE" => ("Stockholm", 59.33, 18.07, "Europe/Stockholm")
+        "NO" => ("Oslo", 59.91, 10.75, "Europe/Oslo")
+        "DK" => ("Copenhagen", 55.68, 12.57, "Europe/Copenhagen")
+        "IS" => ("Reykjavík", 64.15, -21.94, "Atlantic/Reykjavik")
+        "ES" => ("Madrid", 40.42, -3.70, "Europe/Madrid")
+        "PT" => ("Lisbon", 38.72, -9.14, "Europe/Lisbon")
+        "IT" => ("Rome", 41.90, 12.50, "Europe/Rome")
+        "GR" => ("Athens", 37.98, 23.73, "Europe/Athens")
+        "TR" => ("Istanbul", 41.01, 28.98, "Europe/Istanbul")
+        "RU" => ("Moscow", 55.76, 37.62, "Europe/Moscow")
+        "US" => ("New York", 40.71, -74.01, "America/New_York")
+        "US-C" => ("Chicago", 41.88, -87.63, "America/Chicago")
+        "US-M" => ("Denver", 39.74, -104.99, "America/Denver")
+        "US-P" => ("Los Angeles", 34.05, -118.24, "America/Los_Angeles")
+        "US-AZ" => ("Phoenix", 33.45, -112.07, "America/Phoenix")
+        "US-AK" => ("Anchorage", 61.22, -149.90, "America/Anchorage")
+        "US-HI" => ("Honolulu", 21.31, -157.86, "Pacific/Honolulu")
+        "CA" => ("Toronto", 43.65, -79.38, "America/Toronto")
+        "CA-P" => ("Vancouver", 49.28, -123.12, "America/Vancouver")
+        "MX" => ("Mexico City", 19.43, -99.13, "America/Mexico_City")
+        "BR" => ("Sao Paulo", -23.55, -46.63, "America/Sao_Paulo")
+        "AR" => ("Buenos Aires", -34.60, -58.38, "America/Argentina/Buenos_Aires")
+        "CL" => ("Santiago", -33.45, -70.67, "America/Santiago")
+        "CO" => ("Bogotá", 4.71, -74.07, "America/Bogota")
+        "PE" => ("Lima", -12.05, -77.04, "America/Lima")
+        "JP" => ("Tokyo", 35.68, 139.69, "Asia/Tokyo")
+        "KR" => ("Seoul", 37.57, 126.98, "Asia/Seoul")
+        "CN" => ("Beijing", 39.90, 116.41, "Asia/Shanghai")
+        "TW" => ("Taipei", 25.03, 121.57, "Asia/Taipei")
+        "HK" => ("Hong Kong", 22.32, 114.17, "Asia/Hong_Kong")
+        "SG" => ("Singapore", 1.35, 103.82, "Asia/Singapore")
+        "IN" => ("New Delhi", 28.61, 77.21, "Asia/Kolkata")
+        "TH" => ("Bangkok", 13.76, 100.50, "Asia/Bangkok")
+        "ID" => ("Jakarta", -6.21, 106.85, "Asia/Jakarta")
+        "MY" => ("Kuala Lumpur", 3.14, 101.69, "Asia/Kuala_Lumpur")
+        "PH" => ("Manila", 14.60, 120.98, "Asia/Manila")
+        "VN" => ("Hanoi", 21.03, 105.85, "Asia/Ho_Chi_Minh")
+        "IL" => ("Jerusalem", 31.77, 35.21, "Asia/Jerusalem")
+        "AE" => ("Dubai", 25.20, 55.27, "Asia/Dubai")
+        "SA" => ("Riyadh", 24.71, 46.68, "Asia/Riyadh")
+        "EG" => ("Cairo", 30.04, 31.24, "Africa/Cairo")
+        "ZA" => ("Cape Town", -33.92, 18.42, "Africa/Johannesburg")
+        "KE" => ("Nairobi", -1.29, 36.82, "Africa/Nairobi")
+        "NG" => ("Lagos", 6.52, 3.38, "Africa/Lagos")
+        "MA" => ("Casablanca", 33.57, -7.59, "Africa/Casablanca")
+        "AU" => ("Sydney", -33.87, 151.21, "Australia/Sydney")
+        "AU-W" => ("Perth", -31.95, 115.86, "Australia/Perth")
+        "NZ" => ("Auckland", -36.85, 174.76, "Pacific/Auckland")
+        _ => {
+            let fallback = match zone {
+                "Central Europe Standard Time" => "CZ"
+                "W. Europe Standard Time" => "DE"
+                "Romance Standard Time" => "FR"
+                "Tokyo Standard Time" => "JP"
+                "Eastern Standard Time" | "Pacific Standard Time" | "Mountain Standard Time" | "Central Standard Time" => "US"
+                "AUS Eastern Standard Time" => "AU"
+                _ => "GB"
+            }
+            return default_for(fallback, zone, fahrenheit)
+        }
+    }
+    SVal.Obj([
+        ("provider", SVal.Str("Weather")),
+        ("fahrenheit", SVal.Bool(fahrenheit)),
+        ("city", SVal.Obj([
+            ("name", SVal.Str(name.clone())),
+            ("label", SVal.Str(name)),
+            ("latitude", SVal.Float(lat)),
+            ("longitude", SVal.Float(lon)),
+            ("timezone", SVal.Str(tz)),
+        ])),
+    ])
+}
+
+test "weather WMO codes, units, compass, weekday" {
+    assert weather_cond(0u64) == "Clear"
+    let bands: [(u64, str); 14] = [
+        (50, "Unknown"), (51, "Drizzle"), (57, "Drizzle"), (58, "Unknown"),
+        (61, "Rain"), (67, "Rain"), (71, "Snow"), (77, "Snow"),
+        (80, "Showers"), (82, "Showers"), (83, "Unknown"), (86, "Snow showers"),
+        (95, "Thunderstorms"), (99, "Thunderstorms"),
+    ]
+    for b in bands { assert weather_cond(b.0) == b.1 }
+    assert weather_cond(95u64) == "Thunderstorms"
+    assert weather_cond(999u64) == "Unknown"
+    assert weather_compass(315.0) == "NW"
+    assert weather_weekday_label("2026-12-19", 0u64) == "Today"
+    assert weather_weekday_label("2026-12-20", 1u64) == "Sun"
+    assert weather_weekday_label("2026-12-21", 2u64) == "Mon"
+    let twenty = SVal.Float(20.0)
+    assert (weather_degrees(twenty, true).ok() ?? "") == "68°"
+    assert (weather_degrees(twenty, false).ok() ?? "") == "20°"
+}
+
+test "weather Open-Meteo parse and search" {
+    let search_raw = sval_parse_str(r#"{"results":[{"name":"City","admin1":"West","country":"A","timezone":"UTC","latitude":1,"longitude":2},{"name":"City","admin1":"East","country":"B","timezone":"Etc/GMT","latitude":3,"longitude":4}]}"#) ?? SVal.Null
+    let matches = weather_search_from(search_raw)
+    assert matches.len() == 2u64
+    assert (matches[0].str_field("label") ?? "") != (matches[1].str_field("label") ?? "")
+    let g = SVal.Obj([("city", matches[0].clone())])
+    assert weather_destination(g).is_ok()
+
+    let raw = sval_parse_str(r#"{
+      "utc_offset_seconds": 3600,
+      "current": {"time":"1970-01-01T02:00:00Z","weather_code":1,"temperature_2m":4,"apparent_temperature":1.4,"relative_humidity_2m":78,"wind_speed_10m":12.2,"wind_direction_10m":310,"is_day":1},
+      "daily": {
+        "time":["2026-12-19","2026-12-20","2026-12-21"],
+        "weather_code":[1,61,3],
+        "temperature_2m_max":[6,5,3],
+        "temperature_2m_min":[2,1,-1],
+        "precipitation_probability_max":[10,75,20],
+        "uv_index_max":[1.8,0.9,1.1],
+        "sunrise":["2026-12-19T07:54"],
+        "sunset":["2026-12-19T16:02"]
+      },
+      "hourly": {
+        "time":["1970-01-01T01:00:00Z","1970-01-01T02:00:00Z","1970-01-01T03:00:00Z","1970-01-01T04:00:00Z","1970-01-01T05:00:00Z","1970-01-01T06:00:00Z","1970-01-01T07:00:00Z","1970-01-01T08:00:00Z","1970-01-01T09:00:00Z","1970-01-01T10:00:00Z","1970-01-01T11:00:00Z"],
+        "temperature_2m":[1,2,3,4,5,6,7,8,9,10,11],
+        "weather_code":[1,2,3,61,61,2,1,0,0,1,2],
+        "precipitation_probability":[0,5,20,60,40,10,0,0,0,5,10],
+        "is_day":[1,1,1,1,1,0,0,0,0,0,0]
+      }
+    }"#) ?? SVal.Null
+    provide { win32.Kernel32Time } {
+        let v = forecast_from(raw, g, 3750u64).ok() ?? Forecast {}
+        assert v.model == 3600u64 && v.valid_until == 10800u64
+        assert v.hours.len() == 5u64
+        assert v.hourly_detail.len() == 8u64
+        assert (v.feels_like ?? "") == "1°"
+        assert v.humidity == .Some(78u32)
+        assert (v.wind ?? "") == "12 km/h NW"
+        assert v.uv_index == .Some(2u32)
+        assert (v.sunrise ?? "") == "07:54"
+        assert (v.sunset ?? "") == "16:02"
+        assert v.days.len() == 3u64
+        assert v.days[0].label == "Today"
+        assert v.days[1].label == "Sun"
+        assert v.days[1].precip_prob == .Some(75u32)
+        assert forecast_from(raw.clone(), g, 10800u64).is_err()
+    }
+}
+
+test "weather regional defaults" {
+    let cases: [(str, str, str); 9] = [
+        ("CZ", "", "Prague"),
+        ("", "Central Europe Standard Time", "Prague"),
+        ("SK", "Central Europe Standard Time", "Bratislava"),
+        ("US", "Pacific Standard Time", "Los Angeles"),
+        ("US", "Central Standard Time", "Chicago"),
+        ("US", "Mountain Standard Time", "Denver"),
+        ("US", "Eastern Standard Time", "New York"),
+        ("JP", "", "Tokyo"),
+        ("ZZ", "", "London"),
+    ]
+    for c in cases {
+        let g = default_for(c.0, c.1, c.0 == "US")
+        let city = g.get("city") ?? SVal.Null
+        assert city.str_field("name") == .Some(c.2.clone())
+        assert g.bool_field("fahrenheit") == .Some(c.0 == "US")
+        assert weather_destination(g).is_ok()
+    }
+}
+

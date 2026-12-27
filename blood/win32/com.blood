@@ -1,0 +1,272 @@
+namespace win32
+
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2u32
+pub const COINIT_MULTITHREADED: u32 = 0x0u32
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4u32
+
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1u32
+pub const CLSCTX_LOCAL_SERVER: u32 = 0x4u32
+pub const CLSCTX_ALL: u32 = 0x17u32
+
+pub const STGM_READ: u32 = 0x00000000u32
+pub const VT_LPWSTR: u16 = 31u16
+
+/// Well-known COM CLSIDs, IIDs, and KNOWNFOLDERIDs.
+pub const CLSID_SHELL_LINK: Guid = Guid {
+    data1: 0x00021401u32,
+    data2: 0x0000u16,
+    data3: 0x0000u16,
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+}
+
+pub const IID_ISHELL_LINK_W: Guid = Guid {
+    data1: 0x000214F9u32,
+    data2: 0x0000u16,
+    data3: 0x0000u16,
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+}
+
+pub const IID_IPERSIST_FILE: Guid = Guid {
+    data1: 0x0000010Bu32,
+    data2: 0x0000u16,
+    data3: 0x0000u16,
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+}
+
+pub const IID_IPROPERTY_STORE: Guid = Guid {
+    data1: 0x886D8EEBu32,
+    data2: 0x8CF2u16,
+    data3: 0x4446u16,
+    data4: [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8],
+}
+
+pub const IID_ISHELL_ITEM: Guid = Guid {
+    data1: 0x43826D1Eu32,
+    data2: 0xE718u16,
+    data3: 0x42EEu16,
+    data4: [0xBCu8, 0x55u8, 0xA1u8, 0xE2u8, 0x61u8, 0xC3u8, 0x7Bu8, 0xFEu8],
+}
+
+pub const IID_ISHELL_ITEM_IMAGE_FACTORY: Guid = Guid {
+    data1: 0xBCC18B79u32,
+    data2: 0xBA16u16,
+    data3: 0x442Fu16,
+    data4: [0x80u8, 0xC4u8, 0x8Au8, 0x59u8, 0xC3u8, 0x0Cu8, 0x46u8, 0x3Bu8],
+}
+
+pub const IID_IENUM_SHELL_ITEMS: Guid = Guid {
+    data1: 0x70629033u32,
+    data2: 0xE363u16,
+    data3: 0x4A28u16,
+    data4: [0xA5u8, 0x67u8, 0x0Du8, 0xB7u8, 0x80u8, 0x06u8, 0xE6u8, 0xD7u8],
+}
+
+pub const BHID_ENUM_ITEMS: Guid = Guid {
+    data1: 0x94F60519u32,
+    data2: 0x2850u16,
+    data3: 0x4924u16,
+    data4: [0xAAu8, 0x5Au8, 0xD1u8, 0x5Eu8, 0x84u8, 0x86u8, 0x80u8, 0x39u8],
+}
+
+pub const CLSID_APP_ACTIVATION_MANAGER: Guid = Guid {
+    data1: 0x45BA127Du32,
+    data2: 0x10A8u16,
+    data3: 0x46EAu16,
+    data4: [0x8Au8, 0xB7u8, 0x56u8, 0xEAu8, 0x90u8, 0x78u8, 0x94u8, 0x3Cu8],
+}
+
+pub const IID_IAPP_ACTIVATION_MANAGER: Guid = Guid {
+    data1: 0x2E941141u32,
+    data2: 0x7F97u16,
+    data3: 0x4756u16,
+    data4: [0xBAu8, 0x1Du8, 0x9Du8, 0xECu8, 0xDEu8, 0x89u8, 0x4Au8, 0x3Du8],
+}
+
+pub const FOLDERID_START_MENU: Guid = Guid {
+    data1: 0x625B53C3u32,
+    data2: 0xAB48u16,
+    data3: 0x4EC1u16,
+    data4: [0xBAu8, 0x1Fu8, 0xA1u8, 0xEFu8, 0x41u8, 0x46u8, 0xFCu8, 0x19u8],
+}
+
+pub const FOLDERID_COMMON_START_MENU: Guid = Guid {
+    data1: 0xA4115719u32,
+    data2: 0xD62Eu16,
+    data3: 0x491Du16,
+    data4: [0xAAu8, 0x7Cu8, 0xE7u8, 0x4Bu8, 0x8Bu8, 0xE3u8, 0xB0u8, 0x67u8],
+}
+
+pub const FOLDERID_APPS_FOLDER: Guid = Guid {
+    data1: 0x1E87508Du32,
+    data2: 0x89C2u16,
+    data3: 0x42F0u16,
+    data4: [0x8Au8, 0x7Eu8, 0x64u8, 0x5Au8, 0x0Fu8, 0x50u8, 0xCAu8, 0x58u8],
+}
+
+pub const FOLDERID_PROFILE: Guid = Guid {
+    data1: 0x5E6C858Fu32,
+    data2: 0x0E22u16,
+    data3: 0x4760u16,
+    data4: [0x9Au8, 0xFEu8, 0xEAu8, 0x33u8, 0x17u8, 0xB6u8, 0x71u8, 0x73u8],
+}
+
+pub const FOLDERID_DOCUMENTS: Guid = Guid {
+    data1: 0xFDD39AD0u32,
+    data2: 0x238Fu16,
+    data3: 0x46AFu16,
+    data4: [0xADu8, 0xB4u8, 0x6Cu8, 0x85u8, 0x48u8, 0x03u8, 0x69u8, 0xC7u8],
+}
+
+pub const FOLDERID_DESKTOP: Guid = Guid {
+    data1: 0xB4BFCC3Au32,
+    data2: 0xDB2Cu16,
+    data3: 0x424Cu16,
+    data4: [0xB0u8, 0x29u8, 0x7Fu8, 0xE9u8, 0x9Au8, 0x87u8, 0xC6u8, 0x41u8],
+}
+
+pub const FOLDERID_DOWNLOADS: Guid = Guid {
+    data1: 0x374DE290u32,
+    data2: 0x123Fu16,
+    data3: 0x4565u16,
+    data4: [0x91u8, 0x64u8, 0x39u8, 0xC4u8, 0x92u8, 0x5Eu8, 0x46u8, 0x7Bu8],
+}
+
+pub const FOLDERID_MUSIC: Guid = Guid {
+    data1: 0x4BD8D571u32,
+    data2: 0x6D19u16,
+    data3: 0x48D3u16,
+    data4: [0xBEu8, 0x97u8, 0x42u8, 0x22u8, 0x20u8, 0x08u8, 0x0Eu8, 0x43u8],
+}
+
+pub const FOLDERID_PICTURES: Guid = Guid {
+    data1: 0x33E28130u32,
+    data2: 0x4E1Eu16,
+    data3: 0x4676u16,
+    data4: [0x83u8, 0x5Au8, 0x98u8, 0x39u8, 0x5Cu8, 0x3Bu8, 0xC3u8, 0xBBu8],
+}
+
+pub const FOLDERID_VIDEOS: Guid = Guid {
+    data1: 0x18989B1Du32,
+    data2: 0x99B5u16,
+    data3: 0x455Bu16,
+    data4: [0x84u8, 0x1Cu8, 0xABu8, 0x7Cu8, 0x74u8, 0xE4u8, 0xDDu8, 0xFCu8],
+}
+
+pub const FOLDERID_LOCAL_APPDATA: Guid = Guid {
+    data1: 0xF1B32785u32,
+    data2: 0x6FBAu16,
+    data3: 0x4FCFu16,
+    data4: [0x9Du8, 0x55u8, 0x7Bu8, 0x8Eu8, 0x7Fu8, 0x15u8, 0x70u8, 0x91u8],
+}
+
+pub const FOLDERID_ROAMING_APPDATA: Guid = Guid {
+    data1: 0x3EB685DBu32,
+    data2: 0x65F9u16,
+    data3: 0x4CF6u16,
+    data4: [0xA0u8, 0x3Au8, 0xE3u8, 0xEFu8, 0x65u8, 0x72u8, 0x9Fu8, 0x3Du8],
+}
+
+pub const FOLDERID_PUBLIC: Guid = Guid {
+    data1: 0xDFDF76A2u32,
+    data2: 0xC82Au16,
+    data3: 0x4D63u16,
+    data4: [0x90u8, 0x6Au8, 0x56u8, 0x44u8, 0xACu8, 0x45u8, 0x73u8, 0x85u8],
+}
+
+pub const FOLDERID_WINDOWS: Guid = Guid {
+    data1: 0xF38BF404u32,
+    data2: 0x1D43u16,
+    data3: 0x42F2u16,
+    data4: [0x93u8, 0x05u8, 0x67u8, 0xDEu8, 0x0Bu8, 0x28u8, 0xFCu8, 0x23u8],
+}
+
+pub const FOLDERID_RECENT: Guid = Guid {
+    data1: 0xAE50C081u32,
+    data2: 0xEBD2u16,
+    data3: 0x438Au16,
+    data4: [0x86u8, 0x55u8, 0x8Au8, 0x09u8, 0x2Eu8, 0x34u8, 0x98u8, 0x7Au8],
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct PropertyKey {
+    pub fmtid: Guid
+    pub pid: u32
+}
+
+pub const PKEY_APP_USER_MODEL_ID: PropertyKey = PropertyKey {
+    fmtid: Guid {
+        data1: 0x9F4C2855u32,
+        data2: 0x9F79u16,
+        data3: 0x4B39u16,
+        data4: [0xA8u8, 0xD0u8, 0xE1u8, 0xD4u8, 0x2Du8, 0xE1u8, 0xD5u8, 0xF3u8],
+    },
+    pid: 5u32,
+}
+
+/// Read the raw function pointer at `slot` of a COM object's vtable (`*( *(u64**)obj + slot )`).
+pub fn vtable_slot(obj: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let vtbl = std.ffi.Ptr.from_raw<u64>(obj).read()
+    std.ffi.Ptr.from_raw<u64>(vtbl).add(slot).read()
+}
+
+pub shareable extern service ComCall {
+    @indirect fn release(fp: u64, obj: u64) -> u32
+    @indirect fn qi(fp: u64, obj: u64, iid: Guid, mut out: u64) -> i32
+}
+
+/// Call `IUnknown::Release` (vtable slot 2) on a non-null COM object pointer.
+pub fn com_release(obj: u64) -> u32 needs { ComCall, std.Unsafe } {
+    if obj == 0u64 { return 0u32 }
+    ComCall.release(vtable_slot(obj, 2u64), obj)
+}
+
+/// Call `IUnknown::QueryInterface` (vtable slot 0) on a COM object pointer.
+pub fn com_query_interface(obj: u64, iid: Guid) -> Option<u64> needs { ComCall, std.Unsafe } {
+    if obj == 0u64 { return .None }
+    let out: u64 = 0u64
+    if ComCall.qi(vtable_slot(obj, 0u64), obj, iid, mut out) >= 0i32 && out != 0u64 {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Read a NUL-terminated UTF-16 string from a raw Win32 `PWSTR` pointer.
+pub fn read_pwstr(ptr: u64, max_chars: u64 = 32768u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 { return "" }
+    let p = std.ffi.Ptr.from_raw<u16>(ptr)
+    let buf: Vec<u16> = []
+    for i in 0..max_chars {
+        let ch = p.add(i).read()
+        if ch == 0u16 { break }
+        buf.push(ch)
+    }
+    from_utf16(buf)
+}
+
+test "com shell link create and release via vtable" {
+    provide { std.Unsafe } {
+        provide { Ole32, ComCall } {
+            let hr = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            assert hr >= 0i32
+            defer Ole32.co_uninitialize()
+            let link: u64 = 0u64
+            let created = Ole32.co_create_instance(
+                CLSID_SHELL_LINK,
+                0u64,
+                CLSCTX_INPROC_SERVER,
+                IID_ISHELL_LINK_W,
+                mut link,
+            )
+            assert created >= 0i32
+            assert link != 0u64
+            let persist = com_query_interface(link, IID_IPERSIST_FILE)
+            assert persist.is_some()
+            if persist is .Some(pf) {
+                let _ = com_release(pf)
+            }
+            let refs = com_release(link)
+            assert refs == 0u32
+        }
+    }
+}

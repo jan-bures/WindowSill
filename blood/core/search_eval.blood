@@ -1,0 +1,318 @@
+namespace core
+
+// Unified search evaluator combining Apps (incl. alias shortcut names), Windows Settings
+// (bilingual English + Czech), PATH/App Paths Commands, Inline Calculator, Local Paths,
+// explicit URIs, and Fallback Run (1:1 port of `src/search.rs::evaluate`).
+
+priv fn ext_priority(ext_low: str) -> Option<u8> {
+    match ext_low {
+        "exe" => .Some(0u8)
+        "msc" => .Some(1u8)
+        "cpl" => .Some(2u8)
+        "com" => .Some(3u8)
+        "cmd" => .Some(4u8)
+        "bat" => .Some(5u8)
+        "ps1" => .Some(6u8)
+        _ => .None
+    }
+}
+
+priv fn split_command_head(q: str) -> (str, Option<str>) {
+    let trimmed = q.trim()
+    if trimmed.starts_with("\"") && trimmed.len() > 1u64 {
+        let rest = trimmed[1..trimmed.len()]
+        let end = rest.find("\"") catch { NotFound => rest.len() }
+        if end < rest.len() {
+            let head = rest[0..end].clone()
+            let tail = rest[end + 1..rest.len()].trim()
+            return (head, if tail.is_empty() { .None } else { .Some(tail) })
+        }
+    }
+    let sp = trimmed.find(" ") catch { NotFound => trimmed.len() }
+    if sp < trimmed.len() {
+        let head = trimmed[0..sp].clone()
+        let tail = trimmed[sp + 1..trimmed.len()].trim()
+        (head, if tail.is_empty() { .None } else { .Some(tail) })
+    } else {
+        (trimmed.clone(), .None)
+    }
+}
+
+pub fn rank_commands(
+    index: [CommandEntry],
+    q: str,
+    matched_app_paths: Set<str>,
+) -> (Vec<CommandHit>, Option<QuickHit>) {
+    let trimmed = q.trim()
+    if trimmed.is_empty() {
+        return ([], .None)
+    }
+    let (head, tail) = split_command_head(trimmed)
+    let head_low = ascii_lower_str(head)
+
+    if tail is .Some(args) {
+        for entry in index {
+            if entry.stem == head_low || entry.folded_name == head_low {
+                return (
+                    [],
+                    .Some(QuickHit.Run {
+                        command: trimmed.clone(),
+                        display: "Run $trimmed",
+                        subtitle: "Command · ${entry.path}",
+                        resolved_path: .Some(entry.path.clone()),
+                        resolved_args: .Some(args.clone()),
+                        promoted: true,
+                    }),
+                )
+            }
+        }
+        return ([], .None)
+    }
+
+    let explicit_ext = head_low.contains(".")
+    let scored: Vec<CommandHit> = []
+    for entry in index {
+        let dup_path = matched_app_paths.contains(ascii_lower_str(entry.path))
+        let dup_aumid = match entry.app_id {
+            .Some(id) => matched_app_paths.contains(ascii_lower_str(id))
+            .None => false
+        }
+        if !explicit_ext && (dup_path || dup_aumid) {
+            continue
+        }
+        let sc: Option<MatchScore> = if entry.stem == head_low || entry.folded_name == head_low {
+            .Some(MatchScore { tier: 0u8, sub: entry.priority.to_u64() })
+        } else if entry.stem.starts_with(head_low) || entry.folded_name.starts_with(head_low) {
+            .Some(MatchScore { tier: 1u8, sub: entry.stem.len() * 8u64 + entry.priority.to_u64() })
+        } else if head_low.len() >= 2u64 {
+            let at = entry.stem.find(head_low) catch { NotFound => entry.stem.len() + 1u64 }
+            if at <= entry.stem.len() {
+                let tier: u8 = if ends_with_non_alnum(entry.stem[0..at]) { 2u8 } else { 3u8 }
+                .Some(MatchScore { tier, sub: at * 16u64 + entry.stem.len() })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if sc is .Some(score) {
+            scored.push(CommandHit {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+                dir: entry.dir.clone(),
+                args: .None,
+                score,
+            })
+        }
+    }
+    scored.sort_by { (a: CommandHit, b: CommandHit) -> Ordering =>
+        let c = a.score.cmp(b.score)
+        if c == Ordering.Equal { a.name.cmp(b.name) } else { c }
+    }
+    if scored.len() > 6u64 { scored.truncate(6u64) }
+    (scored, .None)
+}
+
+@derive(Copy, Eq, Ord)
+priv struct PrimaryKey {
+    tier: u8
+    kind_rank: u8
+    sub: u64
+}
+
+@derive(Copy, Eq)
+priv struct PrimaryEntry {
+    key: PrimaryKey
+    sec: SearchSection
+}
+
+pub fn evaluate_search(
+    apps: [App],
+    settings_catalog: [SettingEntry],
+    commands_index: [CommandEntry],
+    q: str,
+    extras: bool,
+) -> SearchOutcome {
+    let trimmed = q.trim()
+    if trimmed.is_empty() {
+        return SearchOutcome {}
+    }
+
+    let app_scored = ranked_scored(apps, trimmed)
+    let matches: Vec<u64> = []
+    let lim = std.num.min(app_scored.len(), 6u64)
+    for i in 0..lim {
+        matches.push(app_scored[i].index)
+    }
+    let best_app: Option<MatchScore> = if !app_scored.is_empty() { .Some(app_scored[0].score) } else { .None }
+
+    if !extras {
+        return SearchOutcome {
+            matches,
+            sections: [SearchSection.Apps],
+        }
+    }
+
+    let quick: Vec<QuickHit> = []
+    if eval_calc(trimmed) is .Some(calc) {
+        quick.push(calc)
+    }
+    if is_explicit_run_uri(trimmed) is .Some((subtitle, uri_str)) {
+        quick.push(QuickHit.Run {
+            command: uri_str.clone(),
+            display: "Open $uri_str",
+            subtitle,
+            resolved_path: .None,
+            resolved_args: .None,
+            promoted: true,
+        })
+    }
+
+    // Prefer exact PATH / execution-alias app match (e.g. pwsh -> PowerShell).
+    let trimmed_low = ascii_lower_str(trimmed)
+    let matched_app_paths: Set<str> = Set.new()
+    let equiv_found = false
+    for cmd in commands_index {
+        if cmd.stem == trimmed_low {
+            for idx in 0..apps.len() {
+                let id_line = apps[idx].source.identity
+                let nl = id_line.find("\n") catch { NotFound => id_line.len() }
+                let id_low = ascii_lower_str(id_line[0..nl])
+                let match_path = id_low == ascii_lower_str(cmd.path)
+                let match_aumid = match cmd.app_id {
+                    .Some(aid) => id_low == ascii_lower_str(aid)
+                    .None => false
+                }
+                if match_path || match_aumid {
+                    let next_matches: Vec<u64> = [idx]
+                    for m in matches {
+                        if m != idx && next_matches.len() < 6u64 { next_matches.push(m) }
+                    }
+                    matches = next_matches
+                    best_app = .Some(MatchScore { tier: 0u8, sub: 0u64 })
+                    let _ = matched_app_paths.insert(ascii_lower_str(cmd.path))
+                    equiv_found = true
+                    break
+                }
+            }
+            if equiv_found { break }
+        }
+    }
+    for m in matches {
+        let raw = apps[m].source.identity.trim()
+        let nl = raw.find("\n") catch { NotFound => raw.len() }
+        let t = raw[0..nl].trim()
+        if !t.is_empty() {
+            let _ = matched_app_paths.insert(ascii_lower_str(t))
+        }
+    }
+
+    let settings = rank_settings(settings_catalog, trimmed)
+    let (commands, promoted_cmd) = rank_commands(commands_index, trimmed, matched_app_paths)
+    if promoted_cmd is .Some(run_hit) {
+        quick.push(run_hit)
+    }
+
+    let promoted_len = quick.len()
+    let exact_cmd = equiv_found || (!commands.is_empty() && commands[0].args.is_none() && (
+        ascii_lower_str(commands[0].name) == trimmed_low || commands[0].score.tier == 0u8
+    ))
+    let has_promoted = !quick.is_empty()
+    if !has_promoted && !exact_cmd {
+        quick.push(QuickHit.Run {
+            command: trimmed.clone(),
+            display: "Run \"$trimmed\"",
+            subtitle: "Run command",
+            resolved_path: .None,
+            resolved_args: .None,
+            promoted: false,
+        })
+    }
+
+    let sections: Vec<SearchSection> = []
+    if promoted_len > 0u64 {
+        sections.push(.Promoted)
+    }
+    let primary: Vec<PrimaryEntry> = []
+    if best_app is .Some(s) {
+        primary.push(PrimaryEntry {
+            key: PrimaryKey { tier: s.tier, kind_rank: 0u8, sub: s.sub },
+            sec: .Apps,
+        })
+    }
+    if !settings.is_empty() {
+        let s = settings[0].score
+        primary.push(PrimaryEntry {
+            key: PrimaryKey { tier: s.tier, kind_rank: 1u8, sub: s.sub },
+            sec: .Settings,
+        })
+    }
+    if !commands.is_empty() {
+        let c = commands[0].score
+        primary.push(PrimaryEntry {
+            key: PrimaryKey { tier: c.tier, kind_rank: 2u8, sub: c.sub },
+            sec: .Commands,
+        })
+    }
+    primary.sort_by { (a: PrimaryEntry, b: PrimaryEntry) -> Ordering => a.key.cmp(b.key) }
+    for p in primary {
+        sections.push(p.sec)
+    }
+    if quick.len() > promoted_len {
+        sections.push(.FallbackRun)
+    }
+
+    SearchOutcome {
+        matches,
+        settings,
+        commands,
+        quick,
+        promoted_len,
+        sections,
+    }
+}
+
+test "unified search evaluation ranks apps, aliases, settings, commands, and calc" {
+    let settings = build_settings_catalog()
+    let apps: Vec<App> = [
+        App.new(Entry {
+            aliases: [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\YT-DLP GUI.lnk"],
+            kind: 0i32,
+            name: "YDL GUI",
+            identity: r"C:\Users\me\AppData\Local\YDL GUI\yt-dlp-gui.exe",
+            path: r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\YDL GUI.lnk",
+        }),
+        App.new(Entry {
+            aliases: [],
+            kind: 0i32,
+            name: "Discord Play",
+            identity: r"C:\Apps\Discord.exe",
+            path: r"C:\Start\Discord Play.lnk",
+        }),
+    ]
+    let cmds: Vec<CommandEntry> = [
+        CommandEntry {
+            name: "ping.exe",
+            stem: "ping",
+            folded_name: "ping.exe",
+            path: r"C:\Windows\System32\ping.exe",
+            dir: r"C:\Windows\System32",
+            priority: 0u8,
+        },
+    ]
+
+    // Alias shortcut query finds YDL GUI first!
+    let r1 = evaluate_search(apps.view_of(), settings.view_of(), cmds.view_of(), "yt-dlp gui", true)
+    assert r1.sections[0] == SearchSection.Apps
+    assert r1.matches == [0u64]
+
+    // Exact setting beats fuzzy app match ("display" vs "Discord Play")
+    let r2 = evaluate_search(apps.view_of(), settings.view_of(), cmds.view_of(), "display", true)
+    assert r2.sections[0] == SearchSection.Settings
+    assert settings[r2.settings[0].index].title == "Display settings"
+
+    // Command with args promotes directly to Run
+    let r3 = evaluate_search(apps.view_of(), settings.view_of(), cmds.view_of(), "ping 1.1.1.1", true)
+    assert r3.sections[0] == SearchSection.Promoted
+    assert r3.promoted_len == 1u64
+}

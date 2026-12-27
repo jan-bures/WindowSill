@@ -1,0 +1,67 @@
+namespace windowsill
+
+// Windows 11 Fluent Light & Dark theme tokens for Blood `ui` (1:1 with `src/ui.rs`).
+
+@derive(Copy)
+pub struct Palette {
+    pub dark: bool
+    pub bg: ui.Color
+    pub card: ui.Color
+    pub card_hover: ui.Color
+    pub card_pressed: ui.Color
+    pub surface_alt: ui.Color
+    pub border: ui.Color
+    pub fg: ui.Color
+    pub muted: ui.Color
+    pub accent: ui.Color
+    pub accent_fg: ui.Color
+    pub danger: ui.Color
+    pub success: ui.Color
+    pub warning: ui.Color
+}
+
+pub fn color_rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+pub fn color_rgba(hex: u32, alpha: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, alpha)
+}
+
+pub fn palette(dark: bool, accent_rgb: u32) -> Palette {
+    if dark {
+        Palette {
+            dark: true,
+            bg: color_rgba(0x202020u32, 0.92),
+            card: color_rgba(0xFFFFFFu32, 0.055),
+            card_hover: color_rgba(0xFFFFFFu32, 0.095),
+            card_pressed: color_rgba(0xFFFFFFu32, 0.13),
+            surface_alt: color_rgba(0xFFFFFFu32, 0.035),
+            border: color_rgba(0xFFFFFFu32, 0.09),
+            fg: color_rgb(0xF3F3F3u32),
+            muted: color_rgba(0xFFFFFFu32, 0.62),
+            accent: color_rgb(if accent_rgb != 0u32 { accent_rgb } else { 0x60CDFFu32 }),
+            accent_fg: color_rgb(0x000000u32),
+            danger: color_rgb(0xFF99A4u32),
+            success: color_rgb(0x6CCB5Fu32),
+            warning: color_rgb(0xFCE100u32),
+        }
+    } else {
+        Palette {
+            dark: false,
+            bg: color_rgba(0xF3F3F3u32, 0.94),
+            card: color_rgba(0xFFFFFFu32, 0.72),
+            card_hover: color_rgba(0xFFFFFFu32, 0.92),
+            card_pressed: color_rgba(0x000000u32, 0.06),
+            surface_alt: color_rgba(0x000000u32, 0.03),
+            border: color_rgba(0x000000u32, 0.08),
+            fg: color_rgb(0x1A1A1Au32),
+            muted: color_rgba(0x000000u32, 0.58),
+            accent: color_rgb(if accent_rgb != 0u32 { accent_rgb } else { 0x0067C0u32 }),
+            accent_fg: color_rgb(0xFFFFFFu32),
+            danger: color_rgb(0xC42B1Cu32),
+            success: color_rgb(0x0F7B0Fu32),
+            warning: color_rgb(0x9D5D00u32),
+        }
+    }
+}

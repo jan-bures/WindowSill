@@ -1,0 +1,1814 @@
+namespace windowsill
+
+// WindowSill taskbar widgets: Weather (vector art + forecast flyout),
+// AI Usage (concentric canvas ring gauges + provider flyout), and Now Playing.
+// 1:1 pure-Blood port of src/ui/taskbar/widgets.rs, gauges.rs, usage.rs,
+// weather.rs and weather_art.rs. Self-contained messages and view props.
+
+const WIDGET_TAU: f32 = 6.283185
+const WIDGET_HALF_PI: f32 = 1.570796
+const WEATHER_WIDTH: f32 = 348.0
+const USAGE_WIDTH: f32 = 364.0
+const MEDIA_WIDTH: f32 = 340.0
+
+pub enum WidgetMsg {
+    Noop
+    WeatherClick
+    WeatherClose
+    WeatherRefresh
+    WeatherOpenApp
+    UsageClick
+    UsageClose
+    UsageRefresh
+    UsageViewToggle
+    UsageShowUsed
+    UsageShowLeft
+    UsagePillRings
+    UsagePillMulti
+    UsagePillPercent
+    UsageSelectProviderWindow(u64, u64)
+    MediaClick
+    MediaClose
+    MediaPrev
+    MediaPlayPause
+    MediaNext
+    MediaSeek(f32)
+    MediaSourceClick
+}
+
+// ---------------------------------------------------------------------------
+// Weather data and WMO condition mapping
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum SkyMood {
+    ClearDay
+    PartlyCloudyDay
+    CloudyDay
+    FogDay
+    FogNight
+    RainDay
+    RainNight
+    SnowDay
+    SnowNight
+    Storm
+    ClearNight
+    CloudyNight
+}
+
+@derive(Copy, Eq)
+pub enum IconKind {
+    Sun
+    Moon
+    PartlyCloudyDay
+    PartlyCloudyNight
+    Cloudy
+    Fog
+    Rain
+    Snow
+    Storm
+}
+
+pub fn mood_for(code: u64, is_day: bool) -> SkyMood {
+    if code >= 95u64 && code <= 99u64 {
+        return SkyMood.Storm
+    }
+    if (code >= 71u64 && code <= 77u64) || code == 85u64 || code == 86u64 {
+        return if is_day { SkyMood.SnowDay } else { SkyMood.SnowNight }
+    }
+    if (code >= 51u64 && code <= 67u64) || (code >= 80u64 && code <= 82u64) {
+        return if is_day { SkyMood.RainDay } else { SkyMood.RainNight }
+    }
+    if code == 45u64 || code == 48u64 {
+        return if is_day { SkyMood.FogDay } else { SkyMood.FogNight }
+    }
+    if code == 0u64 || code == 1u64 {
+        return if is_day { SkyMood.ClearDay } else { SkyMood.ClearNight }
+    }
+    if code == 2u64 {
+        return if is_day { SkyMood.PartlyCloudyDay } else { SkyMood.CloudyNight }
+    }
+    if is_day { SkyMood.CloudyDay } else { SkyMood.CloudyNight }
+}
+
+pub fn icon_kind(code: u64, is_day: bool) -> IconKind {
+    if code == 0u64 || code == 1u64 {
+        return if is_day { IconKind.Sun } else { IconKind.Moon }
+    }
+    if code == 2u64 {
+        return if is_day { IconKind.PartlyCloudyDay } else { IconKind.PartlyCloudyNight }
+    }
+    if code == 45u64 || code == 48u64 {
+        return IconKind.Fog
+    }
+    if (code >= 51u64 && code <= 67u64) || (code >= 80u64 && code <= 82u64) {
+        return IconKind.Rain
+    }
+    if (code >= 71u64 && code <= 77u64) || code == 85u64 || code == 86u64 {
+        return IconKind.Snow
+    }
+    if code >= 95u64 && code <= 99u64 {
+        return IconKind.Storm
+    }
+    IconKind.Cloudy
+}
+
+pub struct WeatherHour {
+    pub time: str = ""
+    pub temp: str = ""
+    pub temp_val: f32 = 0.0
+    pub weather_code: u64 = 0u64
+    pub precip_prob: u32 = 0u32
+    pub has_precip: bool = false
+    pub is_day: bool = true
+}
+
+pub struct WeatherDay {
+    pub label: str = ""
+    pub high: str = ""
+    pub low: str = ""
+    pub high_val: f32 = 0.0
+    pub low_val: f32 = 0.0
+    pub weather_code: u64 = 0u64
+    pub precip_prob: u32 = 0u32
+    pub has_precip: bool = false
+}
+
+pub struct WeatherData {
+    pub temp: str = "--°"
+    pub temp_val: f32 = 0.0
+    pub condition: str = ""
+    pub range: str = ""
+    pub feels_like: str = ""
+    pub weather_code: u64 = 0u64
+    pub is_day: bool = true
+    pub fahrenheit: bool = false
+    pub high: str = ""
+    pub low: str = ""
+    pub humidity: str = ""
+    pub wind: str = ""
+    pub uv_index: u32 = 0u32
+    pub has_uv: bool = false
+    pub sunrise: str = ""
+    pub sunset: str = ""
+    pub hourly: Vec<WeatherHour> = []
+    pub days: Vec<WeatherDay> = []
+}
+
+pub struct WeatherProps {
+    pub data: WeatherData = WeatherData {}
+    pub has_data: bool = false
+    pub open: bool = false
+    pub hide_close: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Usage data and gauge math
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum UsagePillStyle {
+    Rings
+    Concentric
+    Percent
+}
+
+@derive(Copy, Eq)
+pub struct UsageRing {
+    pub pct: u32 = 0u32
+    pub left: bool = false
+    pub target: Option<u32> = .None
+}
+
+pub struct UsageWindow {
+    pub name: str = ""
+    pub used: u32 = 0u32
+    pub remaining_seconds: u64 = 0u64
+    pub has_remaining: bool = false
+    pub reset_local: str = ""
+    pub pace: str = ""
+}
+
+pub struct UsageProvider {
+    pub name: str = ""
+    pub status: str = "ok"
+    pub reason: str = ""
+    pub windows: Vec<UsageWindow> = []
+    pub icon: ui.ImageId = ui.ImageId.none()
+    pub icon_dark: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct UsageData {
+    pub providers: Vec<UsageProvider> = []
+    pub loading: bool = false
+    pub failed: bool = false
+    pub updated: str = ""
+    pub elapsed_seconds: u64 = 0u64
+}
+
+pub struct UsageProps {
+    pub data: UsageData = UsageData {}
+    pub left: bool = false
+    pub style: UsagePillStyle = UsagePillStyle.Rings
+    pub open: bool = false
+    pub view_menu_open: bool = false
+    pub selected_provider: u64 = 0u64
+    pub selected_window: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct UsageGaugeRing {
+    pub radius: f32 = 0.0
+    pub half_width: f32 = 0.0
+    pub logo_scale: f32 = 1.0
+}
+
+pub fn usage_tier(used: u32) -> u8 {
+    if used >= 85u32 {
+        return 2u8
+    }
+    if used >= 60u32 {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn usage_color(used: u32, dark: bool) -> ui.Color {
+    let t = usage_tier(used)
+    if t == 2u8 {
+        return color_rgb(if dark { 0xff6b6bu32 } else { 0xe03e3eu32 })
+    }
+    if t == 1u8 {
+        return color_rgb(if dark { 0xfbbf24u32 } else { 0xf29500u32 })
+    }
+    color_rgb(if dark { 0x34d399u32 } else { 0x0fa968u32 })
+}
+
+pub fn usage_colour_rgb(used: u32, dark: bool) -> u32 {
+    let t = usage_tier(used)
+    if t == 2u8 {
+        return if dark { 0xff6b6bu32 } else { 0xe03e3eu32 }
+    }
+    if t == 1u8 {
+        return if dark { 0xfbbf24u32 } else { 0xf29500u32 }
+    }
+    if dark { 0x34d399u32 } else { 0x0fa968u32 }
+}
+
+/// Radial layout from src/ui/taskbar/widgets/gauges.rs: (normalized radius, half width).
+pub fn usage_ring_layout(count: u64) -> Vec<UsageGaugeRing> {
+    let out: Vec<UsageGaugeRing> = []
+    if count == 0u64 {
+        return out
+    }
+    if count == 1u64 {
+        out.push(UsageGaugeRing { radius: 0.89, half_width: 0.058, logo_scale: 0.62 })
+        return out
+    }
+    if count == 2u64 {
+        out.push(UsageGaugeRing { radius: 0.915, half_width: 0.050, logo_scale: 0.50 })
+        out.push(UsageGaugeRing { radius: 0.720, half_width: 0.050, logo_scale: 0.50 })
+        return out
+    }
+    out.push(UsageGaugeRing { radius: 0.925, half_width: 0.044, logo_scale: 0.42 })
+    out.push(UsageGaugeRing { radius: 0.770, half_width: 0.044, logo_scale: 0.42 })
+    out.push(UsageGaugeRing { radius: 0.615, half_width: 0.044, logo_scale: 0.42 })
+    out
+}
+
+pub fn usage_ring_logo_scale(count: u64) -> f32 {
+    if count == 0u64 { return 1.0 }
+    if count == 1u64 { return 0.62 }
+    if count == 2u64 { return 0.50 }
+    0.42
+}
+
+pub fn usage_arc_start() -> f32 {
+    -WIDGET_HALF_PI
+}
+
+pub fn usage_arc_sweep(pct: u32) -> f32 {
+    let clamped = std.num.min<u32>(pct, 100u32)
+    WIDGET_TAU * clamped.to_f32() / 100.0
+}
+
+pub fn usage_arc_end(pct: u32) -> f32 {
+    usage_arc_start() + usage_arc_sweep(pct)
+}
+
+pub fn usage_arc_point(cx: f32, cy: f32, radius: f32, pct: u32) -> ui.canvas.Pt {
+    let a = usage_arc_end(pct)
+    ui.canvas.Pt.new(cx + std.f32.cos(a) * radius, cy + std.f32.sin(a) * radius)
+}
+
+pub fn usage_tick_angle(pct: u32) -> f32 {
+    usage_arc_start() + WIDGET_TAU * pct.to_f32() / 100.0
+}
+
+/// Even pacing percentage for a window given elapsed time and remaining seconds.
+pub fn usage_even_pace_percent(total: u64, remaining: Option<u64>, elapsed: u64, left: bool) -> Option<u32> {
+    if total == 0u64 {
+        return .None
+    }
+    if remaining is .Some(rem_raw) {
+        let rem = if rem_raw > elapsed { rem_raw - elapsed } else { 0u64 }
+        if rem == 0u64 || rem >= total {
+            return .None
+        }
+        let ratio = rem.to_f32() / total.to_f32()
+        let rem_pct: u32 = std.f32.round(ratio * 100.0).to_u32()
+        if rem_pct < 1u32 { rem_pct = 1u32 }
+        if rem_pct > 99u32 { rem_pct = 99u32 }
+        return .Some(if left { rem_pct } else { 100u32 - rem_pct })
+    }
+    .None
+}
+
+pub fn usage_percent(used: u32, left: bool) -> u32 {
+    if left { 100u32 - std.num.min<u32>(used, 100u32) } else { std.num.min<u32>(used, 100u32) }
+}
+
+pub fn usage_countdown(seconds: u64) -> str {
+    let hours = seconds / 3600u64
+    let mins = (seconds % 3600u64) / 60u64
+    if hours >= 24u64 {
+        let days = hours / 24u64
+        let rem_h = hours % 24u64
+        return "${days}d ${rem_h}h"
+    }
+    if hours > 0u64 {
+        return "${hours}h ${mins}m"
+    }
+    if seconds < 60u64 && seconds > 0u64 {
+        return "<1m"
+    }
+    "${mins}m"
+}
+
+pub fn usage_reset_label(used: u32, remaining_seconds: u64, has_remaining: bool, reset_local: str, elapsed: u64) -> str {
+    if has_remaining {
+        let rem = if remaining_seconds > elapsed { remaining_seconds - elapsed } else { 0u64 }
+        let time = usage_countdown(rem)
+        if reset_local.is_empty() {
+            return "Resets in $time"
+        }
+        return "Resets in $time · $reset_local"
+    }
+    if reset_local.is_empty() {
+        if used == 0u32 {
+            return "Not started"
+        }
+        return "Reset unavailable"
+    }
+    "Resets $reset_local"
+}
+
+pub fn usage_selected_window_index(p: UsageProvider, preferred: u64) -> Option<u64> {
+    if p.windows.len() == 0u64 {
+        return .None
+    }
+    if preferred > 0u64 && preferred - 1u64 < p.windows.len() {
+        return .Some(preferred - 1u64)
+    }
+    // fallback: longest name heuristic (5h / 7d) is represented by the first window.
+    .Some(0u64)
+}
+
+pub fn usage_rings_for(p: UsageProvider, left: bool, style: UsagePillStyle, selected_window: u64, elapsed: u64) -> Vec<UsageRing> {
+    let rings: Vec<UsageRing> = []
+    if p.windows.len() == 0u64 {
+        return rings
+    }
+    if style != UsagePillStyle.Concentric {
+        let win_count = p.windows.len()
+        let i = if selected_window > 0u64 && selected_window - 1u64 < win_count {
+            selected_window - 1u64
+        } else {
+            0u64
+        }
+        if i >= win_count { return rings }
+        let w = p.windows[i]
+        let total = usage_total_for_name(w.name)
+        let target: Option<u32> = if w.has_remaining {
+            usage_even_pace_percent(total, .Some(w.remaining_seconds), elapsed, left)
+        } else { .None }
+        rings.push(UsageRing { pct: usage_percent(w.used, left), left, target })
+        return rings
+    }
+    let cap = std.num.min<u64>(p.windows.len(), 3u64)
+    for i in 0..cap {
+        let w = p.windows[i]
+        let total = usage_total_for_name(w.name)
+        let target: Option<u32> = if w.has_remaining {
+            usage_even_pace_percent(total, .Some(w.remaining_seconds), elapsed, left)
+        } else { .None }
+        rings.push(UsageRing { pct: usage_percent(w.used, left), left, target })
+    }
+    rings
+}
+
+// ---------------------------------------------------------------------------
+// Media data
+// ---------------------------------------------------------------------------
+
+pub struct MediaData {
+    pub title: str = "Nothing playing"
+    pub artist: str = ""
+    pub album: str = ""
+    pub source: str = ""
+    pub playing: bool = false
+    pub position: str = "0:00"
+    pub duration: str = "0:00"
+    pub progress: f32 = 0.0
+    pub art: ui.ImageId = ui.ImageId.none()
+    pub has_track: bool = false
+}
+
+pub struct MediaProps {
+    pub data: MediaData = MediaData {}
+    pub open: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Top-level widget props (no AppState / Msg dependency)
+// ---------------------------------------------------------------------------
+
+pub struct TaskbarWidgetProps {
+    pub dark: bool = false
+    pub accent_rgb: u32 = 0x0067C0u32
+    pub weather: WeatherProps = WeatherProps {}
+    pub usage: UsageProps = UsageProps {}
+    pub media: MediaProps = MediaProps {}
+}
+
+// ---------------------------------------------------------------------------
+// Vector weather art on ui.canvas.Ctx
+// ---------------------------------------------------------------------------
+
+priv fn ws(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+}
+
+priv fn wfill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    if r <= 0.0 { return }
+    let center = ui.canvas.Pt.new(cx, cy)
+    let prev_r = r
+    for i in 0..10u64 {
+        let a0 = i.to_f32() * 0.6283185
+        let a1 = (i + 1u64).to_f32() * 0.6283185
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * prev_r, cy + std.f32.sin(a0) * prev_r)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * prev_r, cy + std.f32.sin(a1) * prev_r)
+        c.tri_solid(center, p0, p1, ink, 0u32)
+    }
+}
+
+priv fn wlerp_pt(cx: f32, cy: f32, s: f32, nx: f32, ny: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(cx + nx * s, cy + ny * s)
+}
+
+pub fn temp_scale_color(celsius: f32) -> ui.Color {
+    // Stops: -8 icy cyan, 2 cool blue, 11 mint, 20 gold, 28 tangerine, 36 coral.
+    if celsius <= -8.0 { return color_rgb(0x38bdf8u32) }
+    if celsius <= 2.0 {
+        return ui.Color.mix_srgb(color_rgb(0x38bdf8u32), color_rgb(0x60a5fau32), (celsius + 8.0) / 10.0)
+    }
+    if celsius <= 11.0 {
+        return ui.Color.mix_srgb(color_rgb(0x60a5fau32), color_rgb(0x34d399u32), (celsius - 2.0) / 9.0)
+    }
+    if celsius <= 20.0 {
+        return ui.Color.mix_srgb(color_rgb(0x34d399u32), color_rgb(0xfacc15u32), (celsius - 11.0) / 9.0)
+    }
+    if celsius <= 28.0 {
+        return ui.Color.mix_srgb(color_rgb(0xfacc15u32), color_rgb(0xfb923cu32), (celsius - 20.0) / 8.0)
+    }
+    if celsius <= 36.0 {
+        return ui.Color.mix_srgb(color_rgb(0xfb923cu32), color_rgb(0xf87171u32), (celsius - 28.0) / 8.0)
+    }
+    color_rgb(0xf87171u32)
+}
+
+priv fn wdraw_sun_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, r: f32) {
+    let px = cx + nx * s
+    let py = cy + ny * s
+    let rr = r * s
+    let gold = color_rgb(0xffc233u32)
+    let bright = color_rgb(0xffe06au32)
+    // Warm rays.
+    let ray_ink = color_rgba(0xffd45au32, 0.95)
+    for i in 0..8u64 {
+        let a = i.to_f32() * 0.7853982 + 0.2
+        let c0 = std.f32.cos(a)
+        let s0 = std.f32.sin(a)
+        let p0 = ui.canvas.Pt.new(px + c0 * rr * 1.18, py + s0 * rr * 1.18)
+        let p1 = ui.canvas.Pt.new(px + c0 * rr * 1.58, py + s0 * rr * 1.58)
+        c.line(p0, p1, ws(std.f32.max(1.2, rr * 0.16), ray_ink))
+    }
+    wfill_circle(mut c, px, py, rr, gold)
+    wfill_circle(mut c, px - rr * 0.18, py - rr * 0.18, rr * 0.62, bright)
+}
+
+priv fn wdraw_star(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x - r, y), ui.canvas.Pt.new(x + r, y), ws(1.2, ink))
+    c.line(ui.canvas.Pt.new(x, y - r), ui.canvas.Pt.new(x, y + r), ws(1.2, ink))
+}
+
+priv fn wdraw_moon_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, r: f32) {
+    let px = cx + nx * s
+    let py = cy + ny * s
+    let rr = r * s
+    // Crescent formed by a filled disc and an overlapping sky-colored cutout.
+    wfill_circle(mut c, px, py, rr, color_rgb(0xfff2b0u32))
+    let cut = color_rgba(0x1f3975u32, 1.0)
+    wfill_circle(mut c, px + rr * 0.42, py - rr * 0.28, rr * 0.86, cut)
+    let star_ink = color_rgba(0xfff8d0u32, 0.92)
+    wdraw_star(mut c, px + rr * 1.35, py - rr * 1.25, rr * 0.18, star_ink)
+    wdraw_star(mut c, px + rr * 1.65, py - rr * 0.35, rr * 0.12, star_ink)
+}
+
+priv fn wfill_cloud_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, scale: f32, top: ui.Color, bot: ui.Color) {
+    let sc = scale * s
+    let ccx = cx + nx * s
+    let ccy = cy + ny * s
+    // Rounded base.
+    c.line(ui.canvas.Pt.new(ccx - sc * 0.56, ccy + sc * 0.17), ui.canvas.Pt.new(ccx + sc * 0.56, ccy + sc * 0.17), ws(sc * 0.34, bot))
+    // Puff silhouettes.
+    wfill_circle(mut c, ccx - sc * 0.30, ccy + sc * 0.02, sc * 0.28, bot)
+    wfill_circle(mut c, ccx + sc * 0.30, ccy + sc * 0.02, sc * 0.27, bot)
+    wfill_circle(mut c, ccx - sc * 0.02, ccy - sc * 0.13, sc * 0.36, top)
+    wfill_circle(mut c, ccx - sc * 0.36, ccy - sc * 0.04, sc * 0.22, top)
+    wfill_circle(mut c, ccx + sc * 0.36, ccy - sc * 0.02, sc * 0.22, top)
+}
+
+priv fn wdraw_raindrop_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, len: f32, ink: ui.Color) {
+    let px = cx + nx * s
+    let py = cy + ny * s
+    let l = len * s
+    c.line(ui.canvas.Pt.new(px + l * 0.18, py - l * 0.45), ui.canvas.Pt.new(px - l * 0.18, py + l * 0.45), ws(std.f32.max(1.2, s * 0.09), ink))
+}
+
+priv fn wdraw_icon_kind(mut c: ui.canvas.Ctx, kind: IconKind, cx: f32, cy: f32, size: f32, day_sky: bool) {
+    let s = size * 0.5
+    let white = color_rgb(0xffffffu32)
+    let cloud_bot = color_rgb(0xd2e0f0u32)
+    match kind {
+        .Sun => wdraw_sun_norm(mut c, cx, cy, s, 0.0, 0.0, 0.56),
+        .Moon => {
+            wdraw_moon_norm(mut c, cx, cy, s, -0.06, 0.04, 0.52)
+            if day_sky {
+                // Day-sky moon cutout should match backdrop; re-tint the cutout.
+                let cut = color_rgb(0x2d8bf0u32)
+                wfill_circle(mut c, cx + s * (-0.06) + s * 0.52 * 0.42, cy + s * 0.04 - s * 0.52 * 0.28, s * 0.52 * 0.70, cut)
+            }
+        },
+        .PartlyCloudyDay => {
+            wdraw_sun_norm(mut c, cx, cy, s, 0.26, -0.22, 0.38)
+            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.18, 0.88, white, cloud_bot)
+        },
+        .PartlyCloudyNight => {
+            let night = color_rgb(0x1f3975u32)
+            wfill_circle(mut c, cx + s * 0.26, cy - s * 0.24, s * 0.36, color_rgb(0xfff2b0u32))
+            wfill_circle(mut c, cx + s * 0.26 + s * 0.15, cy - s * 0.24 - s * 0.10, s * 0.31, night)
+            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.18, 0.86, color_rgb(0xeef4fcu32), color_rgb(0x9fb5d1u32))
+        },
+        .Cloudy => {
+            wfill_cloud_norm(mut c, cx, cy, s, 0.18, -0.12, 0.72, color_rgb(0xe2ecf8u32), color_rgb(0xb4c7deu32))
+            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.16, 0.90, white, cloud_bot)
+        },
+        .Fog => {
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.16, 0.82, color_rgb(0xf1f5f9u32), color_rgb(0xcbd5e1u32))
+            let fog = color_rgba(0xe2e8f0u32, 0.86)
+            c.line(ui.canvas.Pt.new(cx - s * 0.56, cy + s * 0.34), ui.canvas.Pt.new(cx + s * 0.56, cy + s * 0.34), ws(std.f32.max(1.5, s * 0.12), fog))
+            c.line(ui.canvas.Pt.new(cx - s * 0.46, cy + s * 0.56), ui.canvas.Pt.new(cx + s * 0.46, cy + s * 0.56), ws(std.f32.max(1.5, s * 0.12), color_rgba(0xe2e8f0u32, 0.68)))
+            c.line(ui.canvas.Pt.new(cx - s * 0.36, cy + s * 0.76), ui.canvas.Pt.new(cx + s * 0.36, cy + s * 0.76), ws(std.f32.max(1.5, s * 0.12), color_rgba(0xe2e8f0u32, 0.52)))
+        },
+        .Rain => {
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.14, 0.86, color_rgb(0xf1f5fau32), color_rgb(0xaac0d8u32))
+            let drop = color_rgb(0x7dd3fcu32)
+            wdraw_raindrop_norm(mut c, cx, cy, s, -0.34, 0.54, 0.32, drop)
+            wdraw_raindrop_norm(mut c, cx, cy, s, 0.02, 0.64, 0.34, drop)
+            wdraw_raindrop_norm(mut c, cx, cy, s, 0.36, 0.52, 0.30, drop)
+        },
+        .Snow => {
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.14, 0.86, color_rgb(0xf8fbffu32), color_rgb(0xc6dcf2u32))
+            let flake = color_rgb(0xe0f2feu32)
+            wdraw_star(mut c, cx - s * 0.34, cy + s * 0.54, s * 0.10, flake)
+            wdraw_star(mut c, cx + s * 0.02, cy + s * 0.68, s * 0.11, flake)
+            wdraw_star(mut c, cx + s * 0.36, cy + s * 0.54, s * 0.10, flake)
+        },
+        .Storm => {
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.18, 0.86, color_rgb(0xdbe4f0u32), color_rgb(0x7c90abu32))
+            // Golden lightning bolt as two filled triangles.
+            let a = wlerp_pt(cx, cy, s, 0.06, 0.12)
+            let b = wlerp_pt(cx, cy, s, -0.16, 0.48)
+            let d = wlerp_pt(cx, cy, s, 0.12, 0.48)
+            let e = wlerp_pt(cx, cy, s, -0.08, 0.84)
+            let m = wlerp_pt(cx, cy, s, 0.02, 0.48)
+            c.tri_solid(a, b, m, color_rgb(0xfef08au32), 0u32)
+            c.tri_solid(m, d, e, color_rgb(0xf59e0bu32), 0u32)
+            let drop = color_rgb(0x7dd3fcu32)
+            wdraw_raindrop_norm(mut c, cx, cy, s, -0.44, 0.56, 0.26, drop)
+            wdraw_raindrop_norm(mut c, cx, cy, s, 0.42, 0.56, 0.26, drop)
+        },
+    }
+}
+
+pub fn weather_icon_paint(mut c: ui.canvas.Ctx, code: u64, is_day: bool, size: f32) {
+    let kind = icon_kind(code, is_day)
+    wdraw_icon_kind(mut c, kind, size * 0.5, size * 0.5, size, is_day)
+}
+
+priv fn sky_top_hex(mood: SkyMood) -> u32 {
+    match mood {
+        .ClearDay => 0x1668d4u32,
+        .PartlyCloudyDay => 0x1e63bfu32,
+        .CloudyDay => 0x4a5f8fu32,
+        .FogDay => 0x415f70u32,
+        .FogNight => 0x162433u32,
+        .RainDay => 0x223d5au32,
+        .RainNight => 0x0f1d30u32,
+        .SnowDay => 0x346194u32,
+        .SnowNight => 0x14243eu32,
+        .Storm => 0x1c2142u32,
+        .ClearNight => 0x0a1430u32,
+        .CloudyNight => 0x141f3bu32,
+    }
+}
+
+priv fn sky_mid_hex(mood: SkyMood) -> u32 {
+    match mood {
+        .ClearDay => 0x2d8bf0u32,
+        .PartlyCloudyDay => 0x3f88dcu32,
+        .CloudyDay => 0x6177a8u32,
+        .FogDay => 0x5d7c8du32,
+        .FogNight => 0x25384au32,
+        .RainDay => 0x325678u32,
+        .RainNight => 0x19304au32,
+        .SnowDay => 0x5282b5u32,
+        .SnowNight => 0x223b61u32,
+        .Storm => 0x2f3563u32,
+        .ClearNight => 0x142756u32,
+        .CloudyNight => 0x233459u32,
+    }
+}
+
+priv fn sky_low_hex(mood: SkyMood) -> u32 {
+    match mood {
+        .ClearDay => 0x52adf2u32,
+        .PartlyCloudyDay => 0x63a3dfu32,
+        .CloudyDay => 0x7388b5u32,
+        .FogDay => 0x7290a0u32,
+        .FogNight => 0x30475cu32,
+        .RainDay => 0x3d678bu32,
+        .RainNight => 0x223e5eu32,
+        .SnowDay => 0x6f9dcbu32,
+        .SnowNight => 0x2f4f7du32,
+        .Storm => 0x3f4375u32,
+        .ClearNight => 0x1f3975u32,
+        .CloudyNight => 0x2f446eu32,
+    }
+}
+
+priv fn sky_bottom_hex(mood: SkyMood) -> u32 {
+    match mood {
+        .ClearDay => 0x246cc4u32,
+        .PartlyCloudyDay => 0x2e6eb8u32,
+        .CloudyDay => 0x4c608du32,
+        .FogDay => 0x456272u32,
+        .FogNight => 0x182736u32,
+        .RainDay => 0x223c57u32,
+        .RainNight => 0x101f33u32,
+        .SnowDay => 0x3b6899u32,
+        .SnowNight => 0x162742u32,
+        .Storm => 0x1d2240u32,
+        .ClearNight => 0x0d1a3bu32,
+        .CloudyNight => 0x16223eu32,
+    }
+}
+
+pub fn paint_weather_sky(mut c: ui.canvas.Ctx, code: u64, is_day: bool, w: f32, h: f32) {
+    let mood = mood_for(code, is_day)
+    let top = color_rgb(sky_top_hex(mood))
+    let mid = color_rgb(sky_mid_hex(mood))
+    let low = color_rgb(sky_low_hex(mood))
+    let bot = color_rgb(sky_bottom_hex(mood))
+    let bands = 24u64
+    let band_h = h / bands.to_f32()
+    for i in 0..bands {
+        let y = (i.to_f32() + 0.5) * band_h
+        let t = y / h
+        let ink = if t < 0.32 {
+            ui.Color.mix_srgb(top, mid, t / 0.32)
+        } else if t < 0.62 {
+            ui.Color.mix_srgb(mid, low, (t - 0.32) / 0.30)
+        } else {
+            ui.Color.mix_srgb(low, bot, (t - 0.62) / 0.38)
+        }
+        let st = ui.canvas.StrokeStyle { width: band_h + 1.0, ink }
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), st)
+    }
+    let night = matches_mood_night(mood)
+    if night {
+        let star_ink = color_rgba(0xf0f7ffu32, 0.8)
+        for i in 0..9u64 {
+            let sx = (i.to_f32() * 41.0 + 13.0) % std.f32.max(w - 20.0, 20.0) + 10.0
+            let sy = (i.to_f32() * 17.0 + 9.0) % std.f32.max(h * 0.42, 20.0) + 6.0
+            wdraw_star(mut c, sx, sy, 1.8, star_ink)
+        }
+    }
+    // Hero weather art on the right side.
+    let art_size = std.f32.min(h * 0.72, 78.0)
+    let art_x = w - art_size * 0.65
+    let art_y = h * 0.42
+    if mood == SkyMood.PartlyCloudyDay || mood == SkyMood.ClearDay {
+        // Sun positioned in the open sky.
+        wdraw_sun_norm(mut c, art_x, art_y, art_size * 0.5, 0.0, 0.0, 0.42)
+        if mood == SkyMood.PartlyCloudyDay {
+            wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, -0.08, 0.18, 0.78, color_rgb(0xffffffu32), color_rgb(0xd8e5f5u32))
+        }
+    } else if mood == SkyMood.RainDay || mood == SkyMood.RainNight || mood == SkyMood.Storm {
+        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, 0.0, -0.16, 0.86, color_rgb(0xe8f0fau32), color_rgb(0x9cb3ccu32))
+        for i in 0..3u64 {
+            wdraw_raindrop_norm(mut c, art_x, art_y, art_size * 0.5, -0.34 + i.to_f32() * 0.34, 0.52, 0.30, color_rgb(0x93d5fau32))
+        }
+        if mood == SkyMood.Storm {
+            let s = art_size * 0.5
+            let a = ui.canvas.Pt.new(art_x + 0.04 * s, art_y + 0.10 * s)
+            let b = ui.canvas.Pt.new(art_x - 0.15 * s, art_y + 0.48 * s)
+            let m = ui.canvas.Pt.new(art_x + 0.02 * s, art_y + 0.48 * s)
+            let d = ui.canvas.Pt.new(art_x + 0.14 * s, art_y + 0.48 * s)
+            let e = ui.canvas.Pt.new(art_x - 0.08 * s, art_y + 0.86 * s)
+            c.tri_solid(a, b, m, color_rgb(0xfef08au32), 0u32)
+            c.tri_solid(m, d, e, color_rgb(0xf59e0bu32), 0u32)
+        }
+    } else if mood == SkyMood.SnowDay || mood == SkyMood.SnowNight {
+        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, 0.0, -0.16, 0.86, color_rgb(0xf8fbffu32), color_rgb(0xc6dcf2u32))
+        for i in 0..3u64 {
+            wdraw_star(mut c, art_x - art_size * 0.16 + i.to_f32() * art_size * 0.16, art_y + art_size * 0.26, 2.6, color_rgb(0xf0f9ffu32))
+        }
+    } else if mood == SkyMood.CloudyDay {
+        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, 0.14, -0.12, 0.60, color_rgb(0xe2ecf8u32), color_rgb(0xb4c7deu32))
+        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, -0.06, 0.14, 0.76, color_rgb(0xffffffu32), color_rgb(0xd2e0f0u32))
+    } else if mood == SkyMood.ClearNight || mood == SkyMood.CloudyNight {
+        let s = art_size * 0.5
+        let mx = art_x
+        let my = art_y
+        wfill_circle(mut c, mx, my, s * 0.42, color_rgb(0xfff2b0u32))
+        let bg = color_rgb(sky_mid_hex(mood))
+        wfill_circle(mut c, mx + s * 0.17, my - s * 0.11, s * 0.36, bg)
+        if mood == SkyMood.CloudyNight {
+            wfill_cloud_norm(mut c, art_x, art_y, s, 0.10, 0.10, 0.66, color_rgb(0x9fb5d1u32), color_rgb(0x6d86a8u32))
+        }
+    } else if mood == SkyMood.FogDay || mood == SkyMood.FogNight {
+        let mist = if mood == SkyMood.FogDay { color_rgba(0xe0eef5u32, 0.82) } else { color_rgba(0x9fb5c8u32, 0.62) }
+        for i in 0..3u64 {
+            let y = h * (0.30 + i.to_f32() * 0.14)
+            c.line(ui.canvas.Pt.new(w * 0.18, y), ui.canvas.Pt.new(w * 0.82, y), ws(3.0, mist))
+        }
+    }
+}
+
+priv fn matches_mood_night(mood: SkyMood) -> bool {
+    match mood {
+        .ClearNight => true,
+        .CloudyNight => true,
+        .FogNight => true,
+        .RainNight => true,
+        .SnowNight => true,
+        .Storm => true,
+        _ => false,
+    }
+}
+
+pub fn paint_temp_curve(mut c: ui.canvas.Ctx, temps: Vec<f32>, w: f32, h: f32) {
+    let n = temps.len()
+    if n == 0u64 { return }
+    let min_t = temps[0]
+    let max_t = temps[0]
+    for i in 0..n {
+        let t = temps[i]
+        if t < min_t { min_t = t }
+        if t > max_t { max_t = t }
+    }
+    let span = std.f32.max(max_t - min_t, 2.0)
+    let pad: f32 = 5.0
+    let usable = std.f32.max(h - pad * 2.0, 2.0)
+    let step = if n > 1u64 { w / (n - 1u64).to_f32() } else { 0.0 }
+    let px: f32 = 0.0
+    let py = h * 0.5
+    for i in 0..n {
+        let x = if n > 1u64 { i.to_f32() * step } else { w * 0.5 }
+        let norm = if max_t - min_t < 0.25 { 0.5 } else { (temps[i] - min_t) / span }
+        let y = pad + (1.0 - norm) * usable
+        if i > 0u64 {
+            let ink = if temps[i] > (min_t + max_t) * 0.5 {
+                color_rgb(0xffeb9cu32)
+            } else {
+                color_rgb(0xd9f0ffu32)
+            }
+            c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), ws(2.0, ink))
+        }
+        px = x
+        py = y
+    }
+    for i in 0..n {
+        let x = if n > 1u64 { i.to_f32() * step } else { w * 0.5 }
+        let norm = if max_t - min_t < 0.25 { 0.5 } else { (temps[i] - min_t) / span }
+        let y = pad + (1.0 - norm) * usable
+        wfill_circle(mut c, x, y, 3.0, color_rgb(0xffffffu32))
+    }
+}
+
+pub fn paint_temp_range(mut c: ui.canvas.Ctx, lo: f32, hi: f32, week_min: f32, week_max: f32, current: Option<f32>, fahrenheit: bool, w: f32, h: f32) {
+    let cy = h * 0.5
+    let pad: f32 = 4.0
+    let track_w = std.f32.max(w - pad * 2.0, 6.0)
+    c.line(ui.canvas.Pt.new(pad, cy), ui.canvas.Pt.new(w - pad, cy), ws(4.5, color_rgba(0x14243eu32, 0.34)))
+    let span = std.f32.max(week_max - week_min, 1.0)
+    let s_frac = std.f32.clamp((lo - week_min) / span, 0.0, 1.0)
+    let e_frac = std.f32.clamp((hi - week_min) / span, 0.0, 1.0)
+    let x0 = pad + s_frac * track_w
+    let x1 = std.f32.max(pad + e_frac * track_w, x0 + 4.5)
+    let segs = 10u64
+    for i in 0..segs {
+        let t0 = i.to_f32() / segs.to_f32()
+        let t1 = (i + 1u64).to_f32() / segs.to_f32()
+        let a = x0 + (x1 - x0) * t0
+        let b = x0 + (x1 - x0) * t1 + 0.4
+        let temp_here = week_min + (std.f32.clamp((a - pad) / track_w, 0.0, 1.0)) * span
+        let cel = if fahrenheit { (temp_here - 32.0) * 5.0 / 9.0 } else { temp_here }
+        c.line(ui.canvas.Pt.new(a, cy), ui.canvas.Pt.new(b, cy), ws(4.5, temp_scale_color(cel)))
+    }
+    if current is .Some(cur) {
+        let frac = std.f32.clamp((cur - week_min) / span, 0.0, 1.0)
+        let dx = pad + frac * track_w
+        wfill_circle(mut c, dx, cy, 4.6, color_rgba(0x14243eu32, 0.72))
+        wfill_circle(mut c, dx, cy, 3.2, color_rgb(0xffffffu32))
+    }
+}
+
+pub fn paint_usage_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, used: u32, left: bool, target: Option<u32>, dark: bool) {
+    let cy = h * 0.5
+    let pad: f32 = 4.0
+    let tw = std.f32.max(w - pad * 2.0, 4.0)
+    let track_ink = if dark { color_rgba(0xffffffu32, 0.22) } else { color_rgba(0x000000u32, 0.14) }
+    c.line(ui.canvas.Pt.new(pad, cy + 1.0), ui.canvas.Pt.new(w - pad, cy + 1.0), ws(2.0, track_ink))
+    let pct = usage_percent(used, left)
+    if pct > 0u32 {
+        let ex = pad + std.f32.max(3.0, tw * pct.to_f32() / 100.0)
+        c.line(ui.canvas.Pt.new(pad, cy + 0.2), ui.canvas.Pt.new(ex, cy + 0.2), ws(3.4, usage_color(used, dark)))
+    }
+    if target is .Some(t) {
+        let tc = std.num.min<u32>(std.num.max<u32>(t, 1u32), 99u32)
+        let tx = pad + tw * tc.to_f32() / 100.0
+        c.line(ui.canvas.Pt.new(tx, cy - 4.0), ui.canvas.Pt.new(tx, cy + 4.0), ws(1.8, if dark { color_rgb(0xf5f5f5u32) } else { color_rgb(0x1a1a1au32) }))
+    }
+}
+
+priv fn wdraw_provider_mark(mut c: ui.canvas.Ctx, name: str, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    if name == "Claude" {
+        for i in 0..6u64 {
+            let a = i.to_f32() * 1.0471976
+            let dx = std.f32.cos(a) * r
+            let dy = std.f32.sin(a) * r
+            c.line(ui.canvas.Pt.new(cx - dx, cy - dy), ui.canvas.Pt.new(cx + dx, cy + dy), ws(1.4, ink))
+        }
+        return
+    }
+    if name == "Codex" {
+        let a = r * 0.72
+        c.line(ui.canvas.Pt.new(cx - a, cy - a), ui.canvas.Pt.new(cx + a, cy - a), ws(1.4, ink))
+        c.line(ui.canvas.Pt.new(cx + a, cy - a), ui.canvas.Pt.new(cx + a, cy + a), ws(1.4, ink))
+        c.line(ui.canvas.Pt.new(cx + a, cy + a), ui.canvas.Pt.new(cx - a, cy + a), ws(1.4, ink))
+        c.line(ui.canvas.Pt.new(cx - a, cy + a), ui.canvas.Pt.new(cx - a, cy - a), ws(1.4, ink))
+        c.line(ui.canvas.Pt.new(cx - a * 0.3, cy + a * 0.1), ui.canvas.Pt.new(cx + a * 0.25, cy - a * 0.4), ws(1.5, ink))
+        c.line(ui.canvas.Pt.new(cx - a * 0.2, cy - a * 0.4), ui.canvas.Pt.new(cx + a * 0.35, cy + a * 0.15), ws(1.5, ink))
+        return
+    }
+    if name == "Antigravity" {
+        let a = ui.canvas.Pt.new(cx, cy - r)
+        let b = ui.canvas.Pt.new(cx - r * 0.9, cy + r * 0.72)
+        let d = ui.canvas.Pt.new(cx + r * 0.9, cy + r * 0.72)
+        c.tri_solid(a, b, d, ink, 0u32)
+        return
+    }
+    if name == "OpenCode Go" {
+        c.arc(ui.canvas.Pt.new(cx, cy), r * 0.75, 0.4, 5.5, ws(1.5, ink))
+        c.line(ui.canvas.Pt.new(cx - r * 0.35, cy), ui.canvas.Pt.new(cx + r * 0.35, cy), ws(1.5, ink))
+        return
+    }
+    if name == "Devin" {
+        c.line(ui.canvas.Pt.new(cx - r, cy + r * 0.3), ui.canvas.Pt.new(cx - r * 0.35, cy - r * 0.35), ws(1.5, ink))
+        c.line(ui.canvas.Pt.new(cx - r * 0.35, cy - r * 0.35), ui.canvas.Pt.new(cx + r * 0.15, cy + r * 0.35), ws(1.5, ink))
+        c.line(ui.canvas.Pt.new(cx + r * 0.15, cy + r * 0.35), ui.canvas.Pt.new(cx + r, cy - r * 0.25), ws(1.5, ink))
+        return
+    }
+    if name == "Grok Build" || name == "Grok" {
+        c.line(ui.canvas.Pt.new(cx - r * 0.8, cy - r * 0.8), ui.canvas.Pt.new(cx + r * 0.8, cy + r * 0.8), ws(1.6, ink))
+        c.line(ui.canvas.Pt.new(cx + r * 0.8, cy - r * 0.8), ui.canvas.Pt.new(cx - r * 0.8, cy + r * 0.8), ws(1.6, ink))
+        return
+    }
+    wfill_circle(mut c, cx, cy, r * 0.45, ink)
+}
+
+pub fn paint_usage_gauge(mut c: ui.canvas.Ctx, size: f32, name: str, rings: Vec<UsageRing>, dark: bool) {
+    let count = std.num.min<u64>(rings.len(), 3u64)
+    let layout = usage_ring_layout(count)
+    let cx = size * 0.5
+    let cy = size * 0.5
+    let center = ui.canvas.Pt.new(cx, cy)
+    let track_ink = if dark { color_rgba(0xf5f5f5u32, 0.20) } else { color_rgba(0x1a1a1au32, 0.14) }
+    let tick_ink = if dark { color_rgb(0xffffffu32) } else { color_rgb(0x111111u32) }
+    let overhang: f32 = if count <= 1u64 { 0.075 } else { 0.032 }
+    for i in 0..count {
+        let spec = layout[i]
+        let ring = rings[i]
+        let radius = spec.radius * size * 0.5
+        let thickness = std.f32.max(spec.half_width * size, 1.2)
+        // Full circle track.
+        c.arc(center, radius, 0.0, WIDGET_TAU, ws(thickness, track_ink))
+        if ring.pct > 0u32 {
+            let sw = usage_arc_sweep(ring.pct)
+            let ink = usage_color(if ring.left { 100u32 - ring.pct } else { ring.pct }, dark)
+            c.arc(center, radius, usage_arc_start(), usage_arc_start() + sw, ws(thickness, ink))
+        }
+        if ring.target is .Some(t_raw) {
+            if t_raw >= 1u32 && t_raw <= 99u32 {
+                let a = usage_tick_angle(t_raw)
+                let dx = std.f32.cos(a)
+                let dy = std.f32.sin(a)
+                let r0 = std.f32.max(radius - thickness * 0.5 - overhang * size * 0.5, 0.0)
+                let r1 = radius + thickness * 0.5 + overhang * size * 0.5
+                c.line(ui.canvas.Pt.new(cx + dx * r0, cy + dy * r0), ui.canvas.Pt.new(cx + dx * r1, cy + dy * r1), ws(1.6, tick_ink))
+            }
+        }
+    }
+    let logo_scale = usage_ring_logo_scale(count)
+    let inner = size * 0.32
+    if count > 0u64 {
+        let last = layout[count - 1u64]
+        inner = std.f32.max((last.radius - last.half_width) * size * 0.5, 2.0)
+    }
+    let mark_r = std.f32.max(inner * 0.58 * logo_scale, 2.0)
+    let mark_ink = if dark { color_rgb(0xf5f5f5u32) } else { color_rgb(0x1a1a1au32) }
+    wdraw_provider_mark(mut c, name, cx, cy, mark_r, mark_ink)
+}
+
+pub fn paint_media_art(mut c: ui.canvas.Ctx, w: f32, h: f32, title: str, seed: u32) {
+    let palette_a = [0x1db954u32, 0x3b82f6u32, 0x8b5cf6u32, 0xec4899u32, 0xf59e0bu32, 0x14b8a6u32]
+    let index = (title.len().to_u32() + seed) % 6u32
+    let base_hex = palette_a[index.to_u64()]
+    let base = color_rgb(base_hex)
+    let dark = ui.Color.mix_srgb(base, color_rgb(0x111827u32), 0.55)
+    for i in 0..12u64 {
+        let y = (i.to_f32() + 0.5) * h / 12.0
+        let t = y / std.f32.max(h, 1.0)
+        let ink = ui.Color.mix_srgb(base, dark, t)
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle { width: h / 12.0 + 1.0, ink })
+    }
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let rr = std.f32.min(w, h) * 0.26
+    wfill_circle(mut c, cx, cy, rr, color_rgba(0xffffffu32, 0.26))
+    wfill_circle(mut c, cx, cy, rr * 0.55, color_rgba(0xffffffu32, 0.22))
+    wfill_circle(mut c, cx, cy, rr * 0.16, color_rgb(0x111827u32))
+}
+
+// ---------------------------------------------------------------------------
+// Weather views
+// ---------------------------------------------------------------------------
+
+pub fn draw_weather_pill(pal: Palette, props: WeatherProps, mut v: ui.View<WidgetMsg>) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(pal.fg),
+    })
+    let text_st = v.style(ui.Style { color: .Some(pal.fg) })
+    let temp = compact_temp(props.data.temp)
+    v.row("wdg-weather-pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: pill_st }) { mut v =>
+        if props.has_data {
+            let code = props.data.weather_code
+            let day = props.data.is_day
+            v.canvas_static("wdg-weather-pill-art", ui.Size { w: 22.0, h: 22.0 }, { mut c =>
+                weather_icon_paint(mut c, code, day, 22.0)
+            })
+            v.text("wdg-weather-pill-temp", if temp.is_empty() { "--°" } else { temp }, text_st)
+            if !props.data.condition.is_empty() {
+                v.text("wdg-weather-pill-cond", clip_text(props.data.condition, 18u64), text_st)
+            }
+        } else {
+            v.text("wdg-weather-pill-empty", "Weather", text_st)
+        }
+    }
+    v.on_click(WidgetMsg.WeatherClick)
+}
+
+pub fn draw_weather_flyout(pal: Palette, props: WeatherProps, mut v: ui.View<WidgetMsg>) {
+    let data = props.data
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(pal.muted) })
+    let small_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(pal.muted) })
+    let glass_st = v.style(ui.Style {
+        bg: .Some(color_rgba(0x091224u32, 0.32)),
+        border: .Some(color_rgba(0xffffffu32, 0.16)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let white_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(color_rgb(0xffffffu32)) })
+    let white_muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(color_rgba(0xffffffu32, 0.74)) })
+    let hero_title_st = v.style(ui.Style { font: ui.Font.sized(44.0, ui.FACE_LIGHT), color: .Some(color_rgb(0xffffffu32)) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(pal.fg),
+    })
+
+    v.col("wdg-weather-flyout", ui.Box { w: .Fixed(WEATHER_WIDTH), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.row("wdg-weather-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("wdg-weather-title", "Weather", title_st)
+            v.row("wdg-weather-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("wdg-weather-refresh", "Refresh", btn_st, WidgetMsg.WeatherRefresh)
+                if !props.hide_close {
+                    v.button_styled("wdg-weather-close", "Close", btn_st, WidgetMsg.WeatherClose)
+                }
+            }
+        }
+        if !props.has_data {
+            v.col("wdg-weather-empty", ui.Box { w: .Fill, h: .Fixed(160.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                v.text("wdg-weather-empty-t", "Weather unavailable", title_st)
+                v.text("wdg-weather-empty-s", "Connect a Weather provider or check your network.", muted_st)
+            }
+        } else {
+            let code = data.weather_code
+            let is_day = data.is_day
+            v.col("wdg-weather-hero", ui.Box { w: .Fill, h: .Fixed(114.0), style: glass_st, justify: .SpaceBetween }) { mut v =>
+                v.stack("wdg-weather-hero-stack", ui.Box { w: .Fill, h: .Fixed(114.0) }) { mut v =>
+                    v.canvas_static("wdg-weather-sky", ui.Size { w: WEATHER_WIDTH - 20.0, h: 114.0 }, { mut c =>
+                        paint_weather_sky(mut c, code, is_day, WEATHER_WIDTH - 20.0, 114.0)
+                    })
+                    v.row("wdg-weather-hero-content", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0) }) }) { mut v =>
+                        v.col("wdg-weather-hero-left", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            let big_temp = compact_temp(data.temp)
+                            v.text("wdg-weather-big", if big_temp.is_empty() { "--°" } else { big_temp }, hero_title_st)
+                            let sub = if !data.high.is_empty() || !data.low.is_empty() {
+                                "↑ ${data.high}   ↓ ${data.low}"
+                            } else {
+                                data.range.clone()
+                            }
+                            v.text("wdg-weather-sub", if sub.is_empty() { "Current conditions" } else { sub }, white_st)
+                            if !data.feels_like.is_empty() {
+                                v.text("wdg-weather-feels", "Feels like ${data.feels_like}", white_muted_st)
+                            }
+                        }
+                        v.col("wdg-weather-hero-right", ui.Box { w: .Fixed(120.0), h: .Fill, gap: 2.0, align: .End, justify: .Center }) { mut v =>
+                            let icon_size: f32 = 52.0
+                            v.canvas_static("wdg-weather-hero-icon", ui.Size { w: icon_size, h: icon_size }, { mut c =>
+                                weather_icon_paint(mut c, code, is_day, icon_size)
+                            })
+                            if !data.condition.is_empty() {
+                                v.text("wdg-weather-cond", clip_text(data.condition, 20u64), white_st)
+                            }
+                        }
+                    }
+                }
+            }
+            if data.hourly.len() > 0u64 {
+                let summary = weather_summary(data)
+                let n = std.num.min<u64>(data.hourly.len(), 12u64)
+                let temps: Vec<f32> = []
+                for i in 0..n { temps.push(data.hourly[i].temp_val) }
+                let slot_w: f32 = 56.0
+                let curve_w = slot_w * n.to_f32()
+                v.col("wdg-weather-hourly-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style {
+                    bg: .Some(color_rgba(0x091224u32, 0.55)),
+                    border: .Some(color_rgba(0xffffffu32, 0.14)),
+                    border_w: 1.0,
+                    radius: 12.0,
+                    pad: ui.Insets.all(10.0),
+                }) }) { mut v =>
+                    v.text("wdg-weather-summary", clip_text(summary, 58u64), white_st)
+                    v.scroll("wdg-weather-hourly-scroll", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.col("wdg-weather-hourly-inner", ui.Box { w: .Fixed(curve_w), h: .Hug, gap: 4.0 }) { mut v =>
+                            v.row("wdg-weather-hourly-top", ui.Box { w: .Fill, h: .Fixed(62.0), gap: 0.0 }) { mut v =>
+                                for i in 0..n {
+                                    let h = data.hourly[i]
+                                    let h_code = h.weather_code
+                                    let h_day = h.is_day
+                                    v.col_at("wdg-weather-hour", i, ui.Box { w: .Fixed(slot_w), h: .Fixed(62.0), gap: 3.0, align: .Center, justify: .Center }) { mut v =>
+                                        v.text("wdg-weather-hour-time", h.time, white_muted_st)
+                                        v.canvas_static("wdg-weather-hour-icon", ui.Size { w: 24.0, h: 24.0 }, { mut c =>
+                                            weather_icon_paint(mut c, h_code, h_day, 24.0)
+                                        })
+                                        v.text("wdg-weather-hour-temp", h.temp, white_st)
+                                    }
+                                }
+                            }
+                            v.canvas_static("wdg-weather-curve", ui.Size { w: curve_w, h: 30.0 }, { mut c =>
+                                paint_temp_curve(mut c, temps, curve_w, 30.0)
+                            })
+                            v.row("wdg-weather-hourly-bot", ui.Box { w: .Fill, h: .Fixed(20.0) }) { mut v =>
+                                for i in 0..n {
+                                    let h = data.hourly[i]
+                                    let pct = if h.has_precip { h.precip_prob } else { 0u32 }
+                                    let pct_label = "${pct}%"
+                                    v.col_at("wdg-weather-precip", i, ui.Box { w: .Fixed(slot_w), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                                        v.text("wdg-weather-precip-t", if pct >= 15u32 { pct_label } else { " " }, white_muted_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if data.days.len() > 0u64 {
+                let days_n = std.num.min<u64>(data.days.len(), 5u64)
+                let week_min = data.days[0].low_val
+                let week_max = data.days[0].high_val
+                for i in 1..days_n {
+                    if data.days[i].low_val < week_min { week_min = data.days[i].low_val }
+                    if data.days[i].high_val > week_max { week_max = data.days[i].high_val }
+                }
+                v.col("wdg-weather-daily", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: v.style(ui.Style {
+                    bg: .Some(color_rgba(0x091224u32, 0.55)),
+                    border: .Some(color_rgba(0xffffffu32, 0.14)),
+                    border_w: 1.0,
+                    radius: 12.0,
+                    pad: ui.Insets.all(10.0),
+                }) }) { mut v =>
+                    let head = "${days_n}-Day Forecast"
+                    v.text("wdg-weather-daily-title", head, white_st)
+                    for i in 0..days_n {
+                        let d = data.days[i]
+                        let d_code = d.weather_code
+                        let d_low = d.low_val
+                        let d_high = d.high_val
+                        let cur: Option<f32> = if i == 0u64 { .Some(data.temp_val) } else { .None }
+                        let fahrenheit = data.fahrenheit
+                        let has_precip = d.has_precip && d.precip_prob >= 15u32
+                        let pct_label = "${d.precip_prob}%"
+                        v.row_at("wdg-weather-day", i, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+                            v.text("wdg-weather-day-label", clip_text(d.label, 4u64), white_st)
+                            v.canvas_static("wdg-weather-day-icon", ui.Size { w: 22.0, h: 22.0 }, { mut c =>
+                                weather_icon_paint(mut c, d_code, true, 22.0)
+                            })
+                            if has_precip {
+                                v.text("wdg-weather-day-precip", pct_label, white_muted_st)
+                            }
+                            v.text("wdg-weather-day-low", d.low, white_muted_st)
+                            v.canvas_static("wdg-weather-day-bar", ui.Size { w: 108.0, h: 12.0 }, { mut c =>
+                                paint_temp_range(mut c, d_low, d_high, week_min, week_max, cur, fahrenheit, 108.0, 12.0)
+                            })
+                            v.text("wdg-weather-day-high", d.high, white_st)
+                        }
+                    }
+                }
+            }
+            if weather_has_details(data) {
+                v.col("wdg-weather-details", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    if !data.humidity.is_empty() {
+                        weather_detail_tile(pal, "Humidity", data.humidity, mut v)
+                    }
+                    if !data.wind.is_empty() {
+                        weather_detail_tile(pal, "Wind", data.wind, mut v)
+                    }
+                    if data.has_uv {
+                        weather_detail_tile(pal, "UV Index", uv_text(data.uv_index), mut v)
+                    }
+                    if !data.sunrise.is_empty() && !data.sunset.is_empty() {
+                        weather_detail_tile(pal, "Daylight", "↑ ${data.sunrise}  ↓ ${data.sunset}", mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn weather_detail_tile(pal: Palette, label: str, value: str, mut v: ui.View<WidgetMsg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.muted) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(pal.fg) })
+    v.row("wdg-weather-detail-$label", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: st }) { mut v =>
+        v.text("wdg-weather-detail-label", label, title_st)
+        v.text("wdg-weather-detail-value", value, val_st)
+    }
+}
+
+priv fn weather_has_details(data: WeatherData) -> bool {
+    !data.humidity.is_empty() || !data.wind.is_empty() || data.has_uv || (!data.sunrise.is_empty() && !data.sunset.is_empty())
+}
+
+priv fn weather_summary(data: WeatherData) -> str {
+    for i in 0..data.hourly.len() {
+        let h = data.hourly[i]
+        if h.has_precip && h.precip_prob >= 50u32 {
+            let kind = if (h.weather_code >= 71u64 && h.weather_code <= 77u64) || h.weather_code == 85u64 || h.weather_code == 86u64 {
+                "Snow"
+            } else if h.weather_code >= 95u64 && h.weather_code <= 99u64 {
+                "Storms"
+            } else {
+                "Rain"
+            }
+            return "$kind likely around ${h.time} (${h.precip_prob}%)."
+        }
+    }
+    if data.days.len() > 0u64 {
+        let today = data.days[0]
+        return "${data.condition}. Highs near ${today.high} and lows around ${today.low}."
+    }
+    if data.condition.is_empty() { return data.range.clone() }
+    "${data.condition}. ${data.range}"
+}
+
+priv fn uv_text(uv: u32) -> str {
+    if uv <= 2u32 { return "Low" }
+    if uv <= 5u32 { return "Moderate" }
+    if uv <= 7u32 { return "High" }
+    if uv <= 10u32 { return "Very high" }
+    "Extreme"
+}
+
+priv fn compact_temp(temp: str) -> str {
+    let n = temp.len()
+    if n > 0u64 {
+        let last = temp.byte(n - 1u64)
+        if last == 'C' || last == 'F' {
+            return temp[0..(n - 1u64)].trim()
+        }
+    }
+    temp.trim()
+}
+
+priv fn clip_text(text: str, max: u64) -> str {
+    if text.len() > max {
+        // `max` is a byte budget: back up to a character boundary before slicing.
+        let end = text.floor_char_boundary(max)
+        return "${text[0..end]}…"
+    }
+    text.clone()
+}
+
+pub fn weather_flyout_has_close(props: WeatherProps) -> bool {
+    !props.hide_close
+}
+
+// ---------------------------------------------------------------------------
+// AI Usage views
+// ---------------------------------------------------------------------------
+
+pub fn draw_usage_pill(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg>) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+        color: .Some(pal.fg),
+    })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
+    v.row("wdg-usage-pill", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
+        if props.data.providers.len() == 0u64 {
+            v.text("wdg-usage-empty", "AI Usage", txt_st)
+        } else {
+            let cap = std.num.min<u64>(props.data.providers.len(), 6u64)
+            for i in 0..cap {
+                let p = props.data.providers[i]
+                let name = p.name
+                let style = props.style
+                let left = props.left
+                let elapsed = props.data.elapsed_seconds
+                let sel = props.selected_window
+                let rings = usage_rings_for(p, left, style, sel, elapsed)
+                let size: f32 = if style == UsagePillStyle.Concentric { 30.0 } else if style == UsagePillStyle.Percent { 24.0 } else { 28.0 }
+                let rings_copy = rings.clone()
+                let dark = pal.dark
+                v.canvas_static("wdg-usage-pill-gauge-$i", ui.Size { w: size, h: size }, { mut c =>
+                    paint_usage_gauge(mut c, size, name, rings_copy, dark)
+                })
+                if style == UsagePillStyle.Percent {
+                    let pct = if rings.len() > 0u64 { rings[0].pct } else { 0u32 }
+                    let label = "${pct}%"
+                    v.text("wdg-usage-pill-pct-$i", label, txt_st)
+                }
+            }
+        }
+    }
+    v.on_click(WidgetMsg.UsageClick)
+}
+
+pub fn draw_usage_flyout(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg>) {
+    let data = props.data
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
+    let provider_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(pal.fg) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.muted) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(pal.fg),
+    })
+    let card_provider_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+    })
+    let selected_st = v.style(ui.Style {
+        bg: .Some(pal.card_hover),
+        border: .Some(pal.accent),
+        border_w: 1.2,
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+    })
+    let menu_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let menu_item_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt),
+        hover_bg: .Some(pal.card_hover),
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        color: .Some(pal.fg),
+    })
+    let menu_active_st = v.style(ui.Style {
+        bg: .Some(pal.accent),
+        hover_bg: .Some(pal.accent),
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        color: .Some(pal.accent_fg),
+    })
+
+    let stamp = if data.loading {
+        "Refreshing…"
+    } else if data.failed {
+        "Refresh failed"
+    } else if !data.updated.is_empty() {
+        "Updated ${data.updated}"
+    } else {
+        "No readings"
+    }
+
+    v.col("wdg-usage-flyout", ui.Box { w: .Fixed(USAGE_WIDTH), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.row("wdg-usage-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("wdg-usage-title", "AI Usage", title_st)
+            v.row("wdg-usage-head-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("wdg-usage-view", if props.view_menu_open { "View ^" } else { "View v" }, btn_st, WidgetMsg.UsageViewToggle)
+                v.button_styled("wdg-usage-refresh", "Refresh", btn_st, WidgetMsg.UsageRefresh)
+                v.button_styled("wdg-usage-close", "Close", btn_st, WidgetMsg.UsageClose)
+            }
+        }
+        if props.view_menu_open {
+            v.col("wdg-usage-menu", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: menu_st }) { mut v =>
+                v.text("wdg-usage-menu-cap", "View", muted_st)
+                v.row("wdg-usage-menu-mode", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.button_styled("wdg-usage-used", "Show used", if !props.left { menu_active_st } else { menu_item_st }, WidgetMsg.UsageShowUsed)
+                    v.button_styled("wdg-usage-left", "Show left", if props.left { menu_active_st } else { menu_item_st }, WidgetMsg.UsageShowLeft)
+                }
+                v.text("wdg-usage-menu-cap2", "On the taskbar", muted_st)
+                v.row("wdg-usage-menu-style", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.button_styled("wdg-usage-rings", "Selected limit", if props.style == UsagePillStyle.Rings { menu_active_st } else { menu_item_st }, WidgetMsg.UsagePillRings)
+                    v.button_styled("wdg-usage-multi", "All limits", if props.style == UsagePillStyle.Concentric { menu_active_st } else { menu_item_st }, WidgetMsg.UsagePillMulti)
+                    v.button_styled("wdg-usage-percent", "Percentage", if props.style == UsagePillStyle.Percent { menu_active_st } else { menu_item_st }, WidgetMsg.UsagePillPercent)
+                }
+            }
+        }
+        if data.providers.len() == 0u64 {
+            let msg = if data.loading { "Reading usage…" } else { "No provider data available" }
+            v.text("wdg-usage-empty-msg", msg, body_st)
+        } else {
+            v.scroll("wdg-usage-list", ui.Box { w: .Fill, h: .Fixed(400.0), gap: 8.0 }) { mut v =>
+                for pi in 0..data.providers.len() {
+                    let p = data.providers[pi]
+                    let has_data = p.windows.len() > 0u64
+                    let stale = data.failed || p.status == "stale"
+                    let icon_to_use = if pal.dark && !p.icon_dark.is_none() { p.icon_dark } else { p.icon }
+                    v.col_at("wdg-usage-card", pi, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_provider_st }) { mut v =>
+                        v.row("wdg-usage-provider-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            if !icon_to_use.is_none() {
+                                v.image("wdg-usage-provider-icon", ui.Size { w: 20.0, h: 20.0 }, icon_to_use)
+                            } else {
+                                let rings: Vec<UsageRing> = []
+                                rings.push(UsageRing {})
+                                v.canvas_static("wdg-usage-provider-ring", ui.Size { w: 20.0, h: 20.0 }, { mut c =>
+                                    paint_usage_gauge(mut c, 20.0, p.name, rings, pal.dark)
+                                })
+                            }
+                            v.text("wdg-usage-provider-name", p.name, provider_st)
+                            if !has_data || stale {
+                                let status = if !has_data { usage_status_label(p.status) } else { "Stale" }
+                                v.text("wdg-usage-provider-status", status, muted_st)
+                            }
+                        }
+                        if !has_data {
+                            if !p.reason.is_empty() {
+                                v.text("wdg-usage-provider-reason", clip_text(p.reason, 64u64), muted_st)
+                            }
+                        } else {
+                            for wi in 0..p.windows.len() {
+                                let w = p.windows[wi]
+                                let pct = usage_percent(w.used, props.left)
+                                let total = usage_total_for_name(w.name)
+                                let target: Option<u32> = if w.has_remaining {
+                                    usage_even_pace_percent(total, .Some(w.remaining_seconds), data.elapsed_seconds, props.left)
+                                } else { .None }
+                                let is_selected = props.selected_provider == pi && props.selected_window == wi + 1u64
+                                let reset = usage_reset_label(w.used, w.remaining_seconds, w.has_remaining, w.reset_local, data.elapsed_seconds)
+                                let pct_label = "${pct}%"
+                                let mode_label = if props.left { "left" } else { "used" }
+                                let card_style = if is_selected && p.windows.len() > 1u64 { selected_st } else { v.style(ui.Style { pad: ui.Insets.xy(4.0, 2.0) }) }
+                                v.col_at("wdg-usage-window", wi, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_style }) { mut v =>
+                                    v.row("wdg-usage-window-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("wdg-usage-window-name", w.name, body_st)
+                                        v.row("wdg-usage-window-pct-row", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                            let tier_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(usage_color(w.used, pal.dark)) })
+                                            v.text("wdg-usage-window-pct", pct_label, tier_st)
+                                            v.text("wdg-usage-window-mode", mode_label, muted_st)
+                                        }
+                                    }
+                                    let used = w.used
+                                    let left = props.left
+                                    let dark = pal.dark
+                                    v.canvas_static("wdg-usage-bar", ui.Size { w: 304.0, h: 16.0 }, { mut c =>
+                                        paint_usage_bar(mut c, 304.0, 16.0, used, left, target, dark)
+                                    })
+                                    v.row("wdg-usage-window-foot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("wdg-usage-window-reset", reset, muted_st)
+                                        if !w.pace.is_empty() {
+                                            let note = usage_pace_note(w.pace)
+                                            if !note.is_empty() {
+                                                v.text("wdg-usage-window-pace", note, muted_st)
+                                            }
+                                        }
+                                    }
+                                }
+                                if p.windows.len() > 1u64 {
+                                    v.on_click(WidgetMsg.UsageSelectProviderWindow(pi, wi + 1u64))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.row("wdg-usage-footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("wdg-usage-stamp", stamp, muted_st)
+            v.button_styled("wdg-usage-footer-refresh", "Refresh", btn_st, WidgetMsg.UsageRefresh)
+        }
+    }
+}
+
+priv fn usage_status_label(status: str) -> str {
+    if status == "sign in" { return "Sign in" }
+    if status == "update" { return "Update" }
+    if status == "not installed" { return "Not installed" }
+    if status == "no plan" { return "No plan" }
+    if status == "unavailable" { return "Unavailable" }
+    "No data"
+}
+
+priv fn usage_pace_note(pace: str) -> str {
+    let p = pace.trim()
+    if p.is_empty() || p == "unknown" || p == "lasts until reset" || p == "on track" || p == "on pace" || p == "ok" {
+        return ""
+    }
+    if p == "runs out before reset" || p == "fast" || p == "fast pace" || p == "high" {
+        return "Fast pace"
+    }
+    if p == "exhausted" || p == "limit reached" {
+        return "Exhausted"
+    }
+    p
+}
+
+pub fn usage_total_for_name(name: str) -> u64 {
+    if name == "Monthly" || name == "monthly" { return 30u64 * 86400u64 }
+    if name == "Weekly" || name == "Weekly (All)" || name == "weekly" { return 7u64 * 86400u64 }
+    if name == "Daily" || name == "daily" { return 86400u64 }
+    if name == "5h Session" || name == "5h session" { return 5u64 * 3600u64 }
+    // Default to the 5-hour session window; duration unknown resets are handled by remaining == None.
+    5u64 * 3600u64
+}
+
+pub fn usage_default_provider_names() -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("Claude")
+    names.push("Codex")
+    names.push("Antigravity")
+    names.push("OpenCode Go")
+    names.push("Devin")
+    names.push("Grok")
+    names
+}
+
+// ---------------------------------------------------------------------------
+// Now Playing views
+// ---------------------------------------------------------------------------
+
+pub fn draw_media_pill(pal: Palette, props: MediaProps, mut v: ui.View<WidgetMsg>) {
+    let data = props.data
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(pal.fg),
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(pal.muted) })
+    let ctl_st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt),
+        hover_bg: .Some(pal.card_hover),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+        color: .Some(pal.fg),
+    })
+    v.row("wdg-media-pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: pill_st }) { mut v =>
+        if data.art.is_none() {
+            let title = data.title
+            v.canvas_static("wdg-media-pill-art", ui.Size { w: 22.0, h: 22.0 }, { mut c =>
+                paint_media_art(mut c, 22.0, 22.0, title, 0u32)
+            })
+        } else {
+            v.image("wdg-media-pill-art-img", ui.Size { w: 22.0, h: 22.0 }, data.art)
+        }
+        if data.has_track {
+            v.col("wdg-media-pill-text", ui.Box { w: .Fixed(110.0), h: .Hug, gap: 0.0 }) { mut v =>
+                v.text("wdg-media-pill-title", clip_text(data.title, 18u64), title_st)
+                if !data.artist.is_empty() {
+                    v.text("wdg-media-pill-artist", clip_text(data.artist, 18u64), sub_st)
+                }
+            }
+            v.button_styled("wdg-media-pill-prev", "|<", ctl_st, WidgetMsg.MediaPrev)
+            v.button_styled("wdg-media-pill-play", if data.playing { "||" } else { ">" }, ctl_st, WidgetMsg.MediaPlayPause)
+            v.button_styled("wdg-media-pill-next", ">|", ctl_st, WidgetMsg.MediaNext)
+        } else {
+            v.text("wdg-media-pill-empty", "Now Playing", title_st)
+        }
+    }
+    v.on_click(WidgetMsg.MediaClick)
+}
+
+pub fn draw_media_flyout(pal: Palette, props: MediaProps, mut v: ui.View<WidgetMsg>) {
+    let data = props.data
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
+    let artist_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(pal.muted) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.muted) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+        color: .Some(pal.fg),
+    })
+    let main_btn_st = v.style(ui.Style {
+        bg: .Some(pal.accent),
+        hover_bg: .Some(pal.accent),
+        pressed_bg: .Some(pal.accent),
+        radius: 20.0,
+        pad: ui.Insets.xy(16.0, 10.0),
+        color: .Some(pal.accent_fg),
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(pal.fg),
+    })
+    let title = data.title
+    let progress = std.f32.clamp(data.progress, 0.0, 1.0)
+    v.col("wdg-media-flyout", ui.Box { w: .Fixed(MEDIA_WIDTH), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+        v.row("wdg-media-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("wdg-media-head-title", "Now Playing", title_st)
+            v.button_styled("wdg-media-close", "Close", close_st, WidgetMsg.MediaClose)
+        }
+        v.row("wdg-media-main", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            if data.art.is_none() {
+                v.canvas_static("wdg-media-art", ui.Size { w: 92.0, h: 92.0 }, { mut c =>
+                    paint_media_art(mut c, 92.0, 92.0, title, 1u32)
+                })
+            } else {
+                v.image("wdg-media-art-img", ui.Size { w: 92.0, h: 92.0 }, data.art)
+            }
+            v.col("wdg-media-meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("wdg-media-title", if data.has_track { clip_text(data.title, 28u64) } else { "Nothing playing" }, title_st)
+                if !data.artist.is_empty() {
+                    v.text("wdg-media-artist", clip_text(data.artist, 30u64), artist_st)
+                }
+                if !data.album.is_empty() {
+                    v.text("wdg-media-album", clip_text(data.album, 32u64), muted_st)
+                }
+                if !data.source.is_empty() {
+                    v.text("wdg-media-source", data.source, muted_st)
+                }
+            }
+        }
+        v.col("wdg-media-progress", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            let dark = pal.dark
+            v.canvas_static("wdg-media-progress-bar", ui.Size { w: MEDIA_WIDTH - 24.0, h: 14.0 }, { mut c =>
+                paint_usage_bar(mut c, MEDIA_WIDTH - 24.0, 14.0, std.f32.round(progress * 100.0).to_u32(), false, .None, dark)
+            })
+            v.row("wdg-media-times", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                v.text("wdg-media-pos", data.position, muted_st)
+                v.text("wdg-media-dur", data.duration, muted_st)
+            }
+        }
+        v.row("wdg-media-controls", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+            v.button_styled("wdg-media-prev", "Previous", btn_st, WidgetMsg.MediaPrev)
+            v.button_styled("wdg-media-play", if data.playing { "Pause" } else { "Play" }, main_btn_st, WidgetMsg.MediaPlayPause)
+            v.button_styled("wdg-media-next", "Next", btn_st, WidgetMsg.MediaNext)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Convenience views using exported props
+// ---------------------------------------------------------------------------
+
+pub fn draw_widget_pills(props: TaskbarWidgetProps, mut v: ui.View<WidgetMsg>) {
+    let pal = palette(props.dark, props.accent_rgb)
+    v.row("wdg-pills", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        draw_weather_pill(pal, props.weather, mut v)
+        draw_usage_pill(pal, props.usage, mut v)
+        draw_media_pill(pal, props.media, mut v)
+    }
+}
+
+pub fn draw_widget_flyouts(props: TaskbarWidgetProps, mut v: ui.View<WidgetMsg>) {
+    let pal = palette(props.dark, props.accent_rgb)
+    if props.weather.open {
+        draw_weather_flyout(pal, props.weather, mut v)
+    }
+    if props.usage.open {
+        draw_usage_flyout(pal, props.usage, mut v)
+    }
+    if props.media.open {
+        draw_media_flyout(pal, props.media, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "weather_art_category_mapping_covers_every_wmo_group" {
+    assert mood_for(0u64, true) == SkyMood.ClearDay
+    assert mood_for(1u64, false) == SkyMood.ClearNight
+    assert mood_for(2u64, true) == SkyMood.PartlyCloudyDay
+    assert mood_for(2u64, false) == SkyMood.CloudyNight
+    assert mood_for(3u64, true) == SkyMood.CloudyDay
+    assert mood_for(45u64, true) == SkyMood.FogDay
+    assert mood_for(48u64, false) == SkyMood.FogNight
+    assert mood_for(51u64, true) == SkyMood.RainDay
+    assert mood_for(67u64, false) == SkyMood.RainNight
+    assert mood_for(80u64, true) == SkyMood.RainDay
+    assert mood_for(82u64, false) == SkyMood.RainNight
+    assert mood_for(71u64, true) == SkyMood.SnowDay
+    assert mood_for(77u64, false) == SkyMood.SnowNight
+    assert mood_for(85u64, true) == SkyMood.SnowDay
+    assert mood_for(86u64, false) == SkyMood.SnowNight
+    assert mood_for(95u64, true) == SkyMood.Storm
+    assert mood_for(99u64, false) == SkyMood.Storm
+
+    assert icon_kind(0u64, true) == IconKind.Sun
+    assert icon_kind(0u64, false) == IconKind.Moon
+    assert icon_kind(2u64, true) == IconKind.PartlyCloudyDay
+    assert icon_kind(2u64, false) == IconKind.PartlyCloudyNight
+    assert icon_kind(45u64, true) == IconKind.Fog
+    assert icon_kind(61u64, true) == IconKind.Rain
+    assert icon_kind(73u64, true) == IconKind.Snow
+    assert icon_kind(95u64, true) == IconKind.Storm
+    assert icon_kind(3u64, true) == IconKind.Cloudy
+
+    assert temp_scale_color(-10.0) == color_rgb(0x38bdf8u32)
+    assert temp_scale_color(40.0) == color_rgb(0xf87171u32)
+    assert temp_scale_color(-4.0) != temp_scale_color(30.0)
+}
+
+test "ai_usage_gauge_ring_layout_and_arc_math" {
+    let zero = usage_ring_layout(0u64)
+    assert zero.len() == 0u64
+    let one = usage_ring_layout(1u64)
+    assert one.len() == 1u64
+    assert std.f32.abs(one[0].radius - 0.89) < 0.0001
+    assert std.f32.abs(one[0].half_width - 0.058) < 0.0001
+    assert usage_ring_logo_scale(1u64) == 0.62
+    let two = usage_ring_layout(2u64)
+    assert two.len() == 2u64
+    assert std.f32.abs(two[0].radius - 0.915) < 0.0001
+    assert std.f32.abs(two[1].radius - 0.720) < 0.0001
+    assert usage_ring_logo_scale(2u64) == 0.50
+    let three = usage_ring_layout(3u64)
+    assert three.len() == 3u64
+    assert std.f32.abs(three[0].radius - 0.925) < 0.0001
+    assert std.f32.abs(three[1].radius - 0.770) < 0.0001
+    assert std.f32.abs(three[2].radius - 0.615) < 0.0001
+    assert usage_ring_logo_scale(3u64) == 0.42
+    let four = usage_ring_layout(4u64)
+    assert four.len() == 3u64
+
+    assert std.f32.abs(usage_arc_start() + 1.570796) < 0.0001
+    assert std.f32.abs(usage_arc_end(0u32) + 1.570796) < 0.0001
+    assert std.f32.abs(usage_arc_end(25u32)) < 0.0001
+    assert std.f32.abs(usage_arc_end(50u32) - 1.570796) < 0.0001
+    assert std.f32.abs(usage_arc_end(100u32) - 4.712389) < 0.001
+    assert std.f32.abs(usage_arc_end(150u32) - 4.712389) < 0.001
+    let p0 = usage_arc_point(10.0, 10.0, 8.0, 0u32)
+    assert std.f32.abs(p0.x - 10.0) < 0.0001
+    assert std.f32.abs(p0.y - 2.0) < 0.0001
+    let p25 = usage_arc_point(10.0, 10.0, 8.0, 25u32)
+    assert std.f32.abs(p25.x - 18.0) < 0.0001
+    assert std.f32.abs(p25.y - 10.0) < 0.0001
+    assert std.f32.abs(usage_tick_angle(50u32) - 1.570796) < 0.0001
+
+    assert usage_tier(0u32) == 0u8
+    assert usage_tier(59u32) == 0u8
+    assert usage_tier(60u32) == 1u8
+    assert usage_tier(84u32) == 1u8
+    assert usage_tier(85u32) == 2u8
+    assert usage_tier(100u32) == 2u8
+    assert usage_percent(30u32, false) == 30u32
+    assert usage_percent(30u32, true) == 70u32
+    assert usage_countdown(30u64) == "<1m"
+    assert usage_countdown(3600u64 + 120u64) == "1h 2m"
+    assert usage_countdown(90000u64) == "1d 1h"
+    assert usage_even_pace_percent(10u64, .Some(5u64), 0u64, true) == .Some(50u32)
+    assert usage_even_pace_percent(10u64, .Some(5u64), 0u64, false) == .Some(50u32)
+    assert usage_even_pace_percent(10u64, .None, 0u64, true) is .None
+}
+
+test "weather_text_helpers_respect_utf8_boundaries" {
+    assert compact_temp("--°") == "--°"
+    assert compact_temp("21°C") == "21°"
+    assert compact_temp(" 70°F") == "70°"
+    assert compact_temp("") == ""
+    assert clip_text("short", 18u64) == "short"
+    assert clip_text("abcdef", 3u64) == "abc…"
+    // Byte 2 falls inside the two-byte "é", so the clip backs up to "a".
+    assert clip_text("aéb", 2u64) == "a…"
+}
+
+test "ai_usage_rings_pace_against_the_named_window_length" {
+    let windows: Vec<UsageWindow> = []
+    windows.push(UsageWindow { name: "5h Session", used: 20u32, remaining_seconds: 9000u64, has_remaining: true })
+    windows.push(UsageWindow { name: "Weekly", used: 40u32, remaining_seconds: 302400u64, has_remaining: true })
+    let p = UsageProvider { name: "Claude", windows }
+    let first = usage_rings_for(p, false, UsagePillStyle.Rings, 0u64, 0u64)
+    assert first.len() == 1u64
+    assert first[0].pct == 20u32
+    assert first[0].target == .Some(50u32)
+    let weekly = usage_rings_for(p, true, UsagePillStyle.Rings, 2u64, 0u64)
+    assert weekly[0].pct == 60u32
+    assert weekly[0].target == .Some(50u32)
+    let all = usage_rings_for(p, false, UsagePillStyle.Concentric, 0u64, 0u64)
+    assert all.len() == 2u64
+    assert all[1].target == .Some(50u32)
+}

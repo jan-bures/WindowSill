@@ -1,0 +1,2731 @@
+namespace windowsill
+
+// All Apps views, Windows 11 flyouts, the Phone Link companion and the thin scrollbar.
+// Port of `src/ui/apps.rs`, `src/ui/flyouts.rs`, `src/ui/companion.rs` and
+// `src/ui/scrollbar.rs`.
+//
+// Host contract: keep one `AppsFlyoutState`, call `AppsPanel.sync` when the catalog, view or
+// size changes, route every `AppsFlyoutMsg` through `AppsFlyoutState.apply`, and perform the
+// `AppsFlyoutEffect` it returns.
+
+pub const APPS_ICON_FALLBACK: u32 = 0x136197u32
+pub const APPS_HEADER_H: f32 = 32.0
+pub const APPS_LIST_ROW_H: f32 = 40.0
+pub const APPS_GRID_ROW_H: f32 = 90.0
+pub const APPS_CARD_ROW_H: f32 = 164.0
+pub const APPS_CARD_GAP: f32 = 12.0
+pub const SCROLLBAR_STEP: f32 = 14.0
+pub const FLYOUT_ROW_H: f32 = 32.0
+pub const FLYOUT_SHEET_ROW_H: f32 = 42.0
+pub const FLYOUT_DIVIDER_H: f32 = 9.0
+pub const FLYOUT_PALETTE_W: f32 = 214.0
+pub const APPS_PI: f32 = 3.1415927
+
+/// Base letters for precomposed Latin names; each entry starts with its base letter.
+pub const APPS_LATIN_GROUPS: [str; 25] = [
+    "AÀÁÂÃÄÅÆĀĂĄǍǞǠǢǺǼẠẢẤẦẨẪẬẮẰẲẴẶ",
+    "BḂḄḆ",
+    "CÇĆĈĊČḈ",
+    "DÐĎĐḊḌḎḐḒ",
+    "EÈÉÊËĒĔĖĘĚẸẺẼẾỀỂỄỆ",
+    "FḞ",
+    "GĜĞĠĢǦǴḠ",
+    "HĤĦȞḢḤḦḨḪ",
+    "IÌÍÎÏĨĪĬĮİĲǏỈỊ",
+    "JĴ",
+    "KĶǨḰḲḴ",
+    "LĹĻĽĿŁḶḸḺḼ",
+    "MḾṀṂ",
+    "NÑŃŅŇŊǸṄṆṈṊ",
+    "OÒÓÔÕÖØŌŎŐŒƠǑǪǬǾỌỎỐỒỔỖỘỚỜỞỠỢ",
+    "PṔṖ",
+    "RŔŖŘȐȒṘṚṜṞ",
+    "SŚŜŞŠȘẞṠṢṤṦṨ",
+    "TŢŤŦȚÞṪṬṮṰ",
+    "UÙÚÛÜŨŪŬŮŰŲƯǓǕǗǙǛỤỦỨỪỬỮỰ",
+    "VṼṾ",
+    "WŴẀẂẄẆẈ",
+    "XẊẌ",
+    "YÝŶŸȲẎỲỴỶỸ",
+    "ZŹŻŽẐẒẔ",
+]
+
+// --- Messages and effects ----------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum FlyoutLevel {
+    Root
+    Sub
+    Palette
+}
+
+@derive(Copy, Eq)
+pub enum FlyoutKind {
+    AppView
+    Power
+    PhoneLink
+    Personalization
+    Account
+    Folders
+}
+
+@derive(Copy, Eq)
+pub enum PowerAction {
+    Lock
+    Sleep
+    ShutDown
+    Restart
+}
+
+@derive(Copy, Eq)
+pub enum PhoneTarget {
+    App
+    Photos
+    Share
+    Settings
+}
+
+@derive(Copy, Eq)
+pub enum PhoneLink {
+    Hero
+    Action(u64)
+    Recent(u64)
+    Overflow(u64)
+}
+
+/// What a menu row does. `Editor` carries the tile, folder and group commands of `editor.blood`.
+@derive(Eq)
+pub enum FlyoutCommand {
+    SetView(core.AppView)
+    Power(PowerAction)
+    PhoneSystem(PhoneTarget)
+    PhoneOverflow(u64, bool)
+    RefreshPhone
+    AccountSettings
+    Customize
+    ImportPins
+    ToggleFolder(u64)
+    Styles
+    Accents
+    SetStyle(core.TileStyle)
+    SetAccent(Option<u32>)
+    PickBackground
+    ResetBackground
+    Editor(EditorCmd)
+}
+
+pub enum AppsFlyoutMsg {
+    LaunchApp(u64)
+    AppMenu(u64, f32, f32)
+    ScrollApps(f32)
+    OpenJump(str)
+    JumpMove(i32, i32)
+    PickLetter(str)
+    CloseJump
+    OpenCategory(str)
+    CloseCategory
+    BarHover(bool)
+    BarPress(f32)
+    BarDrag(f32)
+    BarRelease
+    OpenFlyout(FlyoutKind, f32, f32)
+    HoverChoice(FlyoutLevel, u64)
+    Choose(FlyoutLevel, u64)
+    MoveChoice(bool)
+    ActivateChoice
+    EnterSubmenu
+    LeaveSubmenu
+    DismissFlyout
+    ConfirmAccept
+    ConfirmCancel
+    OpenPhone(PhoneLink)
+    PhoneSystem(PhoneTarget)
+    HoverRecent(u64, f32, f32)
+    LeaveRecent(u64)
+    OpenFolderButton(u64)
+    RetrySave
+    UndoLayout
+}
+
+/// Work only the host can do. `Cascade` asks for the submenu of root row `n`: build it (for
+/// example with `build_cascade_menu`) and hand it to `AppsFlyoutState.show_submenu`.
+pub enum AppsFlyoutEffect {
+    Nothing
+    Launch(u64)
+    AppMenu(u64, f32, f32)
+    Run(FlyoutCommand)
+    Cascade(u64)
+    OpenPhone(PhoneLink)
+    OpenFolder(u64)
+    RetrySave
+    UndoLayout
+}
+
+// --- Scrollbar geometry ------------------------------------------------------
+
+/// Thumb placement for a `viewport`-tall lane over content that scrolls by at most `max`.
+/// All zero when there is nothing to scroll.
+@derive(Copy, Eq)
+pub struct ScrollbarGeometry {
+    pub viewport: f32 = 0.0
+    pub max: f32 = 0.0
+    pub offset: f32 = 0.0
+    pub top: f32 = 0.0
+    pub height: f32 = 0.0
+    pub travel: f32 = 0.0
+}
+
+/// `x` within `lo..hi`; `lo` wins when the range is empty.
+pub fn apps_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    std.f32.max(lo, std.f32.min(x, hi))
+}
+
+pub fn ScrollbarGeometry.new(h: f32, max: f32, offset: f32) -> ScrollbarGeometry {
+    if max <= 1.0 || h <= 2.0 * SCROLLBAR_STEP { return ScrollbarGeometry {} }
+    let lane = h - 2.0 * SCROLLBAR_STEP
+    let height = std.f32.min(std.f32.max(lane * h / (h + max), 28.0), lane)
+    let travel = lane - height
+    let at = apps_clamp(offset, 0.0, max)
+    ScrollbarGeometry {
+        viewport: h,
+        max: max,
+        offset: at,
+        top: SCROLLBAR_STEP + travel * at / max,
+        height: height,
+        travel: travel,
+    }
+}
+
+/// The offset after dragging the thumb `dy` points from where this geometry was captured.
+pub fn ScrollbarGeometry.drag(g: ScrollbarGeometry, dy: f32) -> f32 {
+    if g.travel <= 0.0 { return g.offset }
+    apps_clamp(g.offset + dy * g.max / g.travel, 0.0, g.max)
+}
+
+/// The offset after pressing the lane at `y`: arrows step, the track pages, the thumb is `.None`.
+pub fn ScrollbarGeometry.jump(g: ScrollbarGeometry, y: f32) -> Option<f32> {
+    let delta: f32 = if y < SCROLLBAR_STEP {
+        -80.0
+    } else if y >= g.viewport - SCROLLBAR_STEP {
+        80.0
+    } else if y < g.top {
+        -0.85 * g.viewport
+    } else if y > g.top + g.height {
+        0.85 * g.viewport
+    } else {
+        return .None
+    }
+    .Some(apps_clamp(g.offset + delta, 0.0, g.max))
+}
+
+/// The thumb's left edge and width inside the 14-point lane.
+pub fn scrollbar_bounds(expanded: bool) -> (f32, f32) {
+    if expanded { (4.0, 6.0) } else { (5.75, 2.5) }
+}
+
+pub struct ScrollbarState {
+    pub hover: bool = false
+    pub origin: Option<ScrollbarGeometry> = .None
+}
+
+pub fn ScrollbarState.expanded(s: ScrollbarState) -> bool {
+    s.hover || s.origin.is_some()
+}
+
+// --- Catalog grouping --------------------------------------------------------
+
+pub struct AppsSection {
+    pub letter: str
+    pub ids: Vec<u64> = []
+}
+
+pub struct AppsCategory {
+    pub name: str
+    pub ids: Vec<u64> = []
+}
+
+pub fn apps_grid_columns(w: f32) -> u64 {
+    std.num.max(std.f32.floor(w / 96.0).to_u64(), 2u64)
+}
+
+pub fn apps_category_columns(w: f32) -> u64 {
+    std.num.max(std.f32.floor((w + APPS_CARD_GAP) / 168.0).to_u64(), 2u64)
+}
+
+/// Letter numbers (Roman numerals, ideographic numerals) index under `#`, like digits.
+priv fn apps_letter_number(cp: u32) -> bool {
+    (cp >= 0x2160u32 && cp <= 0x2188u32) || cp == 0x3007u32 || (cp >= 0x3021u32 && cp <= 0x3029u32)
+}
+
+priv fn apps_index_letter(c: std.text.Char) -> str {
+    let cp = c.to_u64().to_u32()
+    if cp >= 97u32 && cp <= 122u32 { return std.text.from_scalar(cp - 32u32) }
+    if cp >= 65u32 && cp <= 90u32 { return std.text.from_scalar(cp) }
+    if !std.text.is_alphabetic(c) || apps_letter_number(cp) { return "#" }
+    if cp == 0xDFu32 { return "S" }
+    let upper = std.text.from_scalar(std.text.upper_char(c).to_u64().to_u32())
+    for i in 0..APPS_LATIN_GROUPS.len() {
+        if APPS_LATIN_GROUPS[i].contains(upper) {
+            return APPS_LATIN_GROUPS[i][0u64..1u64].clone()
+        }
+    }
+    "…"
+}
+
+/// The index bucket of `name`: `A`-`Z`, `#` for digits and symbols, `…` for other scripts.
+pub fn apps_initial(name: str) -> str {
+    let head = name.trim_start()
+    for c in head.chars() {
+        return apps_index_letter(c)
+    }
+    "#"
+}
+
+/// Apps by index letter in `#`, `A`-`Z`, `…` order, each bucket sorted by folded name.
+pub fn apps_sections(apps: [core.App]) -> Vec<AppsSection> {
+    let initials: Vec<str> = []
+    for i in 0..apps.len() { initials.push(apps_initial(apps[i].source.name)) }
+    let out: Vec<AppsSection> = []
+    for c in core.LETTERS.chars() {
+        let letter = std.text.from_scalar(c.to_u64().to_u32())
+        let ids: Vec<u64> = []
+        for i in 0..initials.len() {
+            if initials[i] == letter { ids.push(i) }
+        }
+        if ids.is_empty() { continue }
+        ids.sort_by { a, b => apps[a].folded.cmp(apps[b].folded) }
+        out.push(AppsSection { letter: move letter, ids: move ids })
+    }
+    out
+}
+
+/// Every index letter and whether it has apps. `…` is listed only when some app needs it.
+pub fn apps_letter_index(apps: [core.App]) -> Vec<(str, bool)> {
+    let initials: Vec<str> = []
+    for i in 0..apps.len() { initials.push(apps_initial(apps[i].source.name)) }
+    let out: Vec<(str, bool)> = []
+    for c in core.LETTERS.chars() {
+        let letter = std.text.from_scalar(c.to_u64().to_u32())
+        let active = initials.contains(letter)
+        if letter == "…" && !active { continue }
+        out.push((move letter, active))
+    }
+    out
+}
+
+/// The non-empty categories in catalog order.
+pub fn apps_category_groups(apps: [core.App]) -> Vec<AppsCategory> {
+    let out: Vec<AppsCategory> = []
+    for c in 0..core.CATEGORIES.len() {
+        let ids: Vec<u64> = []
+        for i in 0..apps.len() {
+            if apps[i].category == c { ids.push(i) }
+        }
+        if ids.is_empty() { continue }
+        out.push(AppsCategory { name: core.CATEGORIES[c].clone(), ids: move ids })
+    }
+    out
+}
+
+/// Direct launch targets, then the preview of the rest of the category (at most four).
+pub fn apps_category_slots(ids: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let direct: Vec<u64> = []
+    let preview: Vec<u64> = []
+    let few = ids.len() <= 4u64
+    for i in 0..ids.len() {
+        if few || i < 3u64 {
+            direct.push(ids[i])
+        } else if i < 7u64 {
+            preview.push(ids[i])
+        }
+    }
+    (move direct, move preview)
+}
+
+pub fn apps_count_label(n: u64) -> str {
+    if n == 1u64 { "1 app" } else { "${n} apps" }
+}
+
+// --- All Apps panel state ----------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum AppsRowKind {
+    Letter
+    Item
+    Grid
+    Cards
+    Filler
+}
+
+/// One virtual-list row. `ids` are app indices, or category indices for `Cards`.
+pub struct AppsRow {
+    pub kind: AppsRowKind
+    pub h: f32
+    pub letter: str = ""
+    pub ids: Vec<u64> = []
+}
+
+priv fn apps_push_chunks(mut rows: Vec<AppsRow>, ids: [u64], cols: u64, kind: AppsRowKind, h: f32) {
+    let at: u64 = 0u64
+    while at < ids.len() {
+        let end = std.num.min(at + cols, ids.len())
+        let chunk: Vec<u64> = []
+        for k in at..end { chunk.push(ids[k]) }
+        rows.push(AppsRow { kind: kind, h: h, ids: move chunk })
+        at = end
+    }
+}
+
+/// The rows of `view` at content width `w`. A filler under the last letter lets even a single
+/// app there be jumped to the top of an `h`-tall viewport.
+pub fn apps_rows(apps: [core.App], view: core.AppView, w: f32, h: f32) -> Vec<AppsRow> {
+    let rows: Vec<AppsRow> = []
+    if view == core.AppView.Category {
+        let ids: Vec<u64> = []
+        for i in 0..apps_category_groups(apps).len() { ids.push(i) }
+        apps_push_chunks(mut rows, ids.view_of(), apps_category_columns(w), .Cards, APPS_CARD_ROW_H + APPS_CARD_GAP)
+        return rows
+    }
+    let sections = apps_sections(apps)
+    let last_h: f32 = 0.0
+    for i in 0..sections.len() {
+        let before = rows.len()
+        rows.push(AppsRow { kind: .Letter, h: APPS_HEADER_H, letter: sections[i].letter.clone() })
+        if view == core.AppView.List {
+            apps_push_chunks(mut rows, sections[i].ids.view_of(), 1u64, .Item, APPS_LIST_ROW_H)
+        } else {
+            apps_push_chunks(mut rows, sections[i].ids.view_of(), apps_grid_columns(w), .Grid, APPS_GRID_ROW_H)
+        }
+        last_h = 0.0
+        for r in before..rows.len() { last_h += rows[r].h }
+    }
+    if !sections.is_empty() && last_h < h {
+        rows.push(AppsRow { kind: .Filler, h: h - last_h })
+    }
+    rows
+}
+
+priv fn apps_list(rows: [AppsRow], h: f32) -> ui.VList {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for i in 0..rows.len() {
+        heights.push(ui.engine.units(rows[i].h))
+        heads.push(rows[i].kind == AppsRowKind.Letter)
+    }
+    ui.VList.from(std.num.max(rows.len(), 1u64), 0u64, heights, heads, h, h * 0.5)
+}
+
+pub struct AppsPanel {
+    pub view: core.AppView
+    /// Content width; the scrollbar takes 14 more points to its right.
+    pub w: f32
+    pub h: f32
+    pub rows: Vec<AppsRow>
+    pub groups: Vec<AppsCategory>
+    pub list: ui.VList
+    pub bar: ScrollbarState
+    pub jump: Option<EditorJump>
+    pub category: Option<str>
+}
+
+pub fn AppsPanel.new() -> AppsPanel {
+    let rows: Vec<AppsRow> = []
+    let list = apps_list(rows.view_of(), 0.0)
+    AppsPanel {
+        view: core.AppView.Grid,
+        w: 0.0,
+        h: 0.0,
+        rows: move rows,
+        groups: [],
+        list: move list,
+        bar: ScrollbarState {},
+        jump: .None,
+        category: .None,
+    }
+}
+
+/// Rebuilds the rows. The scroll position survives unless the view changes.
+pub fn AppsPanel.sync(mut p: AppsPanel, apps: [core.App], view: core.AppView, w: f32, h: f32) {
+    let keep = if view == p.view { p.offset() } else { 0.0 }
+    let rows = apps_rows(apps, view, w, h)
+    p.list = apps_list(rows.view_of(), h)
+    p.rows = move rows
+    p.groups = apps_category_groups(apps)
+    p.view = view
+    p.w = w
+    p.h = h
+    p.scroll_to(keep)
+}
+
+pub fn AppsPanel.offset(p: AppsPanel) -> f32 {
+    ui.engine.points(p.list.offset())
+}
+
+pub fn AppsPanel.max_offset(p: AppsPanel) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..p.rows.len() { total += p.rows[i].h }
+    std.f32.max(total - p.h, 0.0)
+}
+
+pub fn AppsPanel.scroll_to(mut p: AppsPanel, y: f32) {
+    if p.rows.is_empty() { return }
+    let _ = p.list.scroll_to(ui.engine.units(y))
+}
+
+pub fn AppsPanel.geometry(p: AppsPanel) -> ScrollbarGeometry {
+    ScrollbarGeometry.new(p.h, p.max_offset(), p.offset())
+}
+
+/// The top of `letter`'s header, if the current view has that section.
+pub fn AppsPanel.letter_top(p: AppsPanel, letter: str) -> Option<f32> {
+    let y: f32 = 0.0
+    for i in 0..p.rows.len() {
+        if p.rows[i].kind == AppsRowKind.Letter && p.rows[i].letter == letter { return .Some(y) }
+        y += p.rows[i].h
+    }
+    .None
+}
+
+pub fn AppsPanel.category_ids(p: AppsPanel, name: str) -> Vec<u64> {
+    for i in 0..p.groups.len() {
+        if p.groups[i].name == name { return p.groups[i].ids.clone() }
+    }
+    []
+}
+
+// --- Flyout model ------------------------------------------------------------
+
+pub struct FlyoutChoice {
+    pub label: str
+    pub cmd: FlyoutCommand
+    /// `.Some` for rows that show a check mark when on.
+    pub checked: Option<bool> = .None
+    pub cascade: bool = false
+}
+
+pub struct FlyoutPanel {
+    pub title: str = ""
+    pub choices: Vec<FlyoutChoice> = []
+}
+
+/// The preferences menus read for their check marks, switches and swatches.
+@derive(Copy)
+pub struct FlyoutContext {
+    pub app_view: core.AppView = core.AppView.Grid
+    pub folders: [bool; 9] = core.DEFAULT_FOLDERS
+    pub tile_style: core.TileStyle = core.TileStyle.IconColor
+    pub tile_accent: Option<u32> = .None
+    pub system_accent: u32 = 0x0067C0u32
+    pub can_import: bool = true
+}
+
+pub fn flyout_choice(label: str, move cmd: FlyoutCommand) -> FlyoutChoice {
+    let cascade = cmd is .Styles | .Accents
+    FlyoutChoice { label: label.clone(), cmd: move cmd, checked: .None, cascade: cascade }
+}
+
+pub fn flyout_checked(label: str, move cmd: FlyoutCommand, on: bool) -> FlyoutChoice {
+    FlyoutChoice { label: label.clone(), cmd: move cmd, checked: .Some(on), cascade: false }
+}
+
+pub fn flyout_view_panel(view: core.AppView) -> FlyoutPanel {
+    FlyoutPanel {
+        title: "All apps view",
+        choices: [
+            flyout_checked("Category", .SetView(.Category), view == core.AppView.Category),
+            flyout_checked("Grid", .SetView(.Grid), view == core.AppView.Grid),
+            flyout_checked("List", .SetView(.List), view == core.AppView.List),
+        ],
+    }
+}
+
+pub fn flyout_power_panel() -> FlyoutPanel {
+    FlyoutPanel {
+        title: "Power",
+        choices: [
+            flyout_choice("Lock", .Power(.Lock)),
+            flyout_choice("Sleep", .Power(.Sleep)),
+            flyout_choice("Shut down", .Power(.ShutDown)),
+            flyout_choice("Restart", .Power(.Restart)),
+        ],
+    }
+}
+
+pub fn flyout_account_panel() -> FlyoutPanel {
+    FlyoutPanel {
+        title: "Account",
+        choices: [
+            flyout_choice("Account settings", .AccountSettings),
+            flyout_choice("Customize Start folders…", .Customize),
+            flyout_choice("Import Windows Start pins", .ImportPins),
+            flyout_choice("Tile style", .Styles),
+            flyout_choice("Lock", .Power(.Lock)),
+        ],
+    }
+}
+
+pub fn flyout_personalization_panel() -> FlyoutPanel {
+    FlyoutPanel { title: "Start personalization", choices: [flyout_choice("Tile style", .Styles)] }
+}
+
+pub fn flyout_folders_panel() -> FlyoutPanel {
+    let choices: Vec<FlyoutChoice> = []
+    for i in 0..FOLDER_NAMES.len() { choices.push(flyout_choice(FOLDER_NAMES[i], .ToggleFolder(i))) }
+    FlyoutPanel { title: "Start folders", choices: move choices }
+}
+
+/// Phone Link's own overflow actions when a card is published, else the built-in ones.
+pub fn flyout_phone_panel(card: Option<PhoneCard>) -> FlyoutPanel {
+    let choices: Vec<FlyoutChoice> = []
+    if card is .Some(c) {
+        for i in 0..c.overflow.len() {
+            choices.push(flyout_choice(c.overflow[i].title, .PhoneOverflow(i, c.overflow[i].settings)))
+        }
+        choices.push(flyout_choice("Refresh", .RefreshPhone))
+    } else {
+        choices.push(flyout_choice("Open Phone Link", .PhoneSystem(.App)))
+        choices.push(flyout_choice("Mobile device settings", .PhoneSystem(.Settings)))
+        choices.push(flyout_choice("Refresh status", .RefreshPhone))
+    }
+    FlyoutPanel { title: "Phone Link", choices: move choices }
+}
+
+pub fn flyout_styles_panel(style: core.TileStyle) -> FlyoutPanel {
+    FlyoutPanel {
+        title: "Tile style",
+        choices: [
+            flyout_checked("Icon colors", .SetStyle(.IconColor), style == core.TileStyle.IconColor),
+            flyout_checked("Single accent color", .SetStyle(.Accent), style == core.TileStyle.Accent),
+            flyout_checked("Transparent", .SetStyle(.Transparent), style == core.TileStyle.Transparent),
+            flyout_checked("Background image (WP 8.1)", .SetStyle(.BackgroundImage), style == core.TileStyle.BackgroundImage),
+            flyout_choice("Accent color", .Accents),
+            flyout_choice("Choose background image…", .PickBackground),
+            flyout_choice("Reset to default image", .ResetBackground),
+        ],
+    }
+}
+
+pub fn flyout_accent_panel(accent: Option<u32>) -> FlyoutPanel {
+    let choices: Vec<FlyoutChoice> = []
+    choices.push(flyout_checked("Windows accent", .SetAccent(.None), accent.is_none()))
+    let colors: [core.FolderColor; 9] = [
+        core.FolderColor.Blue,
+        core.FolderColor.Teal,
+        core.FolderColor.Green,
+        core.FolderColor.Amber,
+        core.FolderColor.Red,
+        core.FolderColor.Purple,
+        core.FolderColor.Magenta,
+        core.FolderColor.Slate,
+        core.FolderColor.Charcoal,
+    ]
+    for i in 0..colors.len() {
+        let rgb = colors[i].rgb()
+        choices.push(flyout_checked(folder_color_name(colors[i]), .SetAccent(rgb), rgb == accent))
+    }
+    FlyoutPanel { title: "Accent color", choices: move choices }
+}
+
+pub fn flyout_panel(kind: FlyoutKind, ctx: FlyoutContext, card: Option<PhoneCard>) -> FlyoutPanel {
+    match kind {
+        .AppView => flyout_view_panel(ctx.app_view)
+        .Power => flyout_power_panel()
+        .PhoneLink => flyout_phone_panel(card)
+        .Personalization => flyout_personalization_panel()
+        .Account => flyout_account_panel()
+        .Folders => flyout_folders_panel()
+    }
+}
+
+/// Turns an `editor.blood` tile, folder, group or app menu into a drawable panel. The check
+/// prefix written by `checked_label` becomes `checked`.
+pub fn flyout_from_menu(menu: ContextMenu) -> FlyoutPanel {
+    let choices: Vec<FlyoutChoice> = []
+    for i in 0..menu.choices.len() {
+        let raw = menu.choices[i].label.clone()
+        let mark = "✓"
+        let on = raw.starts_with(mark)
+        let checked: Option<bool> = if on { .Some(true) } else if raw.starts_with("     ") { .Some(false) } else { .None }
+        let label = if on { raw[mark.len()..raw.len()].trim().clone() } else { raw.trim().clone() }
+        choices.push(FlyoutChoice {
+            label: move label,
+            cmd: .Editor(menu.choices[i].cmd.clone()),
+            checked: checked,
+            cascade: menu.choices[i].cascade,
+        })
+    }
+    FlyoutPanel { title: menu.title.clone(), choices: move choices }
+}
+
+/// The groups `flyout_divider` separates.
+@derive(Copy, Eq)
+pub enum FlyoutTag {
+    Other
+    Section
+    PhoneItem
+    PhoneSetting
+    Refresh
+    Resize
+    Paint
+    Style
+    Front
+    Group
+    NewGroup
+    FolderMove
+    Launch
+    Pin
+}
+
+pub fn flyout_tag(c: FlyoutChoice) -> FlyoutTag {
+    match c.cmd {
+        .Power(p) => if p == PowerAction.Lock { .Section } else { .Other }
+        .PhoneOverflow(_, settings) => if settings { .PhoneSetting } else { .PhoneItem }
+        .RefreshPhone => .Refresh
+        .Accents => .Section
+        .SetStyle(_) => .Style
+        .Editor(cmd) => match cmd {
+            .DoneEditing => .Section
+            .NewGroupBelow(_) => .Section
+            .Organize(_) => .Section
+            .Resize(_, _) => if c.cascade { .Resize } else { .Other }
+            .SetSurface(_, _) => .Paint
+            .SetTileStyle(_) => if c.cascade { .Other } else { .Style }
+            .Front(_) => .Front
+            .MoveToGroup(_, _) => .Group
+            .NewGroup(_) => .NewGroup
+            .CreateFolder(_, _) => .FolderMove
+            .AddToFolder(_, _) => .FolderMove
+            .IntoFolder(_, _) => .FolderMove
+            .Out(_) => .FolderMove
+            .Launch(_) => .Launch
+            .LaunchAdmin(_) => .Launch
+            .Reveal(_) => .Launch
+            .Pin(_) => .Pin
+            _ => .Other
+        }
+        _ => .Other
+    }
+}
+
+pub fn flyout_divider(p: FlyoutPanel, i: u64) -> bool {
+    if i == 0u64 || i >= p.choices.len() { return false }
+    let prev = flyout_tag(p.choices[i - 1u64])
+    match flyout_tag(p.choices[i]) {
+        .Section => true
+        .PhoneSetting => prev == FlyoutTag.PhoneItem
+        .Refresh => prev == FlyoutTag.PhoneItem || prev == FlyoutTag.PhoneSetting
+        .Resize => prev != FlyoutTag.Resize
+        .Style => prev == FlyoutTag.Paint
+        .Group => prev == FlyoutTag.Front
+        .NewGroup => prev != FlyoutTag.Group
+        .FolderMove => prev == FlyoutTag.NewGroup || prev == FlyoutTag.Group || prev == FlyoutTag.Front
+        .Pin => prev == FlyoutTag.Launch
+        _ => false
+    }
+}
+
+/// The Start folders panel: a titled sheet of switches instead of a menu.
+pub fn flyout_is_sheet(p: FlyoutPanel) -> bool {
+    if p.choices.is_empty() { return false }
+    p.choices[0].cmd is .ToggleFolder(_)
+}
+
+/// Row `i`'s top inside the panel; `i == len` is the end of the last row.
+pub fn flyout_offset(p: FlyoutPanel, i: u64) -> f32 {
+    if flyout_is_sheet(p) { return 42.0 + i.to_f32() * FLYOUT_SHEET_ROW_H }
+    let y = 4.0 + i.to_f32() * FLYOUT_ROW_H
+    for j in 0..std.num.min(i + 1u64, p.choices.len()) {
+        if flyout_divider(p, j) { y += FLYOUT_DIVIDER_H }
+    }
+    y
+}
+
+pub fn flyout_height(p: FlyoutPanel, h: f32) -> f32 {
+    std.f32.min(flyout_offset(p, p.choices.len()) + 4.0, h - 16.0)
+}
+
+priv fn flyout_long_label(p: FlyoutPanel) -> bool {
+    for i in 0..p.choices.len() {
+        if p.choices[i].label.char_count() > 26u64 { return true }
+    }
+    false
+}
+
+pub fn flyout_width(p: FlyoutPanel, w: f32) -> f32 {
+    let views = !p.choices.is_empty() && p.choices[0].cmd is .SetView(_)
+    let want: f32 = if flyout_is_sheet(p) {
+        344.0
+    } else if flyout_long_label(p) {
+        370.0
+    } else if views {
+        174.0
+    } else if p.title == "Account" || p.title == "Selected tiles" {
+        282.0
+    } else if p.title == "Power" {
+        182.0
+    } else {
+        246.0
+    }
+    std.f32.min(want, w - 16.0)
+}
+
+pub fn flyout_sub_width(parent: FlyoutChoice, sub: FlyoutPanel, w: f32) -> f32 {
+    let styles = parent.cmd is .Styles || parent.cmd is .Editor(.SetTileStyle(_))
+    let live = parent.cmd is .Editor(.ToggleLive(_))
+    let want: f32 = if styles {
+        278.0
+    } else if flyout_long_label(sub) {
+        322.0
+    } else if live {
+        276.0
+    } else {
+        222.0
+    }
+    std.f32.min(want, w - 16.0)
+}
+
+@derive(Copy, Eq)
+pub struct FlyoutRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Places the root panel at its anchor (its bottom there when `above`), kept in the window.
+pub fn flyout_root_rect(p: FlyoutPanel, ax: f32, ay: f32, above: bool, w: f32, h: f32) -> FlyoutRect {
+    let pw = flyout_width(p, w)
+    let ph = flyout_height(p, h)
+    let y = if above { ay - ph } else { ay }
+    FlyoutRect {
+        x: apps_clamp(ax, 8.0, w - pw - 8.0),
+        y: apps_clamp(y, 8.0, std.f32.max(h - ph - 8.0, 8.0)),
+        w: pw,
+        h: ph,
+    }
+}
+
+/// Places the submenu of root row `action` beside `root`, on the side with room.
+pub fn flyout_sub_rect(root: FlyoutRect, p: FlyoutPanel, action: u64, sub: FlyoutPanel, w: f32, h: f32) -> FlyoutRect {
+    let sw = flyout_sub_width(p.choices[action], sub, w)
+    let sh = flyout_height(sub, h)
+    let right = root.x + root.w
+    let x = if right + sw + 8.0 <= w || w - right >= root.x {
+        std.f32.min(right - 1.0, w - sw - 6.0)
+    } else {
+        std.f32.max(root.x - sw + 1.0, 6.0)
+    }
+    let y = root.y + flyout_offset(p, action) - 4.0
+    FlyoutRect { x: x, y: apps_clamp(y, 8.0, std.f32.max(h - sh - 8.0, 8.0)), w: sw, h: sh }
+}
+
+pub fn flyout_palette_rect(at: FlyoutRect, sub: FlyoutPanel, index: u64, colors: FlyoutPanel, w: f32, h: f32) -> FlyoutRect {
+    let ph = flyout_height(colors, h)
+    let right = at.x + at.w
+    let x = if right + FLYOUT_PALETTE_W + 6.0 <= w { right - 1.0 } else { std.f32.max(at.x - FLYOUT_PALETTE_W + 1.0, 6.0) }
+    let y = std.f32.min(at.y + flyout_offset(sub, index) - 4.0, h - ph - 8.0)
+    FlyoutRect { x: x, y: y, w: FLYOUT_PALETTE_W, h: ph }
+}
+
+/// The row after (or before) `i`, wrapping within `n` rows.
+pub fn flyout_wrap(i: u64, n: u64, down: bool) -> u64 {
+    if n == 0u64 { return 0u64 }
+    if down { return (i + 1u64) % n }
+    if i == 0u64 { n - 1u64 } else { i - 1u64 }
+}
+
+pub struct FlyoutState {
+    pub root: Option<FlyoutPanel> = .None
+    pub sub: Option<FlyoutPanel> = .None
+    pub palette: Option<FlyoutPanel> = .None
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub above: bool = false
+    pub action: u64 = 0u64
+    pub index: u64 = 0u64
+    pub swatch: u64 = 0u64
+    pub level: FlyoutLevel = FlyoutLevel.Root
+    /// Shows the current row; set by the arrow keys and cleared by the pointer.
+    pub keyboard: bool = false
+}
+
+pub struct FlyoutConfirm {
+    pub title: str
+    pub body: str = ""
+    pub accept: str = "OK"
+    pub danger: bool = false
+    pub cmd: FlyoutCommand
+}
+
+pub struct AppsFlyoutState {
+    pub panel: AppsPanel
+    pub fly: FlyoutState
+    pub confirm: Option<FlyoutConfirm>
+    pub phone_card: Option<PhoneCard>
+    /// The hovered recent notification and where its row starts.
+    pub recent: Option<(u64, f32, f32)>
+}
+
+pub fn AppsFlyoutState.new() -> AppsFlyoutState {
+    AppsFlyoutState {
+        panel: AppsPanel.new(),
+        fly: FlyoutState {},
+        confirm: .None,
+        phone_card: .None,
+        recent: .None,
+    }
+}
+
+pub fn AppsFlyoutState.show_panel(mut s: AppsFlyoutState, move p: FlyoutPanel, x: f32, y: f32, above: bool) {
+    s.fly = FlyoutState { root: .Some(move p), x: x, y: y, above: above }
+}
+
+/// Opens an `editor.blood` menu at its own anchor.
+pub fn AppsFlyoutState.show_menu(mut s: AppsFlyoutState, menu: ContextMenu) {
+    s.show_panel(flyout_from_menu(menu), menu.anchor_x, menu.anchor_y, menu.above)
+}
+
+pub fn AppsFlyoutState.show_submenu(mut s: AppsFlyoutState, menu: ContextMenu) {
+    s.fly.sub = .Some(flyout_from_menu(menu))
+    s.fly.palette = .None
+}
+
+/// Asks before running `cmd`; accepting returns it as `AppsFlyoutEffect.Run`.
+pub fn AppsFlyoutState.ask(mut s: AppsFlyoutState, move c: FlyoutConfirm) {
+    s.dismiss()
+    s.confirm = .Some(move c)
+}
+
+pub fn AppsFlyoutState.dismiss(mut s: AppsFlyoutState) {
+    s.fly = FlyoutState {}
+}
+
+priv fn flyout_choice_at(p: Option<FlyoutPanel>, i: u64) -> Option<FlyoutChoice> {
+    if p is .Some(panel) {
+        if i < panel.choices.len() { return .Some(panel.choices[i].clone()) }
+    }
+    .None
+}
+
+priv fn flyout_len(p: Option<FlyoutPanel>) -> u64 {
+    match p {
+        .Some(panel) => panel.choices.len()
+        .None => 0u64
+    }
+}
+
+pub fn flyout_enabled(c: FlyoutChoice, ctx: FlyoutContext) -> bool {
+    !(c.cmd is .ImportPins) || ctx.can_import
+}
+
+/// Points at root row `i`, opening or closing the submenu beside it.
+priv fn AppsFlyoutState.cascade(mut s: AppsFlyoutState, i: u64, c: FlyoutChoice, ctx: FlyoutContext) -> AppsFlyoutEffect {
+    let same = s.fly.action == i
+    if !same || !c.cascade { s.fly.palette = .None }
+    s.fly.action = i
+    if !c.cascade {
+        s.fly.sub = .None
+        return .Nothing
+    }
+    if same && s.fly.sub.is_some() { return .Nothing }
+    s.fly.index = 0u64
+    if c.cmd is .Styles {
+        s.fly.sub = .Some(flyout_styles_panel(ctx.tile_style))
+        return .Nothing
+    }
+    s.fly.sub = .None
+    .Cascade(i)
+}
+
+priv fn AppsFlyoutState.hover_choice(mut s: AppsFlyoutState, level: FlyoutLevel, i: u64, ctx: FlyoutContext) -> AppsFlyoutEffect {
+    s.fly.keyboard = false
+    s.fly.level = level
+    match level {
+        .Root => {
+            let .Some(c) = flyout_choice_at(s.fly.root, i) else { return .Nothing }
+            return s.cascade(i, c, ctx)
+        }
+        .Sub => {
+            let .Some(c) = flyout_choice_at(s.fly.sub, i) else { return .Nothing }
+            s.fly.index = i
+            if !c.cascade {
+                s.fly.palette = .None
+            } else if s.fly.palette.is_none() {
+                s.fly.palette = .Some(flyout_accent_panel(ctx.tile_accent))
+                s.fly.swatch = 0u64
+            }
+        }
+        .Palette => s.fly.swatch = i
+    }
+    .Nothing
+}
+
+priv fn AppsFlyoutState.choose(mut s: AppsFlyoutState, level: FlyoutLevel, i: u64, ctx: FlyoutContext) -> AppsFlyoutEffect {
+    let picked = match level {
+        .Root => flyout_choice_at(s.fly.root, i)
+        .Sub => flyout_choice_at(s.fly.sub, i)
+        .Palette => flyout_choice_at(s.fly.palette, i)
+    }
+    let .Some(c) = picked else { return .Nothing }
+    if !flyout_enabled(c, ctx) { return .Nothing }
+    if c.cascade { return s.hover_choice(level, i, ctx) }
+    match c.cmd {
+        // The sheet stays open so several folders can be switched in one visit.
+        .ToggleFolder(n) => return .Run(.ToggleFolder(n))
+        .Customize => {
+            let x = s.fly.x
+            let y = s.fly.y
+            s.show_panel(flyout_folders_panel(), x, y, true)
+            return .Nothing
+        }
+        .SetView(_) => s.panel.category = .None
+        _ => {}
+    }
+    s.dismiss()
+    .Run(c.cmd.clone())
+}
+
+priv fn AppsFlyoutState.current(s: AppsFlyoutState) -> u64 {
+    match s.fly.level {
+        .Root => s.fly.action
+        .Sub => s.fly.index
+        .Palette => s.fly.swatch
+    }
+}
+
+/// Applies `msg` and returns the work left for the host.
+pub fn AppsFlyoutState.apply(mut s: AppsFlyoutState, move msg: AppsFlyoutMsg, apps: [core.App], ctx: FlyoutContext) -> AppsFlyoutEffect {
+    match move msg {
+        .LaunchApp(i) => {
+            s.panel.category = .None
+            return .Launch(i)
+        }
+        .AppMenu(i, x, y) => return .AppMenu(i, x, y)
+        .ScrollApps(dy) => {
+            let to = s.panel.offset() + dy
+            s.panel.scroll_to(to)
+        }
+        .OpenJump(from) => {
+            let y = s.panel.offset()
+            s.panel.jump = .Some(EditorJump { from: move from, letters: apps_letter_index(apps), scroll_x: 0.0, scroll_y: y })
+        }
+        .JumpMove(dx, dy) => {
+            if s.panel.jump.clone() is .Some(j) {
+                if jump_step(j.letters, j.from, dx, dy) is .Some(next) {
+                    s.panel.jump = .Some(EditorJump { from: next, letters: j.letters.clone(), scroll_x: j.scroll_x, scroll_y: j.scroll_y })
+                }
+            }
+        }
+        .PickLetter(letter) => {
+            if s.panel.letter_top(letter) is .Some(y) {
+                s.panel.scroll_to(y)
+                s.panel.jump = .None
+            }
+        }
+        .CloseJump => s.panel.jump = .None
+        .OpenCategory(name) => s.panel.category = .Some(move name)
+        .CloseCategory => s.panel.category = .None
+        .BarHover(on) => s.panel.bar.hover = on
+        .BarPress(y) => {
+            let g = s.panel.geometry()
+            if g.jump(y) is .Some(to) {
+                s.panel.scroll_to(to)
+            } else {
+                s.panel.bar.origin = .Some(g)
+            }
+        }
+        .BarDrag(dy) => {
+            if s.panel.bar.origin is .Some(g) {
+                let to = g.drag(dy)
+                s.panel.scroll_to(to)
+            }
+        }
+        .BarRelease => s.panel.bar.origin = .None
+        .OpenFlyout(kind, x, y) => {
+            let p = flyout_panel(kind, ctx, s.phone_card)
+            let above = kind != FlyoutKind.Personalization && kind != FlyoutKind.AppView
+            s.show_panel(move p, x, y, above)
+        }
+        .HoverChoice(level, i) => return s.hover_choice(level, i, ctx)
+        .Choose(level, i) => return s.choose(level, i, ctx)
+        .MoveChoice(down) => {
+            s.fly.keyboard = true
+            match s.fly.level {
+                .Root => {
+                    s.fly.action = flyout_wrap(s.fly.action, flyout_len(s.fly.root), down)
+                    s.fly.sub = .None
+                    s.fly.palette = .None
+                }
+                .Sub => {
+                    s.fly.index = flyout_wrap(s.fly.index, flyout_len(s.fly.sub), down)
+                    s.fly.palette = .None
+                }
+                .Palette => s.fly.swatch = flyout_wrap(s.fly.swatch, flyout_len(s.fly.palette), down)
+            }
+        }
+        .ActivateChoice => {
+            let level = s.fly.level
+            let i = s.current()
+            return s.choose(level, i, ctx)
+        }
+        .EnterSubmenu => {
+            let level = s.fly.level
+            let i = s.current()
+            let at = if level == FlyoutLevel.Root { flyout_choice_at(s.fly.root, i) } else { flyout_choice_at(s.fly.sub, i) }
+            let .Some(c) = at else { return .Nothing }
+            if !c.cascade || level == FlyoutLevel.Palette { return .Nothing }
+            let effect = s.hover_choice(level, i, ctx)
+            s.fly.keyboard = true
+            s.fly.level = if level == FlyoutLevel.Root { .Sub } else { .Palette }
+            return effect
+        }
+        .LeaveSubmenu => {
+            s.fly.keyboard = true
+            match s.fly.level {
+                .Palette => {
+                    s.fly.palette = .None
+                    s.fly.level = .Sub
+                }
+                .Sub => {
+                    s.fly.sub = .None
+                    s.fly.palette = .None
+                    s.fly.level = .Root
+                }
+                .Root => {}
+            }
+        }
+        .DismissFlyout => s.dismiss()
+        .ConfirmAccept => {
+            if s.confirm.clone() is .Some(c) {
+                s.confirm = .None
+                return .Run(c.cmd.clone())
+            }
+        }
+        .ConfirmCancel => s.confirm = .None
+        .OpenPhone(link) => return .OpenPhone(link)
+        .PhoneSystem(target) => return .Run(.PhoneSystem(target))
+        .HoverRecent(i, x, y) => s.recent = .Some((i, x, y))
+        .LeaveRecent(i) => {
+            if s.recent is .Some(at) {
+                if at.0 == i { s.recent = .None }
+            }
+        }
+        .OpenFolderButton(i) => return .OpenFolder(i)
+        .RetrySave => return .RetrySave
+        .UndoLayout => return .UndoLayout
+    }
+    .Nothing
+}
+
+// --- Phone Link model --------------------------------------------------------
+
+/// A published icon already uploaded as a `ui` texture.
+pub struct PhoneIcon {
+    pub image: ui.ImageId
+    pub dark_image: Option<ui.ImageId> = .None
+    pub mono: bool = false
+    pub needs_backing: bool = false
+}
+
+pub struct PhoneBadge {
+    pub icon: Option<PhoneIcon> = .None
+    pub text: str = ""
+    pub tooltip: str = ""
+}
+
+pub struct PhoneActionRow {
+    pub icon: Option<PhoneIcon> = .None
+    pub label: str
+    pub tooltip: str = ""
+}
+
+pub struct PhonePreview {
+    pub heading: str = ""
+    pub body: str = ""
+    pub time: str = ""
+    pub counter: str = ""
+}
+
+pub struct PhoneRecent {
+    pub icon: Option<PhoneIcon> = .None
+    pub title: str
+    pub subtitle: str = ""
+    pub preview: Option<PhonePreview> = .None
+}
+
+pub struct PhoneOverflowAction {
+    pub title: str
+    pub settings: bool = false
+}
+
+/// The card Phone Link publishes. URLs stay with the host, which resolves a `PhoneLink`.
+pub struct PhoneCard {
+    pub device_title: str = ""
+    pub hero_images: Vec<PhoneIcon> = []
+    pub hero_opens: bool = false
+    pub status: Vec<PhoneBadge> = []
+    pub actions: Vec<PhoneActionRow> = []
+    pub recent_heading: str = ""
+    pub recent: Vec<PhoneRecent> = []
+    pub overflow: Vec<PhoneOverflowAction> = []
+}
+
+/// What Windows reports about the paired phone when no card is published.
+@derive(Copy)
+pub struct PhoneStatus {
+    pub known: bool = false
+    pub bluetooth: Option<bool> = .None
+    pub battery: Option<u8> = .None
+    pub charging: bool = false
+}
+
+pub fn phone_bluetooth_label(on: Option<bool>) -> str {
+    match on {
+        .Some(yes) => if yes { "Connected" } else { "Disconnected" }
+        .None => "Unavailable"
+    }
+}
+
+pub fn phone_battery_label(battery: Option<u8>) -> str {
+    match battery {
+        .Some(n) => "${n}%"
+        .None => "—"
+    }
+}
+
+/// The footer's button pitch, hit size, first button and account width at launcher width `w`.
+@derive(Copy, Eq)
+pub struct AppsFooterLayout {
+    pub step: f32
+    pub hit: f32
+    pub start: f32
+    pub user_w: f32
+}
+
+/// `buttons` counts the visible folders plus Power; `need` is the room kept for a status.
+pub fn apps_footer_layout(w: f32, buttons: u64, need: f32) -> AppsFooterLayout {
+    let n = buttons.to_f32()
+    let least: f32 = if w >= 508.0 { 36.0 } else { 23.0 }
+    let step = apps_clamp(std.f32.floor((w - 83.0 - need) / n), least, 40.0)
+    let start = w - 14.0 - n * step
+    AppsFooterLayout {
+        step: step,
+        hit: std.f32.min(step, 32.0),
+        start: start,
+        user_w: apps_clamp(start - 24.0 - need, 40.0, 176.0),
+    }
+}
+
+/// Up to two initials for the account avatar.
+pub fn apps_initials(name: str) -> str {
+    let out = ""
+    let taken: u64 = 0u64
+    for part in name.split(" ") {
+        if part.is_empty() || taken == 2u64 { continue }
+        out.push(first_letter(part))
+        taken += 1u64
+    }
+    out
+}
+
+// --- Drawing helpers ---------------------------------------------------------
+
+/// The opaque surface under flyouts and dialogs.
+priv fn flyout_surface(pal: Palette) -> ui.Color {
+    color_rgb(if pal.dark { 0x2C2C2Cu32 } else { 0xF9F9F9u32 })
+}
+
+priv fn apps_text_style(mut v: ui.View<AppsFlyoutMsg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+priv fn apps_centered_style(mut v: ui.View<AppsFlyoutMsg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.aligned(size, face, ui.TextAlign.Center) })
+}
+
+/// A transparent control that only tints under the pointer.
+priv fn apps_quiet_style(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(pal.fg.with_alpha(0.06)),
+        pressed_bg: .Some(pal.fg.with_alpha(0.10)),
+        radius: radius,
+        pad: ui.Insets.zero(),
+    })
+}
+
+/// A full-size layer whose content starts at (`x`, `y`): `ui` boxes have no absolute position.
+priv fn apps_layer(x: f32, y: f32) -> ui.Box {
+    ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } }
+}
+
+/// Glyphs the platform's symbol table lacks, drawn as strokes in an `s`-point box.
+priv fn apps_draws_glyph(name: str) -> bool {
+    match name {
+        "power" => true
+        "moon" => true
+        "phone" => true
+        "call" => true
+        "bluetooth" => true
+        _ => false
+    }
+}
+
+priv fn apps_paint_glyph(mut c: ui.canvas.Ctx, name: str, s: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: s * 0.085, ink: ink, caps: ui.CAP_ROUND }
+    match name {
+        "power" => {
+            c.arc(ui.canvas.Pt.new(s * 0.5, s * 0.54), s * 0.36, -APPS_PI * 0.5 + 0.65, APPS_PI * 1.5 - 0.65, st)
+            c.line(ui.canvas.Pt.new(s * 0.5, s * 0.12), ui.canvas.Pt.new(s * 0.5, s * 0.5), st)
+        }
+        "moon" => {
+            c.arc(ui.canvas.Pt.new(s * 0.5, s * 0.5), s * 0.36, 0.33, 4.937, st)
+            c.quad_bezier(ui.canvas.Pt.new(s * 0.58, s * 0.15), ui.canvas.Pt.new(s * 0.48, s * 0.66), ui.canvas.Pt.new(s * 0.84, s * 0.62), st)
+        }
+        "phone" => {
+            let l = s * 0.28
+            let r = s * 0.72
+            let t = s * 0.1
+            let b = s * 0.9
+            c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(r, t), st)
+            c.line(ui.canvas.Pt.new(r, t), ui.canvas.Pt.new(r, b), st)
+            c.line(ui.canvas.Pt.new(r, b), ui.canvas.Pt.new(l, b), st)
+            c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(l, t), st)
+            c.line(ui.canvas.Pt.new(s * 0.44, s * 0.78), ui.canvas.Pt.new(s * 0.56, s * 0.78), st)
+        }
+        "call" => {
+            let grip = ui.canvas.StrokeStyle { width: s * 0.2, ink: ink, caps: ui.CAP_ROUND }
+            c.quad_bezier(ui.canvas.Pt.new(s * 0.24, s * 0.26), ui.canvas.Pt.new(s * 0.34, s * 0.66), ui.canvas.Pt.new(s * 0.74, s * 0.76), st)
+            c.line(ui.canvas.Pt.new(s * 0.24, s * 0.22), ui.canvas.Pt.new(s * 0.3, s * 0.34), grip)
+            c.line(ui.canvas.Pt.new(s * 0.66, s * 0.7), ui.canvas.Pt.new(s * 0.78, s * 0.76), grip)
+        }
+        "bluetooth" => {
+            c.line(ui.canvas.Pt.new(s * 0.28, s * 0.3), ui.canvas.Pt.new(s * 0.72, s * 0.7), st)
+            c.line(ui.canvas.Pt.new(s * 0.72, s * 0.7), ui.canvas.Pt.new(s * 0.5, s * 0.9), st)
+            c.line(ui.canvas.Pt.new(s * 0.5, s * 0.9), ui.canvas.Pt.new(s * 0.5, s * 0.1), st)
+            c.line(ui.canvas.Pt.new(s * 0.5, s * 0.1), ui.canvas.Pt.new(s * 0.72, s * 0.3), st)
+            c.line(ui.canvas.Pt.new(s * 0.72, s * 0.3), ui.canvas.Pt.new(s * 0.28, s * 0.7), st)
+        }
+        _ => {}
+    }
+}
+
+/// `name` in a `side`-point box: a platform symbol (Segoe Fluent on Windows) or a drawn glyph.
+priv fn draw_apps_glyph(mut v: ui.View<AppsFlyoutMsg>, key: str, name: str, side: f32, ink: ui.Color) {
+    if apps_draws_glyph(name) {
+        v.canvas_static(key, ui.Size { w: side, h: side }) { mut c => apps_paint_glyph(mut c, name, side, ink) }
+    } else {
+        v.system_symbol(key, name, side, side, 0u8, ui.IconTint.Color { color: ink })
+    }
+    v.decorative()
+}
+
+priv fn draw_apps_icon(mut v: ui.View<AppsFlyoutMsg>, key: str, app: core.App, images: Map<str, ui.ImageId>, side: f32) {
+    if images.get_view(app.key) is .Some(img) {
+        v.image(key, ui.Size { w: side, h: side }, img.to_owned())
+        return
+    }
+    let tint = if app.color == 0u32 { APPS_ICON_FALLBACK } else { app.color }
+    let box_st = v.style(ui.Style { bg: .Some(color_rgba(tint, 0.88)), radius: side * 0.2 })
+    let letter_st = apps_centered_style(mut v, color_rgb(0xFFFFFFu32), side * 0.45, ui.FACE_SEMIBOLD)
+    v.col(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.text("letter", first_letter(app.source.name), letter_st)
+    }
+}
+
+/// Sends `AppMenu` for a secondary press on the node just closed, at the pointer.
+priv fn apps_on_menu(mut v: ui.View<AppsFlyoutMsg>, i: u64) {
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Right { .Send(AppsFlyoutMsg.AppMenu(i, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_apps_back(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, key: str, move msg: AppsFlyoutMsg) {
+    let st = apps_quiet_style(mut v, pal, 6.0)
+    let label_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_REGULAR)
+    v.row(key, ui.Box { w: .Fixed(76.0), h: .Fixed(32.0), gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        draw_apps_glyph(mut v, "back-glyph", "chevron.left", 12.0, pal.fg)
+        v.text("back-label", "Back", label_st)
+    }
+    v.on_click(move msg)
+}
+
+// --- All Apps ----------------------------------------------------------------
+
+/// The All Apps viewport: `panel.w` points of content and a 14-point scrollbar lane.
+pub fn draw_apps_panel(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    state: AppsFlyoutState,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+) {
+    let w = state.panel.w
+    let h = state.panel.h
+    let g = state.panel.geometry()
+    v.stack("all-apps", ui.Box { w: .Fixed(w + SCROLLBAR_STEP), h: .Fixed(h) }) { mut v =>
+        if !state.panel.rows.is_empty() {
+            let at = state.panel.list.shown()
+            v.list("apps-list", ui.Box { w: .Fixed(w), h: .Fixed(h) }, at) { mut v =>
+                for r in at.first..at.end {
+                    v.col_ix(r, ui.Box { w: .Fill, h: .Fixed(state.panel.rows[r].h) }) { mut v =>
+                        draw_apps_row(mut v, pal, state.panel, r, apps, images)
+                    }
+                }
+                // `ui` pins the row declared after the realized ones and lets the next header push it out.
+                if at.sticky is .Some(s) {
+                    let pin_st = v.style(ui.Style { bg: .Some(color_rgb(if pal.dark { 0x202020u32 } else { 0xF3F3F3u32 })) })
+                    v.col("pinned-letter", ui.Box { w: .Fill, h: .Fixed(APPS_HEADER_H), style: pin_st }) { mut v =>
+                        draw_apps_letter(mut v, pal, state.panel.rows[s.row].letter)
+                    }
+                }
+            }
+        }
+        if g.height > 0.0 {
+            v.col("bar-layer", apps_layer(w, 0.0)) { mut v =>
+                draw_apps_scrollbar(mut v, pal, g, state.panel.bar.expanded(), state.panel.bar.hover)
+            }
+        }
+        if state.panel.jump is .Some(jump) {
+            draw_letter_index(mut v, pal, jump, w, h)
+        }
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(AppsFlyoutMsg.ScrollApps(dy))
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_apps_row(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    panel: AppsPanel,
+    r: u64,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+) {
+    match panel.rows[r].kind {
+        .Letter => draw_apps_letter(mut v, pal, panel.rows[r].letter)
+        .Item => draw_apps_list_item(mut v, pal, panel.rows[r].ids[0], apps, images)
+        .Grid => draw_apps_grid_row(mut v, pal, panel.rows[r].ids.view_of(), panel.w, apps, images)
+        .Cards => draw_apps_cards_row(mut v, pal, panel, r, apps, images)
+        .Filler => {}
+    }
+}
+
+priv fn draw_apps_letter(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, letter: str) {
+    let st = apps_quiet_style(mut v, pal, 6.0)
+    let label_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_SEMIBOLD)
+    v.row("letter", ui.Box { w: .Fill, h: .Fixed(APPS_HEADER_H), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.text("letter-label", letter, label_st)
+        v.describe_heading()
+    }
+    v.on_click(AppsFlyoutMsg.OpenJump(letter.clone()))
+    v.describe_click_label("Jump to letter ${letter}")
+}
+
+priv fn draw_apps_list_item(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, i: u64, apps: [core.App], images: Map<str, ui.ImageId>) {
+    let st = apps_quiet_style(mut v, pal, 6.0)
+    let label_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_REGULAR)
+    v.row("app", ui.Box { w: .Fill, h: .Fixed(APPS_LIST_ROW_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        draw_apps_icon(mut v, "app-icon", apps[i], images, 26.0)
+        v.text_box("app-label", apps[i].source.name, .Fill, .Hug, label_st)
+    }
+    v.on_click(AppsFlyoutMsg.LaunchApp(i))
+    apps_on_menu(mut v, i)
+}
+
+/// One row of launch cells: 36-point icons over centered two-line names.
+priv fn draw_apps_grid_row(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, ids: [u64], w: f32, apps: [core.App], images: Map<str, ui.ImageId>) {
+    let cell_w = std.f32.floor(w / apps_grid_columns(w).to_f32())
+    let st = apps_quiet_style(mut v, pal, 7.0)
+    let label_st = apps_centered_style(mut v, pal.fg, 13.0, ui.FACE_REGULAR)
+    v.row("cells", ui.Box { w: .Fill, h: .Fixed(APPS_GRID_ROW_H) }) { mut v =>
+        for k in 0..ids.len() {
+            let i = ids[k]
+            v.col_at("app", i, ui.Box { w: .Fixed(cell_w), h: .Fixed(88.0), gap: 4.0, align: .Center, pad: ui.Insets { top: 7.0 }, style: st }) { mut v =>
+                draw_apps_icon(mut v, "app-icon", apps[i], images, 36.0)
+                v.text_box("app-label", apps[i].source.name, .Fixed(cell_w - 8.0), .Fixed(36.0), label_st)
+            }
+            v.on_click(AppsFlyoutMsg.LaunchApp(i))
+            apps_on_menu(mut v, i)
+        }
+    }
+}
+
+priv fn draw_apps_cards_row(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, panel: AppsPanel, r: u64, apps: [core.App], images: Map<str, ui.ImageId>) {
+    let cols = apps_category_columns(panel.w).to_f32()
+    let card_w = std.f32.floor((panel.w - APPS_CARD_GAP * (cols - 1.0)) / cols)
+    v.row("cards", ui.Box { w: .Fill, h: .Fixed(APPS_CARD_ROW_H), gap: APPS_CARD_GAP }) { mut v =>
+        for k in 0..panel.rows[r].ids.len() {
+            let c = panel.rows[r].ids[k]
+            draw_apps_card(mut v, pal, c, panel.groups[c].name, panel.groups[c].ids.view_of(), card_w, apps, images)
+        }
+    }
+}
+
+priv fn draw_apps_card(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    c: u64,
+    name: str,
+    ids: [u64],
+    w: f32,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+) {
+    let side = std.f32.min(std.f32.floor((w - 16.0) / 2.0), 76.0)
+    let start = std.f32.floor(w / 2.0 - side)
+    let (direct, preview) = apps_category_slots(ids)
+    let title = "${name}, ${apps_count_label(ids.len())}"
+    let card_st = v.style(ui.Style {
+        bg: .Some(if pal.dark { color_rgba(0xFFFFFFu32, 0.06) } else { color_rgba(0xFFFFFFu32, 0.65) }),
+        border: .Some(pal.fg.with_alpha(0.08)),
+        border_w: 1.0,
+        radius: 10.0,
+    })
+    let slot_st = apps_quiet_style(mut v, pal, 7.0)
+    let title_st = apps_quiet_style(mut v, pal, 6.0)
+    let name_st = apps_centered_style(mut v, pal.fg, 13.0, ui.FACE_SEMIBOLD)
+    let cluster_st = v.style(ui.Style {
+        bg: .Some(pal.fg.with_alpha(0.045)),
+        hover_bg: .Some(pal.fg.with_alpha(0.11)),
+        radius: 7.0,
+    })
+    v.col_at("category", c, ui.Box { w: .Fixed(w), h: .Hug, gap: 2.0 }) { mut v =>
+        v.stack("card", ui.Box { w: .Fixed(w), h: .Fixed(132.0), style: card_st }) { mut v =>
+            for slot in 0..direct.len() {
+                let i = direct[slot]
+                let x = start + side * (slot % 2u64).to_f32()
+                let y = 8.0 + 58.0 * (slot / 2u64).to_f32()
+                v.col_at("slot-layer", slot, apps_layer(x, y)) { mut v =>
+                    v.col_at("app", i, ui.Box { w: .Fixed(side), h: .Fixed(58.0), align: .Center, justify: .Center, style: slot_st }) { mut v =>
+                        draw_apps_icon(mut v, "app-icon", apps[i], images, 36.0)
+                    }
+                    v.on_click(AppsFlyoutMsg.LaunchApp(i))
+                    v.describe_click_label(apps[i].source.name)
+                    apps_on_menu(mut v, i)
+                }
+            }
+            if !preview.is_empty() {
+                v.col("cluster-layer", apps_layer(start + side + std.f32.round((side - 46.0) / 2.0), 72.0)) { mut v =>
+                    v.stack("cluster", ui.Box { w: .Fixed(46.0), h: .Fixed(46.0), style: cluster_st }) { mut v =>
+                        for j in 0..preview.len() {
+                            let x = 5.0 + (j % 2u64).to_f32() * 20.0
+                            let y = 5.0 + (j / 2u64).to_f32() * 20.0
+                            v.col_at("mini", j, apps_layer(x, y)) { mut v =>
+                                draw_apps_icon(mut v, "app-icon", apps[preview[j]], images, 16.0)
+                            }
+                        }
+                    }
+                    v.on_click(AppsFlyoutMsg.OpenCategory(name.clone()))
+                    v.describe_click_label(title)
+                }
+            }
+        }
+        v.row("category-title", ui.Box { w: .Fixed(w), h: .Fixed(30.0), align: .Center, justify: .Center, style: title_st }) { mut v =>
+            v.text("category-name", name, name_st)
+        }
+        v.on_click(AppsFlyoutMsg.OpenCategory(name.clone()))
+        v.describe_click_label(title)
+    }
+}
+
+/// The A-Z index over the list. Letters without apps are dimmed and inert; typing a letter,
+/// the arrow keys with Enter, or a click picks one, and Escape or Back closes it.
+priv fn draw_letter_index(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, jump: EditorJump, w: f32, h: f32) {
+    let top = std.f32.max(std.f32.floor((h - 44.0 - 344.0) / 2.0), 0.0)
+    let back_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(color_rgb(if pal.dark { 0x202020u32 } else { 0xF3F3F3u32 })),
+        fade_enter: true,
+    })
+    let heading_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_SEMIBOLD)
+    let cell_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(pal.fg.with_alpha(0.06)),
+        pressed_bg: .Some(pal.fg.with_alpha(0.10)),
+        color: .Some(pal.fg),
+        font: ui.Font.aligned(18.0, ui.FACE_REGULAR, ui.TextAlign.Center),
+        radius: 6.0,
+        pad: ui.Insets.zero(),
+    })
+    let here_st = v.style(ui.Style {
+        bg: .Some(pal.fg.with_alpha(0.09)),
+        hover_bg: .Some(pal.fg.with_alpha(0.12)),
+        color: .Some(pal.fg),
+        font: ui.Font.aligned(18.0, ui.FACE_REGULAR, ui.TextAlign.Center),
+        radius: 6.0,
+        pad: ui.Insets.zero(),
+    })
+    let off_st = apps_centered_style(mut v, pal.muted.with_alpha(0.38), 18.0, ui.FACE_REGULAR)
+    let n = jump.letters.len()
+    v.col("letter-index", ui.Box { w: .Fixed(w), h: .Fixed(h), style: back_st }) { mut v =>
+        v.describe_dialog()
+        v.key(.Escape, ui.Mods {}, AppsFlyoutMsg.CloseJump)
+        v.key(.Left, ui.Mods {}, AppsFlyoutMsg.JumpMove(-1i32, 0i32))
+        v.key(.Right, ui.Mods {}, AppsFlyoutMsg.JumpMove(1i32, 0i32))
+        v.key(.Up, ui.Mods {}, AppsFlyoutMsg.JumpMove(0i32, -1i32))
+        v.key(.Down, ui.Mods {}, AppsFlyoutMsg.JumpMove(0i32, 1i32))
+        v.key(.Enter, ui.Mods {}, AppsFlyoutMsg.PickLetter(jump.from.clone()))
+        for k in 0..26u32 {
+            v.key(.Char { ch: 97u32 + k }, ui.Mods {}, AppsFlyoutMsg.PickLetter(std.text.from_scalar(65u32 + k)))
+        }
+        v.row("index-head", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.text("index-title", "All", heading_st)
+            v.describe_heading()
+            v.spacer("index-gap", .Fill, .Fixed(1.0))
+            draw_apps_back(mut v, pal, "index-back", AppsFlyoutMsg.CloseJump)
+        }
+        v.scroll("index-scroll", ui.Box { w: .Fill, h: .Fixed(std.f32.max(h - 44.0, 0.0)), align: .Center }) { mut v =>
+            v.spacer("index-top", .Fixed(1.0), .Fixed(top))
+            v.col("letters", ui.Box { w: .Fixed(216.0), h: .Fixed(344.0), gap: 6.0 }) { mut v =>
+                for line in 0..(n + 3u64) / 4u64 {
+                    v.row_at("letters-row", line, ui.Box { w: .Fixed(216.0), h: .Fixed(44.0), gap: 8.0 }) { mut v =>
+                        for k in line * 4u64..std.num.min(line * 4u64 + 4u64, n) {
+                            let letter = jump.letters[k].0.clone()
+                            if jump.letters[k].1 {
+                                let st = if letter == jump.from { here_st } else { cell_st }
+                                v.button_box("jump-$letter", letter, .Fixed(48.0), .Fixed(44.0), st, AppsFlyoutMsg.PickLetter(letter.clone()))
+                            } else {
+                                v.col("jump-$letter", ui.Box { w: .Fixed(48.0), h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.text("jump-label", letter, off_st)
+                                }
+                                v.describe(ui.DISABLED, "")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The expanded category, centered over a `launcher` by `h` window.
+priv fn draw_category_detail(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    panel: AppsPanel,
+    name: str,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+    launcher: f32,
+    h: f32,
+) {
+    let ids = panel.category_ids(name)
+    let w = apps_clamp(launcher - 96.0, 280.0, 960.0)
+    let area = w - 48.0
+    let cols = apps_grid_columns(area)
+    let lines = (ids.len() + cols - 1u64) / cols
+    let height = std.f32.min(108.0 + APPS_GRID_ROW_H * lines.to_f32(), h - 116.0)
+    let veil_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(flyout_surface(pal)),
+        border: .Some(pal.fg.with_alpha(0.12)),
+        border_w: 1.0,
+        radius: 8.0,
+        clip_children: true,
+        fade_enter: true,
+        shadow_blur: 24.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.22,
+    })
+    let title_st = apps_centered_style(mut v, pal.fg, 18.0, ui.FACE_SEMIBOLD)
+    let count_st = apps_centered_style(mut v, pal.muted, 13.0, ui.FACE_REGULAR)
+    v.stack("category-veil", ui.Box { w: .Fill, h: .Fill, style: veil_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, AppsFlyoutMsg.CloseCategory)
+        v.rect("category-outside", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        v.on_click(AppsFlyoutMsg.CloseCategory)
+        v.decorative()
+        v.col("category-place", apps_layer(std.f32.round((launcher - w) / 2.0), std.f32.round((h - height) / 2.0))) { mut v =>
+            v.stack("category-detail", ui.Box { w: .Fixed(w), h: .Fixed(height), style: card_st }) { mut v =>
+                v.describe_dialog()
+                v.col("detail-titles", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center, pad: ui.Insets { top: 17.0 } }) { mut v =>
+                    v.text_box("detail-name", name, .Fixed(w - 200.0), .Hug, title_st)
+                    v.describe_heading()
+                    v.text_box("detail-count", apps_count_label(ids.len()), .Fixed(w - 200.0), .Hug, count_st)
+                }
+                v.col("detail-back-layer", apps_layer(18.0, 21.0)) { mut v =>
+                    draw_apps_back(mut v, pal, "category-back", AppsFlyoutMsg.CloseCategory)
+                }
+                v.col("detail-apps-layer", apps_layer(24.0, 80.0)) { mut v =>
+                    v.scroll("category-apps", ui.Box { w: .Fixed(area), h: .Fixed(height - 108.0) }) { mut v =>
+                        for line in 0..lines {
+                            v.col_ix(line, ui.Box { w: .Fill, h: .Fixed(APPS_GRID_ROW_H) }) { mut v =>
+                                let from = line * cols
+                                let to = std.num.min(from + cols, ids.len())
+                                draw_apps_grid_row(mut v, pal, ids.view_of()[from..to], area, apps, images)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The 14-point scrollbar lane: a thin thumb that widens and shows arrows under the pointer.
+priv fn draw_apps_scrollbar(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, g: ScrollbarGeometry, expanded: bool, hover: bool) {
+    let (x, w) = scrollbar_bounds(expanded)
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(pal.fg.with_alpha(if expanded { 0.57 } else { 0.36 })),
+        radius: w / 2.0,
+        animate: true,
+    })
+    v.stack("scrollbar", ui.Box { w: .Fixed(SCROLLBAR_STEP), h: .Fixed(g.viewport) }) { mut v =>
+        if expanded {
+            let track_st = v.style(ui.Style {
+                bg: .Some(flyout_surface(pal).with_alpha(0.63)),
+                border: .Some(pal.fg.with_alpha(0.10)),
+                border_w: 1.0,
+                radius: 6.0,
+            })
+            let arrow_st = apps_centered_style(mut v, pal.muted, 9.0, ui.FACE_MEDIUM)
+            v.col("track-layer", apps_layer(1.0, 0.0)) { mut v =>
+                v.rect("track", ui.Box { w: .Fixed(12.0), h: .Fixed(g.viewport), style: track_st })
+            }
+            v.col("arrows", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween }) { mut v =>
+                v.text_box("arrow-up", "▲", .Fixed(SCROLLBAR_STEP), .Fixed(SCROLLBAR_STEP), arrow_st)
+                v.text_box("arrow-down", "▼", .Fixed(SCROLLBAR_STEP), .Fixed(SCROLLBAR_STEP), arrow_st)
+            }
+        }
+        v.col("thumb-layer", apps_layer(x, g.top)) { mut v =>
+            v.rect("scroll-thumb", ui.Box { w: .Fixed(w), h: .Fixed(g.height), style: thumb_st })
+        }
+    }
+    v.on_drag({ d =>
+        match d.kind {
+            .Start => .Some(AppsFlyoutMsg.BarPress(d.y - d.rect.y))
+            .Move => .Some(AppsFlyoutMsg.BarDrag(d.y - d.start_y))
+            .End => .Some(AppsFlyoutMsg.BarRelease)
+            .Cancel => .Some(AppsFlyoutMsg.BarRelease)
+        }
+    })
+    v.on_input({ move e =>
+        match e.kind {
+            .Move => if hover { .Pass } else { .Send(AppsFlyoutMsg.BarHover(true)) }
+            .Leave => if hover { .Send(AppsFlyoutMsg.BarHover(false)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+    v.decorative()
+}
+
+// --- Flyouts and dialogs -----------------------------------------------------
+
+/// The symbol for a menu row, by platform symbol name.
+pub fn flyout_symbol(c: FlyoutChoice) -> str {
+    match c.cmd {
+        .SetView(view) => match view {
+            .Category => "rectangle.split.2x1.fill"
+            .Grid => "tray"
+            .List => "list.bullet"
+        }
+        .Power(p) => match p {
+            .Lock => "lock"
+            .Sleep => "moon"
+            .ShutDown => "power"
+            .Restart => "arrow.triangle.2.circlepath"
+        }
+        .PhoneSystem(target) => if target == PhoneTarget.App { "phone" } else { "gear" }
+        .PhoneOverflow(_, settings) => if settings { "gear" } else { "phone" }
+        .RefreshPhone => "arrow.clockwise"
+        .AccountSettings => "person"
+        .Customize => "gear"
+        .ImportPins => "square.and.arrow.down"
+        .ToggleFolder(i) => apps_folder_symbol(i)
+        .Styles => "paintpalette"
+        .Accents => "paintpalette"
+        .SetStyle(_) => "paintpalette"
+        .SetAccent(_) => "paintpalette"
+        .PickBackground => "photo"
+        .ResetBackground => "arrow.clockwise"
+        .Editor(cmd) => editor_symbol(cmd)
+    }
+}
+
+pub fn apps_folder_symbol(i: u64) -> str {
+    match i {
+        0u64 => "gear"
+        1u64 => "folder"
+        2u64 => "doc"
+        3u64 => "square.and.arrow.down"
+        4u64 => "waveform.badge.plus"
+        5u64 => "photo"
+        6u64 => "video"
+        7u64 => "globe"
+        _ => "person"
+    }
+}
+
+priv fn editor_symbol(cmd: EditorCmd) -> str {
+    match cmd {
+        .Launch(_) => "arrow.up.right.square"
+        .Open(_) => "arrow.up.right.square"
+        .LaunchAdmin(_) => "lock"
+        .Reveal(_) => "folder"
+        .Pin(_) => "pin"
+        .Unpin(_) => "xmark"
+        .UnpinSelection => "xmark"
+        .Resize(_, _) => "arrow.up.and.down"
+        .SetTileStyle(_) => "paintpalette"
+        .SetSurface(_, _) => "paintpalette"
+        .SetFolderColor(_, _) => "paintpalette"
+        .CreateFolder(_, _) => "folder"
+        .GroupSelection => "folder"
+        .IntoFolder(_, _) => "folder"
+        .Out(_) => "folder"
+        .UngroupFolder(_) => "folder"
+        .AddToFolder(_, _) => "plus"
+        .NewGroup(_) => "plus"
+        .NewGroupBelow(_) => "plus"
+        .Rename(_) => "text.cursor"
+        .RenameFolder(_, _) => "text.cursor"
+        .RenameGroup(_, _) => "text.cursor"
+        .MoveToGroup(_, _) => "tray"
+        .MergeAbove(_) => "arrow.up"
+        .Front(_) => "arrow.up"
+        .MoveGroupUp(_) => "chevron.up"
+        .MoveGroupDown(_) => "chevron.down"
+        .Organize(_) => "arrow.up.and.down"
+        .ToggleLive(_) => "rectangle.split.2x1.fill"
+        .ToggleBadgeMode(_, _) => "bell"
+        .EditLayout => "pencil"
+        .DoneEditing => "checkmark"
+        .Undo => "arrow.uturn.backward"
+        .PickBackground => "photo"
+        .ResetBackground => "arrow.clockwise"
+        .ImportStart => "square.and.arrow.down"
+        .ToggleFolder(_) => "folder"
+        _ => "gear"
+    }
+}
+
+/// The color a swatch row previews instead of a glyph.
+pub fn flyout_swatch(c: FlyoutChoice, ctx: FlyoutContext, dark: bool) -> Option<u32> {
+    match c.cmd {
+        .SetAccent(accent) => .Some(accent ?? ctx.system_accent)
+        .Editor(.SetFolderColor(_, color)) => {
+            if c.cascade { return .None }
+            .Some(color.rgb() ?? (if dark { 0x2C2C2Cu32 } else { 0xF5F5F5u32 }))
+        }
+        _ => .None
+    }
+}
+
+/// Every overlay this module owns, over a `w` by `h` window: the expanded category, the menu
+/// with its submenu and palette, the notification preview and the confirmation dialog.
+/// Call it last, as the top child of a window-filling `stack`.
+pub fn draw_apps_overlays(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    state: AppsFlyoutState,
+    ctx: FlyoutContext,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+    w: f32,
+    h: f32,
+) {
+    if state.panel.category is .Some(name) {
+        draw_category_detail(mut v, pal, state.panel, name, apps, images, w, h)
+    }
+    if state.recent is .Some(at) {
+        if state.phone_card is .Some(card) {
+            if at.0 < card.recent.len() {
+                if card.recent[at.0].preview is .Some(p) { draw_phone_preview(mut v, pal, p, at.1, at.2, h) }
+            }
+        }
+    }
+    if state.fly.root is .Some(root) {
+        draw_flyout(mut v, pal, state.fly, root, ctx, w, h)
+    }
+    if state.confirm is .Some(c) {
+        draw_confirm(mut v, pal, c, w)
+    }
+}
+
+priv fn draw_flyout(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, fly: FlyoutState, root: FlyoutPanel, ctx: FlyoutContext, w: f32, h: f32) {
+    let at = flyout_root_rect(root, fly.x, fly.y, fly.above, w, h)
+    let veil_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.stack("flyout", ui.Box { w: .Fill, h: .Fill, style: veil_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, AppsFlyoutMsg.DismissFlyout)
+        v.key(.Down, ui.Mods {}, AppsFlyoutMsg.MoveChoice(true))
+        v.key(.Up, ui.Mods {}, AppsFlyoutMsg.MoveChoice(false))
+        v.key(.Right, ui.Mods {}, AppsFlyoutMsg.EnterSubmenu)
+        v.key(.Left, ui.Mods {}, AppsFlyoutMsg.LeaveSubmenu)
+        v.key(.Enter, ui.Mods {}, AppsFlyoutMsg.ActivateChoice)
+        v.rect("flyout-outside", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        v.on_click(AppsFlyoutMsg.DismissFlyout)
+        v.decorative()
+        draw_flyout_panel(mut v, pal, "actions-panel", root, .Root, at, fly, ctx)
+        if fly.sub is .Some(sub) {
+            if fly.action < root.choices.len() {
+                let sub_at = flyout_sub_rect(at, root, fly.action, sub, w, h)
+                draw_flyout_panel(mut v, pal, "submenu", sub, .Sub, sub_at, fly, ctx)
+                if fly.palette is .Some(colors) {
+                    let colors_at = flyout_palette_rect(sub_at, sub, fly.index, colors, w, h)
+                    draw_flyout_panel(mut v, pal, "accent-palette", colors, .Palette, colors_at, fly, ctx)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_flyout_panel(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    key: str,
+    p: FlyoutPanel,
+    level: FlyoutLevel,
+    at: FlyoutRect,
+    fly: FlyoutState,
+    ctx: FlyoutContext,
+) {
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(flyout_surface(pal)),
+        border: .Some(pal.fg.with_alpha(if pal.dark { 0.14 } else { 0.09 })),
+        border_w: 1.0,
+        radius: 8.0,
+        clip_children: true,
+        fade_enter: true,
+        shadow_blur: 16.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if pal.dark { 0.26 } else { 0.14 },
+    })
+    let title_st = apps_text_style(mut v, pal.fg, 16.0, ui.FACE_SEMIBOLD)
+    let line_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.09)) })
+    v.col("${key}-place", apps_layer(at.x, at.y)) { mut v =>
+        v.col(key, ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), pad: ui.Insets.all(4.0), style: panel_st }) { mut v =>
+            v.describe(ui.EXPANDED, p.title)
+            v.scroll("choices", ui.Box { w: .Fixed(at.w - 8.0), h: .Fixed(at.h - 8.0) }) { mut v =>
+                if flyout_is_sheet(p) {
+                    v.row("sheet-head", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("sheet-title", p.title, title_st)
+                        v.describe_heading()
+                    }
+                }
+                for i in 0..p.choices.len() {
+                    if flyout_divider(p, i) {
+                        v.col_at("divider", i, ui.Box { w: .Fill, h: .Fixed(FLYOUT_DIVIDER_H), align: .Center, justify: .Center }) { mut v =>
+                            v.rect("line", ui.Box { w: .Fixed(at.w - 24.0), h: .Fixed(1.0), style: line_st })
+                        }
+                    }
+                    draw_flyout_row(mut v, pal, p, i, level, fly, ctx)
+                }
+            }
+        }
+    }
+}
+
+/// Whether pointing at this row would change what is highlighted or open.
+priv fn flyout_hover_matters(c: FlyoutChoice, level: FlyoutLevel, i: u64, fly: FlyoutState) -> bool {
+    if fly.keyboard { return true }
+    match level {
+        .Root => if c.cascade { fly.action != i || fly.sub.is_none() } else { fly.sub.is_some() }
+        .Sub => fly.index != i || (if c.cascade { fly.palette.is_none() } else { fly.palette.is_some() })
+        .Palette => fly.swatch != i
+    }
+}
+
+priv fn draw_flyout_row(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, p: FlyoutPanel, i: u64, level: FlyoutLevel, fly: FlyoutState, ctx: FlyoutContext) {
+    let c = p.choices[i].clone()
+    let sheet = flyout_is_sheet(p)
+    let row_h = if sheet { FLYOUT_SHEET_ROW_H } else { FLYOUT_ROW_H }
+    let enabled = flyout_enabled(c, ctx)
+    let ink = if enabled { pal.fg } else { pal.fg.with_alpha(0.38) }
+    let open = match level {
+        .Root => i == fly.action && fly.sub.is_some()
+        .Sub => i == fly.index && c.cascade && fly.palette.is_some()
+        .Palette => false
+    }
+    let at = match level {
+        .Root => fly.action
+        .Sub => fly.index
+        .Palette => fly.swatch
+    }
+    let hot = open || (fly.keyboard && fly.level == level && at == i)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if hot { pal.fg.with_alpha(0.08) } else { ui.Color.clear() }),
+        hover_bg: .Some(pal.fg.with_alpha(if enabled { 0.06 } else { 0.0 })),
+        pressed_bg: .Some(pal.fg.with_alpha(if enabled { 0.10 } else { 0.0 })),
+        radius: 5.0,
+    })
+    let label_st = apps_text_style(mut v, ink, 13.0, ui.FACE_REGULAR)
+    let state_st = apps_text_style(mut v, pal.muted, 13.0, ui.FACE_REGULAR)
+    let swatch = flyout_swatch(c, ctx, pal.dark)
+    let matters = flyout_hover_matters(c, level, i, fly)
+    v.row_at("choice", i, ui.Box { w: .Fill, h: .Fixed(row_h), gap: 11.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: row_st }) { mut v =>
+        if swatch is .Some(rgb) {
+            let swatch_st = v.style(ui.Style {
+                bg: .Some(color_rgb(rgb)),
+                border: .Some(pal.fg.with_alpha(0.22)),
+                border_w: 1.0,
+                radius: 3.0,
+            })
+            v.col("swatch-box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                v.rect("swatch", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: swatch_st })
+            }
+        } else {
+            v.col("glyph-box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                draw_apps_glyph(mut v, "glyph", flyout_symbol(c), 15.0, ink)
+            }
+        }
+        v.text_box("label", c.label, .Fill, .Hug, label_st)
+        if c.cascade {
+            draw_apps_glyph(mut v, "chevron", "chevron.right", 12.0, pal.muted)
+        } else if c.checked is .Some(on) {
+            if on { draw_apps_glyph(mut v, "check", "checkmark", 14.0, pal.accent) }
+        } else if c.cmd is .ToggleFolder(n) {
+            v.text("switch-label", if ctx.folders[n] { "On" } else { "Off" }, state_st)
+            draw_flyout_switch(mut v, pal, ctx.folders[n])
+        }
+    }
+    v.on_click(AppsFlyoutMsg.Choose(level, i))
+    if !enabled {
+        v.describe(ui.DISABLED, "")
+    } else if c.cmd is .ToggleFolder(n) {
+        v.describe(0u8, if ctx.folders[n] { "On" } else { "Off" })
+    } else if c.checked is .Some(on) {
+        v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "")
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Move => if matters { .Send(AppsFlyoutMsg.HoverChoice(level, i)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_flyout_switch(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, on: bool) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(if on { pal.accent } else { ui.Color.clear() }),
+        border: .Some(if on { pal.accent } else { pal.muted.scale_alpha(0.66) }),
+        border_w: 1.0,
+        radius: 10.0,
+        animate: true,
+    })
+    let knob_st = v.style(ui.Style { bg: .Some(if on { pal.accent_fg } else { pal.muted }), radius: 6.0, animate: true })
+    v.row("switch", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0), align: .Center, pad: ui.Insets { left: if on { 24.0 } else { 4.0 } }, style: track_st }) { mut v =>
+        v.rect("knob", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: knob_st })
+    }
+    v.decorative()
+}
+
+/// A modal confirmation: Enter accepts, Escape or a click outside cancels.
+priv fn draw_confirm(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, c: FlyoutConfirm, w: f32) {
+    let card_w = std.f32.min(360.0, w - 32.0)
+    let veil_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if pal.dark { 0.42 } else { 0.24 })) })
+    let back_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(flyout_surface(pal)),
+        border: .Some(pal.fg.with_alpha(0.12)),
+        border_w: 1.0,
+        radius: 8.0,
+        fade_enter: true,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.30,
+    })
+    let title_st = apps_text_style(mut v, pal.fg, 18.0, ui.FACE_SEMIBOLD)
+    let body_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_REGULAR)
+    let accept_st = v.style(ui.Style {
+        bg: .Some(if c.danger { pal.danger } else { pal.accent }),
+        color: .Some(pal.accent_fg),
+        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, ui.TextAlign.Center),
+        hover_opacity: .Some(0.9),
+        radius: 4.0,
+    })
+    let cancel_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        color: .Some(pal.fg),
+        font: ui.Font.aligned(14.0, ui.FACE_REGULAR, ui.TextAlign.Center),
+        radius: 4.0,
+    })
+    v.stack("confirm", ui.Box { w: .Fill, h: .Fill, style: veil_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, AppsFlyoutMsg.ConfirmCancel)
+        v.key(.Enter, ui.Mods {}, AppsFlyoutMsg.ConfirmAccept)
+        v.rect("confirm-outside", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        v.on_click(AppsFlyoutMsg.ConfirmCancel)
+        v.decorative()
+        v.col("confirm-place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("confirm-card", ui.Box { w: .Fixed(card_w), h: .Hug, gap: 12.0, pad: ui.Insets.all(24.0), style: card_st }) { mut v =>
+                v.describe_dialog()
+                v.text_box("confirm-title", c.title, .Fill, .Hug, title_st)
+                v.describe_heading()
+                if !c.body.is_empty() { v.text_box("confirm-body", c.body, .Fill, .Fixed(60.0), body_st) }
+                v.row("confirm-buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.button_box("confirm-accept", c.accept, .Fill, .Fixed(32.0), accept_st, AppsFlyoutMsg.ConfirmAccept)
+                    v.button_box("confirm-cancel", "Cancel", .Fill, .Fixed(32.0), cancel_st, AppsFlyoutMsg.ConfirmCancel)
+                }
+            }
+        }
+    }
+}
+
+// --- Phone Link companion ----------------------------------------------------
+
+/// The Phone Link card: the published card when there is one, else what Windows knows.
+/// (`x`, `y`) is the card's corner in the window; its menu opens above the More button.
+pub fn draw_phone_companion(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    state: AppsFlyoutState,
+    status: PhoneStatus,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    let hovered: Option<u64> = match state.recent {
+        .Some(at) => .Some(at.0)
+        .None => .None
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.bg),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 12.0,
+        clip_children: true,
+    })
+    let line_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.10)) })
+    let more_st = apps_quiet_style(mut v, pal, 5.0)
+    v.stack("fold-card", ui.Box { w: .Fixed(w), h: .Fixed(h), style: card_st }) { mut v =>
+        match state.phone_card {
+            .Some(c) => draw_phone_published(mut v, pal, c, hovered, w, h)
+            .None => draw_phone_fallback(mut v, pal, status, w, h)
+        }
+        v.col("phone-line-layer", apps_layer(0.0, h - 52.0)) { mut v =>
+            v.rect("phone-line", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: line_st })
+        }
+        v.col("phone-more-layer", apps_layer(w - 46.0, h - 42.0)) { mut v =>
+            v.col("phone-more", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: more_st }) { mut v =>
+                draw_apps_glyph(mut v, "more-glyph", "ellipsis", 15.0, pal.fg)
+            }
+            v.on_click(AppsFlyoutMsg.OpenFlyout(.PhoneLink, x + w - 14.0 - 246.0, y + h - 47.0))
+            v.describe_click_label("More phone actions")
+        }
+    }
+}
+
+/// `icon` in a `side`-point box, with the dark variant or a light backing where dark mode needs it.
+priv fn draw_phone_icon(mut v: ui.View<AppsFlyoutMsg>, key: str, icon: PhoneIcon, dark: bool, side: f32) {
+    if dark && icon.mono {
+        if icon.dark_image is .Some(img) {
+            v.image(key, ui.Size { w: side, h: side }, img)
+            v.decorative()
+            return
+        }
+    }
+    if dark && icon.needs_backing {
+        let backing_st = v.style(ui.Style { bg: .Some(color_rgba(0xFFFFFFu32, 0.82)), radius: 5.0 })
+        v.col(key, ui.Box { w: .Fixed(side + 6.0), h: .Fixed(side + 6.0), align: .Center, justify: .Center, style: backing_st }) { mut v =>
+            v.image("picture", ui.Size { w: side, h: side }, icon.image)
+        }
+    } else {
+        v.image(key, ui.Size { w: side, h: side }, icon.image)
+    }
+    v.decorative()
+}
+
+priv fn draw_phone_published(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, c: PhoneCard, hovered: Option<u64>, w: f32, h: f32) {
+    let compact = h < 570.0
+    let top: f32 = if compact { 6.0 } else { 18.0 }
+    let start = top + if compact { 142.0 } else { 154.0 }
+    let inner = w - 28.0
+    let hero_st = apps_quiet_style(mut v, pal, 9.0)
+    let screen_st = v.style(ui.Style { radius: 7.0, clip_children: true, shadow_blur: 9.0, shadow_dy: 3.0, shadow_alpha: 0.23 })
+    let name_st = apps_centered_style(mut v, pal.fg, 17.0, ui.FACE_SEMIBOLD)
+    let badge_st = apps_text_style(mut v, pal.fg, 13.0, ui.FACE_MEDIUM)
+    let row_st = apps_quiet_style(mut v, pal, 6.0)
+    let action_st = apps_text_style(mut v, pal.fg, 13.0, ui.FACE_REGULAR)
+    let heading_st = apps_text_style(mut v, pal.fg, 15.0, ui.FACE_SEMIBOLD)
+    let title_st = apps_text_style(mut v, pal.fg, 13.0, ui.FACE_MEDIUM)
+    let sub_st = apps_text_style(mut v, pal.muted, 12.0, ui.FACE_REGULAR)
+
+    v.col("phone-head", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center, pad: ui.Insets { left: 14.0, top: top, right: 14.0 } }) { mut v =>
+        v.col("phone-preview", ui.Box { w: .Fixed(74.0), h: .Fixed(80.0), align: .Center, justify: .Center, style: hero_st }) { mut v =>
+            v.stack("phone-screen", ui.Box { w: .Fixed(50.0), h: .Fixed(64.0), style: screen_st }) { mut v =>
+                for i in 0..c.hero_images.len() {
+                    v.image("hero-${i}", ui.Size { w: 50.0, h: 64.0 }, c.hero_images[i].image)
+                    v.decorative()
+                }
+            }
+        }
+        if c.hero_opens {
+            v.on_click(AppsFlyoutMsg.OpenPhone(.Hero))
+            v.describe_click_label(c.device_title)
+        }
+        v.col("phone-name", ui.Box { w: .Fill, h: .Fixed(26.0), justify: .Center }) { mut v =>
+            v.text_box("phone-title", c.device_title, .Fill, .Hug, name_st)
+        }
+        v.row("phone-status", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            for i in 0..c.status.len() {
+                v.row_at("status", i, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 4.0, align: .Center }) { mut v =>
+                    if c.status[i].icon is .Some(icon) { draw_phone_icon(mut v, "status-icon", icon, pal.dark, 18.0) }
+                    if !c.status[i].text.is_empty() { v.text("status-text", c.status[i].text, badge_st) }
+                }
+                if !c.status[i].tooltip.is_empty() { v.describe(0u8, c.status[i].tooltip) }
+            }
+        }
+    }
+    v.col("phone-scroll-layer", apps_layer(14.0, start)) { mut v =>
+        v.scroll("phone-scroll", ui.Box { w: .Fixed(inner), h: .Fixed(std.f32.max(h - start - 56.0, 0.0)), gap: 2.0 }) { mut v =>
+            for i in 0..c.actions.len() {
+                v.row_at("phone-action", i, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: row_st }) { mut v =>
+                    v.row("action-icon-box", ui.Box { w: .Fixed(34.0), h: .Fill, align: .Center }) { mut v =>
+                        if c.actions[i].icon is .Some(icon) { draw_phone_icon(mut v, "action-icon", icon, pal.dark, 15.0) }
+                    }
+                    v.text_box("action-label", c.actions[i].label, .Fill, .Hug, action_st)
+                }
+                v.on_click(AppsFlyoutMsg.OpenPhone(.Action(i)))
+                if !c.actions[i].tooltip.is_empty() { v.describe(0u8, c.actions[i].tooltip) }
+            }
+            if !c.recent_heading.is_empty() {
+                v.col("recent-heading", ui.Box { w: .Fill, h: .Fixed(42.0), pad: ui.Insets { left: 12.0, top: 15.0, right: 12.0 } }) { mut v =>
+                    v.text_box("recent-title", c.recent_heading, .Fill, .Hug, heading_st)
+                    v.describe_heading()
+                }
+            }
+            for i in 0..c.recent.len() {
+                v.row_at("phone-recent", i, ui.Box { w: .Fill, h: .Fixed(48.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: row_st }) { mut v =>
+                    v.col("recent-icon-box", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
+                        if c.recent[i].icon is .Some(icon) { draw_phone_icon(mut v, "recent-icon", icon, false, 30.0) }
+                    }
+                    v.col("recent-text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text_box("recent-title", c.recent[i].title, .Fill, .Hug, title_st)
+                        v.text_box("recent-sub", c.recent[i].subtitle, .Fill, .Hug, sub_st)
+                    }
+                }
+                v.on_click(AppsFlyoutMsg.OpenPhone(.Recent(i)))
+                if c.recent[i].preview.is_some() {
+                    let here = hovered == .Some(i)
+                    v.on_input({ move e =>
+                        match e.kind {
+                            .Move => if here { .Pass } else { .Send(AppsFlyoutMsg.HoverRecent(i, e.rect.x, e.rect.y)) }
+                            .Leave => if here { .Send(AppsFlyoutMsg.LeaveRecent(i)) } else { .Pass }
+                            _ => .Pass
+                        }
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// The hovered notification in full, left of its row at (`x`, `y`).
+priv fn draw_phone_preview(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, p: PhonePreview, x: f32, y: f32, h: f32) {
+    let veil_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        bg: .Some(flyout_surface(pal)),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 8.0,
+        fade_enter: true,
+        shadow_blur: 16.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.20,
+    })
+    let heading_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_SEMIBOLD)
+    let body_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_REGULAR)
+    let foot_st = apps_text_style(mut v, pal.muted, 12.0, ui.FACE_REGULAR)
+    let line_st = v.style(ui.Style { bg: .Some(pal.border) })
+    v.stack("phone-preview-veil", ui.Box { w: .Fill, h: .Fill, style: veil_st }) { mut v =>
+        v.col("preview-place", apps_layer(std.f32.max(x - 338.0, 8.0), apps_clamp(y - 48.0, 8.0, h - 220.0))) { mut v =>
+            v.col("phone-notification", ui.Box { w: .Fixed(316.0), h: .Hug, gap: 8.0, pad: ui.Insets.all(16.0), style: card_st }) { mut v =>
+                v.text_box("preview-heading", p.heading, .Fill, .Hug, heading_st)
+                v.text_box("preview-body", p.body, .Fill, .Fixed(100.0), body_st)
+                if !p.time.is_empty() || !p.counter.is_empty() {
+                    v.rect("preview-line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+                    v.row("preview-foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("preview-time", p.time, foot_st)
+                        v.text("preview-counter", p.counter, foot_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A battery outline filled to `level` percent, or empty when unknown.
+priv fn draw_phone_battery(mut v: ui.View<AppsFlyoutMsg>, level: Option<u8>, ink: ui.Color) {
+    let part = std.f32.min((level ?? 0u8).to_f32() / 100.0, 1.0)
+    v.canvas_static("battery-glyph", ui.Size { w: 20.0, h: 12.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.0, ink: ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(1.0, 1.5), ui.canvas.Pt.new(16.5, 1.5), st)
+        c.line(ui.canvas.Pt.new(16.5, 1.5), ui.canvas.Pt.new(16.5, 10.5), st)
+        c.line(ui.canvas.Pt.new(16.5, 10.5), ui.canvas.Pt.new(1.0, 10.5), st)
+        c.line(ui.canvas.Pt.new(1.0, 10.5), ui.canvas.Pt.new(1.0, 1.5), st)
+        c.line(ui.canvas.Pt.new(18.5, 4.5), ui.canvas.Pt.new(18.5, 7.5), st)
+        if part > 0.0 {
+            let x = 3.0 + 11.5 * part
+            c.tri_solid(ui.canvas.Pt.new(3.0, 3.5), ui.canvas.Pt.new(x, 3.5), ui.canvas.Pt.new(x, 8.5), ink, 0u32)
+            c.tri_solid(ui.canvas.Pt.new(3.0, 3.5), ui.canvas.Pt.new(x, 8.5), ui.canvas.Pt.new(3.0, 8.5), ink, 0u32)
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status: PhoneStatus, w: f32, h: f32) {
+    let compact = h < 570.0
+    let inner = w - 32.0
+    let top: f32 = if compact { 10.0 } else { 32.0 }
+    let ph: f32 = if compact { 64.0 } else { 126.0 }
+    let pw: f32 = if compact { 36.0 } else { 68.0 }
+    let y = top + ph + 9.0
+    let start = y + if compact { 61.0 } else { 76.0 }
+    let frame_st = v.style(ui.Style { bg: .Some(color_rgb(0x202020u32)), radius: 9.0, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.25 })
+    let screen_st = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(pal.accent.with_alpha(1.0), color_rgb(0x101830u32), 0.45)), radius: 7.0 })
+    let lens_st = v.style(ui.Style { bg: .Some(color_rgb(0x000000u32)), radius: 2.0 })
+    let split_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.18)) })
+    let name_st = apps_centered_style(mut v, pal.fg, 17.0, ui.FACE_SEMIBOLD)
+    let link_st = apps_text_style(mut v, pal.fg, 12.0, ui.FACE_REGULAR)
+    let charge_st = apps_text_style(mut v, pal.fg, 13.0, ui.FACE_SEMIBOLD)
+    let note_st = apps_text_style(mut v, pal.muted, 12.0, ui.FACE_REGULAR)
+    let row_st = apps_quiet_style(mut v, pal, 5.0)
+    let label_st = apps_text_style(mut v, pal.fg, 13.0, ui.FACE_REGULAR)
+    let linked = status.bluetooth is .Some(true)
+
+    v.col("phone-preview-layer", apps_layer(std.f32.round((w - pw) / 2.0), top)) { mut v =>
+        v.stack("phone-preview", ui.Box { w: .Fixed(pw), h: .Fixed(ph), style: frame_st }) { mut v =>
+            v.col("phone-screen-layer", apps_layer(3.0, 3.0)) { mut v =>
+                v.rect("phone-screen", ui.Box { w: .Fixed(pw - 6.0), h: .Fixed(ph - 6.0), style: screen_st })
+            }
+            v.col("phone-lens-layer", apps_layer(pw / 2.0 - 2.0, 5.0)) { mut v =>
+                v.rect("phone-lens", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: lens_st })
+            }
+        }
+        v.decorative()
+    }
+    v.col("phone-name-layer", apps_layer(0.0, y)) { mut v =>
+        v.text_box("phone-title", if status.known { "Galaxy Z Fold7" } else { "Mobile device" }, .Fixed(w), .Fixed(25.0), name_st)
+        v.describe_heading()
+    }
+    v.col("phone-status-layer", apps_layer(16.0, y + 26.0)) { mut v =>
+        v.row("phone-status", ui.Box { w: .Fixed(inner), h: .Fixed(30.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            draw_apps_glyph(mut v, "bluetooth-glyph", "bluetooth", 15.0, if linked { pal.accent } else { pal.muted })
+            v.text("bluetooth-label", phone_bluetooth_label(status.bluetooth), link_st)
+            v.describe(0u8, "Classic Bluetooth")
+            v.rect("status-split", ui.Box { w: .Fixed(1.0), h: .Fixed(13.0), style: split_st })
+            draw_phone_battery(mut v, status.battery, pal.fg)
+            if status.charging { draw_apps_glyph(mut v, "phone-charging", "bolt", 13.0, pal.accent) }
+            v.text("battery-label", phone_battery_label(status.battery), charge_st)
+            v.describe(0u8, "Windows CrossDevice battery")
+        }
+    }
+    let names: [str; 4] = ["Messages", "Calls", "Photos", "Send files"]
+    let glyphs: [str; 4] = ["message", "call", "photo", "paperplane"]
+    let hints: [str; 4] = [
+        "Open Phone Link for messages",
+        "Open Phone Link for calls",
+        "Open mobile files or Phone Link",
+        "Open mobile sharing or Phone Link",
+    ]
+    let targets: [PhoneTarget; 4] = [PhoneTarget.App, PhoneTarget.App, PhoneTarget.Photos, PhoneTarget.Share]
+    v.col("phone-actions-layer", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { left: 14.0, top: start, right: 14.0 } }) { mut v =>
+        for i in 0..names.len() {
+            v.row_at("phone-row", i, ui.Box { w: .Fill, h: .Fixed(36.0), gap: 18.0, align: .Center, pad: ui.Insets.xy(13.0, 0.0), style: row_st }) { mut v =>
+                draw_apps_glyph(mut v, "row-glyph", glyphs[i], 15.0, pal.fg)
+                v.text_box("row-label", names[i], .Fill, .Hug, label_st)
+                draw_apps_glyph(mut v, "row-chevron", "chevron.right", 11.0, pal.muted)
+            }
+            v.on_click(AppsFlyoutMsg.PhoneSystem(targets[i]))
+            v.describe(0u8, hints[i])
+        }
+    }
+    v.col("phone-note-layer", apps_layer(16.0, h - 109.0)) { mut v =>
+        v.text_box(
+            "phone-note",
+            "Recent activity is unavailable. Open Phone Link or refresh from the menu below.",
+            .Fixed(inner),
+            .Fixed(52.0),
+            note_st,
+        )
+    }
+}
+
+/// The launcher footer: account, folder buttons and Power, with a status and Retry or Undo
+/// when there is room. `status` empty and both flags false hide the pill. (`x`, `y`) is the
+/// footer's corner in the window, which anchors its menus.
+pub fn draw_apps_footer(
+    mut v: ui.View<AppsFlyoutMsg>,
+    pal: Palette,
+    ctx: FlyoutContext,
+    user: str,
+    avatar: Option<ui.ImageId>,
+    status: str,
+    retry: bool,
+    undo: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+) {
+    let need: f32 = if retry || undo { 90.0 } else if !status.is_empty() { 55.0 } else { 0.0 }
+    let buttons: u64 = 1u64
+    for i in 0..ctx.folders.len() {
+        if ctx.folders[i] { buttons += 1u64 }
+    }
+    let lay = apps_footer_layout(w, buttons, need)
+    let space = lay.start - lay.user_w - 24.0
+    let line_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.10)) })
+    let quiet_st = apps_quiet_style(mut v, pal, 5.0)
+    let disc_st = v.style(ui.Style { bg: .Some(pal.accent.with_alpha(0.15)), radius: 14.0, clip_children: true })
+    let initials_st = apps_centered_style(mut v, pal.accent, 13.0, ui.FACE_SEMIBOLD)
+    let user_st = apps_text_style(mut v, pal.fg, 13.0, ui.FACE_REGULAR)
+    let status_st = apps_text_style(mut v, pal.muted, 12.0, ui.FACE_REGULAR)
+    let pill_st = v.style(ui.Style { bg: .Some(flyout_surface(pal).with_alpha(0.55)), radius: 9.0 })
+    let tool_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        color: .Some(pal.fg),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let order: [u64; 9] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 0u64]
+    v.stack("bottom", ui.Box { w: .Fixed(w), h: .Fixed(52.0) }) { mut v =>
+        v.rect("bottom-line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+        v.col("account-layer", apps_layer(14.0, 6.0)) { mut v =>
+            v.row("account", ui.Box { w: .Fixed(lay.user_w), h: .Fixed(40.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: quiet_st }) { mut v =>
+                v.col("avatar", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: disc_st }) { mut v =>
+                    match avatar {
+                        .Some(img) => v.image("avatar-image", ui.Size { w: 28.0, h: 28.0 }, img)
+                        .None => v.text("avatar-initials", apps_initials(user), initials_st)
+                    }
+                    v.decorative()
+                }
+                if lay.user_w > 95.0 { v.text_box("account-name", user, .Fill, .Hug, user_st) }
+            }
+            v.on_click(AppsFlyoutMsg.OpenFlyout(.Account, x + 30.0, y + 18.0))
+            v.describe_click_label(user)
+        }
+        v.row("bottom-buttons", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: lay.start } }) { mut v =>
+            for k in 0..order.len() {
+                let i = order[k]
+                if !ctx.folders[i] { continue }
+                v.row_at("bottom-folder", i, ui.Box { w: .Fixed(lay.step), h: .Fixed(32.0) }) { mut v =>
+                    v.col("folder-button", ui.Box { w: .Fixed(lay.hit), h: .Fixed(32.0), align: .Center, justify: .Center, style: quiet_st }) { mut v =>
+                        draw_apps_glyph(mut v, "folder-glyph", apps_folder_symbol(i), 15.0, pal.fg)
+                    }
+                    v.on_click(AppsFlyoutMsg.OpenFolderButton(i))
+                    v.describe_click_label(FOLDER_NAMES[i])
+                }
+            }
+            v.col("power", ui.Box { w: .Fixed(lay.hit), h: .Fixed(32.0), align: .Center, justify: .Center, style: quiet_st }) { mut v =>
+                draw_apps_glyph(mut v, "power-glyph", "power", 15.0, pal.fg)
+            }
+            v.on_click(AppsFlyoutMsg.OpenFlyout(.Power, x + w - 180.0, y + 18.0))
+            v.describe_click_label("Power")
+        }
+        if need > 0.0 && space > 45.0 {
+            v.col("status-layer", apps_layer(18.0 + lay.user_w, 8.0)) { mut v =>
+                v.row("status-pill", ui.Box { w: .Fixed(space), h: .Fixed(36.0), gap: 4.0, align: .Center, justify: .Center, pad: ui.Insets.xy(6.0, 0.0), style: pill_st }) { mut v =>
+                    if space > (if retry || undo { 120.0 } else { 45.0 }) {
+                        v.text_box("status", status, .Fill, .Hug, status_st)
+                        v.describe_live_polite()
+                    }
+                    if retry {
+                        v.button_styled("retry", "Retry", tool_st, AppsFlyoutMsg.RetrySave)
+                    } else if undo {
+                        v.button_styled("undo", "Undo", tool_st, AppsFlyoutMsg.UndoLayout)
+                    }
+                }
+            }
+        }
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Right { .Send(AppsFlyoutMsg.OpenFlyout(.Folders, e.rect.x + e.x - 160.0, e.rect.y + 16.0)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+// --- Pure unit tests ---------------------------------------------------------
+
+priv fn apps_test_app(name: str, category: u64) -> core.App {
+    core.App {
+        source: core.Entry { name: name.clone() },
+        key: name.clone(),
+        folded: core.lower_unicode(name),
+        category: category,
+    }
+}
+
+priv fn apps_near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.01
+}
+
+test "jump letters fold Latin accents and keep digits and other scripts apart" {
+    assert apps_initial("Weather") == "W"
+    assert apps_initial("  zoom") == "Z"
+    assert apps_initial("Édition") == "E"
+    assert apps_initial("øresund") == "O"
+    assert apps_initial("Čeština") == "C"
+    assert apps_initial("ßeta") == "S"
+    assert apps_initial("7-Zip") == "#"
+    assert apps_initial("") == "#"
+    assert apps_initial("(beta)") == "#"
+    assert apps_initial("中文") == "…"
+    assert apps_initial("Ямб") == "…"
+}
+
+test "sections run # A-Z … and sort by folded name" {
+    let apps: Vec<core.App> = [
+        apps_test_app("beta", 0u64),
+        apps_test_app("中文", 0u64),
+        apps_test_app("Alpha", 0u64),
+        apps_test_app("7-Zip", 0u64),
+        apps_test_app("Banana", 0u64),
+        apps_test_app("Édition", 0u64),
+    ]
+    let s = apps_sections(apps.view_of())
+    assert s.len() == 5u64
+    assert s[0].letter == "#" && s[0].ids[0] == 3u64
+    assert s[1].letter == "A"
+    assert s[2].letter == "B" && s[2].ids.len() == 2u64
+    assert s[2].ids[0] == 4u64 && s[2].ids[1] == 0u64
+    assert s[3].letter == "E"
+    assert s[4].letter == "…"
+}
+
+test "the letter index lists … only when an app needs it" {
+    let apps: Vec<core.App> = [apps_test_app("Alpha", 0u64)]
+    let latin = apps_letter_index(apps.view_of())
+    assert latin.len() == 27u64
+    assert latin[0].0 == "#" && !latin[0].1
+    assert latin[1].0 == "A" && latin[1].1
+    apps.push(apps_test_app("中文", 0u64))
+    let mixed = apps_letter_index(apps.view_of())
+    assert mixed.len() == 28u64
+    assert mixed[27].0 == "…" && mixed[27].1
+}
+
+test "categories drop empty groups and split direct from preview" {
+    let apps: Vec<core.App> = [
+        apps_test_app("Word", 0u64),
+        apps_test_app("Chess", 3u64),
+        apps_test_app("Excel", 0u64),
+    ]
+    let g = apps_category_groups(apps.view_of())
+    assert g.len() == 2u64
+    assert g[0].name == "Productivity" && g[0].ids.len() == 2u64
+    assert g[1].name == "Games" && g[1].ids[0] == 1u64
+
+    let four: Vec<u64> = [0u64, 1u64, 2u64, 3u64]
+    let (d4, p4) = apps_category_slots(four.view_of())
+    assert d4.len() == 4u64 && p4.is_empty()
+    let nine: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64]
+    let (d9, p9) = apps_category_slots(nine.view_of())
+    assert d9.len() == 3u64 && p9.len() == 4u64
+    assert p9[0] == 3u64 && p9[3] == 6u64
+
+    assert apps_count_label(1u64) == "1 app"
+    assert apps_count_label(4u64) == "4 apps"
+}
+
+test "column counts never fall below two" {
+    assert apps_grid_columns(100.0) == 2u64
+    assert apps_grid_columns(576.0) == 6u64
+    assert apps_category_columns(100.0) == 2u64
+    assert apps_category_columns(492.0) == 3u64
+}
+
+test "the last letter can be jumped to the top of the viewport" {
+    let apps: Vec<core.App> = []
+    for i in 0..30u64 { apps.push(apps_test_app("App ${i}", 0u64)) }
+    apps.push(apps_test_app("Zoom", 0u64))
+    let p = AppsPanel.new()
+    p.sync(apps.view_of(), core.AppView.List, 600.0, 400.0)
+    assert p.letter_top("A") == .Some(0.0)
+    let z = p.letter_top("Z") ?? -1.0
+    assert z == APPS_HEADER_H + 30.0 * APPS_LIST_ROW_H
+    p.scroll_to(z)
+    assert apps_near(p.offset(), z)
+    assert apps_near(p.max_offset(), z)
+    assert p.letter_top("Q").is_none()
+}
+
+test "jumping to a letter scrolls there, and an empty letter keeps the index open" {
+    let apps: Vec<core.App> = []
+    for i in 0..30u64 { apps.push(apps_test_app("App ${i}", 0u64)) }
+    apps.push(apps_test_app("Zoom", 0u64))
+    let s = AppsFlyoutState.new()
+    let ctx = FlyoutContext {}
+    s.panel.sync(apps.view_of(), core.AppView.List, 600.0, 400.0)
+    let _ = s.apply(AppsFlyoutMsg.OpenJump("A"), apps.view_of(), ctx)
+    assert s.panel.jump.is_some()
+    let _ = s.apply(AppsFlyoutMsg.PickLetter("Q"), apps.view_of(), ctx)
+    assert s.panel.jump.is_some() && s.panel.offset() == 0.0
+    let _ = s.apply(AppsFlyoutMsg.PickLetter("Z"), apps.view_of(), ctx)
+    assert s.panel.jump.is_none()
+    assert apps_near(s.panel.offset(), APPS_HEADER_H + 30.0 * APPS_LIST_ROW_H)
+}
+
+test "menu rows, dividers and heights" {
+    let power = flyout_power_panel()
+    assert !flyout_divider(power, 0u64)
+    assert flyout_offset(power, 0u64) == 4.0
+    assert flyout_offset(power, 4u64) == 132.0
+    assert flyout_height(power, 700.0) == 136.0
+    assert flyout_height(power, 100.0) == 84.0
+
+    // Lock starts a new group at the end of Account.
+    let account = flyout_account_panel()
+    assert flyout_divider(account, 4u64)
+    assert flyout_offset(account, 4u64) == 4.0 + 4.0 * 32.0 + 9.0
+    assert flyout_height(account, 700.0) == 4.0 + 5.0 * 32.0 + 9.0 + 4.0
+
+    let sheet = flyout_folders_panel()
+    assert flyout_is_sheet(sheet) && !flyout_is_sheet(power)
+    assert flyout_offset(sheet, 0u64) == 42.0
+    assert flyout_height(sheet, 700.0) == 42.0 + 9.0 * 42.0 + 4.0
+}
+
+test "menu widths follow the title and the longest label" {
+    assert flyout_width(flyout_power_panel(), 800.0) == 182.0
+    assert flyout_width(flyout_account_panel(), 800.0) == 282.0
+    assert flyout_width(flyout_folders_panel(), 800.0) == 344.0
+    assert flyout_width(flyout_view_panel(core.AppView.Grid), 800.0) == 174.0
+    assert flyout_width(flyout_phone_panel(.None), 800.0) == 246.0
+    assert flyout_width(flyout_folders_panel(), 300.0) == 284.0
+    let long = FlyoutPanel { title: "x", choices: [flyout_choice("Move to Productivity and more", .Customize)] }
+    assert flyout_width(long, 800.0) == 370.0
+}
+
+test "menus stay in the window and submenus flip to the side with room" {
+    let account = flyout_account_panel()
+    let styles = flyout_styles_panel(core.TileStyle.Accent)
+    let low = flyout_root_rect(account, 30.0, 690.0, true, 800.0, 700.0)
+    assert low.x == 30.0 && low.y == 690.0 - low.h
+    let corner = flyout_root_rect(account, 790.0, 690.0, false, 800.0, 700.0)
+    assert corner.x == 800.0 - 282.0 - 8.0
+    assert corner.y == 700.0 - corner.h - 8.0
+
+    let right = flyout_sub_rect(low, account, 3u64, styles, 800.0, 700.0)
+    assert right.w == 278.0
+    assert right.x == low.x + low.w - 1.0
+    let left = flyout_sub_rect(corner, account, 3u64, styles, 800.0, 700.0)
+    assert left.x == corner.x - 278.0 + 1.0
+}
+
+test "the style submenu opens on hover and the accent palette runs its command" {
+    let apps: Vec<core.App> = []
+    let ctx = FlyoutContext {}
+    let s = AppsFlyoutState.new()
+    let _ = s.apply(AppsFlyoutMsg.OpenFlyout(.Account, 30.0, 600.0), apps.view_of(), ctx)
+    assert s.fly.root.is_some() && s.fly.above
+    let _ = s.apply(AppsFlyoutMsg.HoverChoice(.Root, 3u64), apps.view_of(), ctx)
+    assert s.fly.sub.is_some()
+    let _ = s.apply(AppsFlyoutMsg.HoverChoice(.Sub, 4u64), apps.view_of(), ctx)
+    assert s.fly.palette.is_some()
+    let e = s.apply(AppsFlyoutMsg.Choose(.Palette, 1u64), apps.view_of(), ctx)
+    assert e is .Run(.SetAccent(.Some(0x1d63b8u32)))
+    assert s.fly.root.is_none()
+}
+
+test "folder switches keep the sheet open and a disabled import does nothing" {
+    let apps: Vec<core.App> = []
+    let ctx = FlyoutContext { can_import: false }
+    let s = AppsFlyoutState.new()
+    let _ = s.apply(AppsFlyoutMsg.OpenFlyout(.Account, 30.0, 600.0), apps.view_of(), ctx)
+    assert s.apply(AppsFlyoutMsg.Choose(.Root, 2u64), apps.view_of(), ctx) is .Nothing
+    assert s.fly.root.is_some()
+    let _ = s.apply(AppsFlyoutMsg.Choose(.Root, 1u64), apps.view_of(), ctx)
+    assert s.fly.root is .Some(sheet) && flyout_is_sheet(sheet)
+    assert s.apply(AppsFlyoutMsg.Choose(.Root, 2u64), apps.view_of(), ctx) is .Run(.ToggleFolder(2u64))
+    assert s.fly.root.is_some()
+    let _ = s.apply(AppsFlyoutMsg.DismissFlyout, apps.view_of(), ctx)
+    assert s.fly.root.is_none()
+}
+
+test "a confirmation runs its command only when accepted" {
+    let apps: Vec<core.App> = []
+    let ctx = FlyoutContext {}
+    let s = AppsFlyoutState.new()
+    s.ask(FlyoutConfirm { title: "Restart?", cmd: .Power(.Restart) })
+    assert s.apply(AppsFlyoutMsg.ConfirmCancel, apps.view_of(), ctx) is .Nothing
+    assert s.confirm.is_none()
+    s.ask(FlyoutConfirm { title: "Restart?", cmd: .Power(.Restart) })
+    assert s.apply(AppsFlyoutMsg.ConfirmAccept, apps.view_of(), ctx) is .Run(.Power(.Restart))
+    assert s.confirm.is_none()
+}
+
+test "editor menus keep their commands and turn check prefixes into state" {
+    let menu = build_resize_menu("a-1", core.TileSize.Medium, 10.0, 20.0)
+    let p = flyout_from_menu(menu)
+    assert p.title == "Resize" && p.choices.len() == 4u64
+    assert p.choices[1].label == "Medium (2×2)"
+    assert p.choices[1].checked == .Some(true)
+    assert p.choices[0].checked == .Some(false)
+    assert p.choices[1].cmd == FlyoutCommand.Editor(EditorCmd.Resize("a-1", core.TileSize.Medium))
+}
+
+test "scrollbar hides without overflow and keeps a 28-point thumb" {
+    assert ScrollbarGeometry.new(400.0, -1.0, 0.0).height == 0.0
+    assert ScrollbarGeometry.new(400.0, 0.0, 0.0).height == 0.0
+    assert ScrollbarGeometry.new(400.0, 1.0, 0.0).height == 0.0
+    let (tx, tw) = scrollbar_bounds(false)
+    assert 2.0 * tx + tw == 14.0 && tw == 2.5
+    let (ex, ew) = scrollbar_bounds(true)
+    assert 2.0 * ex + ew == 14.0 && ew == 6.0
+    assert ScrollbarGeometry.new(400.0, 400.0, 0.0).height == 186.0
+    assert ScrollbarGeometry.new(400.0, 50000.0, 0.0).height == 28.0
+}
+
+test "scrollbar drags round-trip and stop at both ends" {
+    let g = ScrollbarGeometry.new(400.0, 5000.0, 0.0)
+    let offsets: [f32; 4] = [0.0, 150.0, 2000.0, 5000.0]
+    for i in 0..offsets.len() {
+        let at = ScrollbarGeometry.new(400.0, 5000.0, offsets[i])
+        assert apps_near(g.drag(at.top - g.top), offsets[i])
+    }
+    assert g.drag(-10.0) == 0.0
+    assert g.drag(400.0) == 5000.0
+}
+
+test "scrollbar arrows step and the track pages" {
+    let g = ScrollbarGeometry.new(400.0, 1000.0, 500.0)
+    assert g.jump(0.0) == .Some(420.0)
+    assert g.jump(399.0) == .Some(580.0)
+    assert g.jump(20.0) == .Some(160.0)
+    assert g.jump(380.0) == .Some(840.0)
+    assert g.jump(200.0).is_none()
+    assert ScrollbarGeometry.new(400.0, 1000.0, 25.0).jump(1.0) == .Some(0.0)
+    assert ScrollbarGeometry.new(400.0, 1000.0, 990.0).jump(398.0) == .Some(1000.0)
+}
+
+test "phone labels and footer layout" {
+    assert phone_bluetooth_label(.Some(true)) == "Connected"
+    assert phone_bluetooth_label(.Some(false)) == "Disconnected"
+    assert phone_bluetooth_label(.None) == "Unavailable"
+    assert phone_battery_label(.Some(82u8)) == "82%"
+    assert phone_battery_label(.None) == "—"
+    assert apps_initials("Ada Byron Lovelace") == "AB"
+    assert apps_initials("Élodie") == "É"
+
+    let lay = apps_footer_layout(748.0, 7u64, 0.0)
+    assert lay.step == 40.0 && lay.hit == 32.0
+    assert lay.start == 748.0 - 14.0 - 280.0
+    assert lay.user_w == 176.0
+    assert apps_footer_layout(400.0, 10u64, 0.0).step == 31.0
+}

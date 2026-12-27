@@ -1,0 +1,4153 @@
+namespace core
+
+// Pure taskbar model: port of `src/taskbar/model.rs`, `animation.rs`, `preview.rs`,
+// `right.rs` and `right/systray.rs`.
+// Instants are monotonic nanoseconds from `std.sys.Clock.now()`. Everything here is
+// free of Win32 calls: the shell executes the returned commands and slot lists.
+
+/// Appends after the last slot (Rust's `usize::MAX` drop index).
+pub const TASKBAR_END: u64 = 18446744073709551615
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn tb_imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn tb_imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+priv fn tb_iabs(a: i32) -> i32 { if a < 0 { 0 - a } else { a } }
+
+priv fn tb_ieq(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// Inserts at `i`, clamped to the end.
+priv fn tb_insert<T>(mut v: Vec<T>, i: u64, move x: T) {
+    let at = std.num.min(i, v.len())
+    v.push(move x)
+    let k = v.len() - 1
+    while k > at {
+        v.swap(k, k - 1)
+        k -= 1
+    }
+}
+
+priv fn tb_opt_text(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
+/// File name without its last extension.
+priv fn tb_stem(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' { from = i + 1 }
+    }
+    let name = path[from..path.len()].clone()
+    let dot = std.text.rfind(name, ".") catch { NotFound => return name }
+    name[0..dot].clone()
+}
+
+priv fn tb_is_exe(path: str) -> bool {
+    path.len() >= 4 && std.text.ascii_lower_str(path).ends_with(".exe")
+}
+
+/// Splits a catalog identity into its target and trimmed arguments.
+priv fn tb_identity(identity: str) -> (str, str) {
+    let at = identity.find("\n") catch { NotFound => return (identity.clone(), "") }
+    (identity[0..at].clone(), identity[at + 1..identity.len()].trim())
+}
+
+/// Seconds between two instants, saturating at zero.
+priv fn tb_secs(start: u64, now: u64) -> f32 {
+    if now <= start { return 0.0 }
+    let ns = now - start
+    let whole = ns / 1000000000
+    let rest = ns % 1000000000
+    let nanos: f32 = 1000000000.0
+    whole.to_f32() + rest.to_f32() / nanos
+}
+
+priv fn tb_elapsed(start: u64, now: u64) -> u64 {
+    if now > start { now - start } else { 0 }
+}
+
+priv fn tb_progress(now: u64, start: u64, ms: f32) -> f32 {
+    std.f32.min(tb_secs(start, now) * 1000.0 / ms, 1.0)
+}
+
+priv fn tb_cube(t: f32) -> f32 { t * t * t }
+
+priv fn tb_ease(t: f32) -> f32 { 1.0 - tb_cube(1.0 - t) }
+
+// ---------------------------------------------------------------------------
+// JSON helpers over the shared `SVal` tree
+// ---------------------------------------------------------------------------
+
+priv fn tb_json_str(v: SVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn tb_json_bool(v: SVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+priv fn tb_json_arr(v: SVal) -> Option<Vec<SVal>> {
+    match v {
+        .Arr(xs) => .Some(xs.clone())
+        _ => .None
+    }
+}
+
+priv fn tb_json_obj(v: SVal) -> Option<Vec<(str, SVal)>> {
+    match v {
+        .Obj(rows) => .Some(rows.clone())
+        _ => .None
+    }
+}
+
+priv fn tb_json_strings(v: SVal) -> Option<Vec<str>> {
+    let items = tb_json_arr(v)?
+    let out: Vec<str> = []
+    for item in items {
+        out.push(tb_json_str(item)?)
+    }
+    .Some(out)
+}
+
+priv fn tb_json_from_strings(items: Vec<str>) -> SVal {
+    let out: Vec<SVal> = []
+    for s in items { out.push(SVal.Str(s.clone())) }
+    SVal.Arr(out)
+}
+
+/// Removes and returns a field, so unknown fields stay behind for the board codec.
+priv fn tb_take_field(mut fields: SVal, key: str) -> Option<SVal> {
+    let found = fields.get(key)
+    if found.is_some() { fields = fields.without(key) }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Preference enums
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TaskbarMonitorMode {
+    AllMonitors
+    ActiveMonitorOnly
+}
+
+pub fn TaskbarMonitorMode.name(m: TaskbarMonitorMode) -> str {
+    match m {
+        .AllMonitors => "AllMonitors"
+        .ActiveMonitorOnly => "ActiveMonitorOnly"
+    }
+}
+
+pub fn TaskbarMonitorMode.parse(name: str) -> Option<TaskbarMonitorMode> {
+    if name == "AllMonitors" { return .Some(.AllMonitors) }
+    if name == "ActiveMonitorOnly" { return .Some(.ActiveMonitorOnly) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum NotificationBadgeColor {
+    Red
+    SystemAccent
+    Blue
+    Orange
+    Green
+    Purple
+    Neutral
+}
+
+pub fn notification_badge_colors() -> Vec<NotificationBadgeColor> {
+    [
+        NotificationBadgeColor.Red,
+        NotificationBadgeColor.SystemAccent,
+        NotificationBadgeColor.Blue,
+        NotificationBadgeColor.Orange,
+        NotificationBadgeColor.Green,
+        NotificationBadgeColor.Purple,
+        NotificationBadgeColor.Neutral,
+    ]
+}
+
+pub fn NotificationBadgeColor.name(c: NotificationBadgeColor) -> str {
+    match c {
+        .Red => "Red"
+        .SystemAccent => "SystemAccent"
+        .Blue => "Blue"
+        .Orange => "Orange"
+        .Green => "Green"
+        .Purple => "Purple"
+        .Neutral => "Neutral"
+    }
+}
+
+pub fn NotificationBadgeColor.parse(name: str) -> Option<NotificationBadgeColor> {
+    let all = notification_badge_colors()
+    for c in all {
+        if c.name() == name { return .Some(c) }
+    }
+    .None
+}
+
+pub fn NotificationBadgeColor.label(c: NotificationBadgeColor) -> str {
+    match c {
+        .Red => "Red (default)"
+        .SystemAccent => "System accent"
+        _ => c.name()
+    }
+}
+
+pub fn NotificationBadgeColor.rgb_hex(c: NotificationBadgeColor, dark: bool, system_accent: u32) -> u32 {
+    match c {
+        .Red => if dark { 0xd13438 } else { 0xc42b1c }
+        .SystemAccent => system_accent & 0xffffff
+        .Blue => if dark { 0x2563eb } else { 0x0067c0 }
+        .Orange => if dark { 0xc2410c } else { 0xb45309 }
+        .Green => if dark { 0x15803d } else { 0x0f7b0f }
+        .Purple => if dark { 0x7e22ce } else { 0x6d28d9 }
+        .Neutral => if dark { 0x5c5c5c } else { 0x4a4a4a }
+    }
+}
+
+priv fn tb_badge_channel(hex: u32, shift: u32) -> f32 {
+    let v = ((hex >> shift) & 0xff).to_f32() / 255.0
+    if v <= 0.03928 {
+        v / 12.92
+    } else {
+        std.f32.pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// True when #111111 ink has more WCAG 2.1 contrast on this badge than white.
+pub fn NotificationBadgeColor.use_dark_text(c: NotificationBadgeColor, dark: bool, system_accent: u32) -> bool {
+    let hex = c.rgb_hex(dark, system_accent)
+    let lum = tb_badge_channel(hex, 16) * 0.2126 + tb_badge_channel(hex, 8) * 0.7152 + tb_badge_channel(hex, 0) * 0.0722
+    let dark_ink_lum: f32 = 0.0056053917
+    let white: f32 = 1.05
+    let contrast_white = white / (lum + 0.05)
+    let contrast_dark = (lum + 0.05) / (dark_ink_lum + 0.05)
+    contrast_dark > contrast_white
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TaskbarModule {
+    Weather
+    Phone
+    AiUsage
+    NowPlaying
+    Apps
+    Overflow
+    Input
+    QuickStatus
+    Clock
+    Notifications
+}
+
+/// Every module, in default left-to-right order.
+pub fn taskbar_modules() -> Vec<TaskbarModule> {
+    [
+        TaskbarModule.Weather,
+        TaskbarModule.AiUsage,
+        TaskbarModule.NowPlaying,
+        TaskbarModule.Apps,
+        TaskbarModule.Overflow,
+        TaskbarModule.Input,
+        TaskbarModule.QuickStatus,
+        TaskbarModule.Clock,
+        TaskbarModule.Phone,
+        TaskbarModule.Notifications,
+    ]
+}
+
+pub fn TaskbarModule.name(m: TaskbarModule) -> str {
+    match m {
+        .Weather => "Weather"
+        .Phone => "Phone"
+        .AiUsage => "AiUsage"
+        .NowPlaying => "NowPlaying"
+        .Apps => "Apps"
+        .Overflow => "Overflow"
+        .Input => "Input"
+        .QuickStatus => "QuickStatus"
+        .Clock => "Clock"
+        .Notifications => "Notifications"
+    }
+}
+
+pub fn TaskbarModule.parse(name: str) -> Option<TaskbarModule> {
+    let all = taskbar_modules()
+    for m in all {
+        if m.name() == name { return .Some(m) }
+    }
+    .None
+}
+
+pub fn TaskbarModule.home(m: TaskbarModule) -> TaskbarSection {
+    match m {
+        .Weather | .AiUsage | .NowPlaying => .Left
+        .Apps => .Center
+        _ => .Right
+    }
+}
+
+pub fn TaskbarModule.is_widget(m: TaskbarModule) -> bool {
+    match m {
+        .Weather | .Phone | .AiUsage | .NowPlaying => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TaskbarSection {
+    Left
+    Center
+    Right
+}
+
+pub fn taskbar_sections() -> Vec<TaskbarSection> {
+    [TaskbarSection.Left, TaskbarSection.Center, TaskbarSection.Right]
+}
+
+pub fn TaskbarSection.key(s: TaskbarSection) -> str {
+    match s {
+        .Left => "left"
+        .Center => "center"
+        .Right => "right"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout slots
+// ---------------------------------------------------------------------------
+
+/// Each section holds pills; each pill holds modules in display order.
+@derive(Eq)
+pub struct TaskbarLayout {
+    pub left: Vec<Vec<TaskbarModule>> = []
+    pub center: Vec<Vec<TaskbarModule>> = []
+    pub right: Vec<Vec<TaskbarModule>> = []
+}
+
+@derive(Copy, Eq)
+pub struct ModulePosition {
+    pub section: TaskbarSection
+    pub pill: u64
+    pub slot: u64
+}
+
+@derive(Copy, Eq)
+pub enum PillGrouping {
+    Grouped
+    Separate
+    Custom
+}
+
+pub fn TaskbarLayout.default_layout() -> TaskbarLayout {
+    let layout = TaskbarLayout {}
+    let all = taskbar_modules()
+    for m in all {
+        layout.insert(m, m.home(), TASKBAR_END)
+    }
+    layout
+}
+
+/// Owned copy of one section's pills.
+pub fn TaskbarLayout.zone(l: TaskbarLayout, z: TaskbarSection) -> Vec<Vec<TaskbarModule>> {
+    match z {
+        .Left => l.left.clone()
+        .Center => l.center.clone()
+        .Right => l.right.clone()
+    }
+}
+
+pub fn TaskbarLayout.set_zone(mut l: TaskbarLayout, z: TaskbarSection, move pills: Vec<Vec<TaskbarModule>>) {
+    match z {
+        .Left => { l.left = pills }
+        .Center => { l.center = pills }
+        .Right => { l.right = pills }
+    }
+}
+
+pub fn TaskbarLayout.locate(l: TaskbarLayout, m: TaskbarModule) -> Option<ModulePosition> {
+    let sections = taskbar_sections()
+    for z in sections {
+        let pills = l.zone(z)
+        for p in 0..pills.len() {
+            for i in 0..pills[p].len() {
+                if pills[p][i] == m {
+                    return .Some(ModulePosition { section: z, pill: p, slot: i })
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn TaskbarLayout.contains(l: TaskbarLayout, m: TaskbarModule) -> bool {
+    l.locate(m).is_some()
+}
+
+priv fn tb_pill_len(l: TaskbarLayout, z: TaskbarSection, p: u64) -> u64 {
+    let pills = l.zone(z)
+    if p < pills.len() { pills[p].len() } else { 0 }
+}
+
+pub fn TaskbarLayout.hide(mut l: TaskbarLayout, m: TaskbarModule) {
+    let .Some(at) = l.locate(m) else { return }
+    let pills = l.zone(at.section)
+    let _ = pills[at.pill].try_remove(at.slot)
+    if pills[at.pill].is_empty() {
+        let _ = pills.try_remove(at.pill)
+    }
+    l.set_zone(at.section, move pills)
+}
+
+/// Drag targets refer to gaps before removal, including monitor-filtered slots.
+pub fn TaskbarLayout.insert_into_pill(mut l: TaskbarLayout, m: TaskbarModule, z: TaskbarSection, p: u64, i: u64) {
+    let pill = p
+    let slot = i
+    if l.locate(m) is .Some(at) && at.section == z {
+        if at.pill == pill {
+            let same = l.zone(z)
+            let _ = same[pill].try_remove(at.slot)
+            if at.slot < slot { slot -= 1 }
+            tb_insert(mut same[pill], slot, m)
+            l.set_zone(z, move same)
+            return
+        }
+        if at.pill < pill && tb_pill_len(l, z, at.pill) == 1 { pill -= 1 }
+    }
+    l.hide(m)
+    let pills = l.zone(z)
+    if pill < pills.len() {
+        tb_insert(mut pills[pill], slot, m)
+    } else {
+        pills.push([m])
+    }
+    l.set_zone(z, move pills)
+}
+
+pub fn TaskbarLayout.insert_new_pill(mut l: TaskbarLayout, m: TaskbarModule, z: TaskbarSection, p: u64) {
+    let pill = p
+    if l.locate(m) is .Some(at) && at.section == z {
+        if at.pill < pill && tb_pill_len(l, z, at.pill) == 1 { pill -= 1 }
+    }
+    l.hide(m)
+    let pills = l.zone(z)
+    let fresh: Vec<TaskbarModule> = [m]
+    tb_insert(mut pills, pill, move fresh)
+    l.set_zone(z, move pills)
+}
+
+pub fn TaskbarLayout.insert(mut l: TaskbarLayout, m: TaskbarModule, z: TaskbarSection, i: u64) {
+    let count = l.zone(z).len()
+    let pill: u64 = if i == TASKBAR_END && count > 0 { count - 1 } else { 0 }
+    l.insert_into_pill(m, z, pill, i)
+}
+
+pub fn TaskbarLayout.split_pill(mut l: TaskbarLayout, m: TaskbarModule) {
+    let .Some(at) = l.locate(m) else { return }
+    if tb_pill_len(l, at.section, at.pill) > 1 {
+        l.insert_new_pill(m, at.section, at.pill + 1)
+    }
+}
+
+priv fn tb_join_pills(mut l: TaskbarLayout, z: TaskbarSection, p: u64) {
+    let pills = l.zone(z)
+    if p + 1 >= pills.len() { return }
+    let next = pills[p + 1].clone()
+    let _ = pills.try_remove(p + 1)
+    for m in next { pills[p].push(m) }
+    l.set_zone(z, move pills)
+}
+
+pub fn TaskbarLayout.merge_with_prev(mut l: TaskbarLayout, m: TaskbarModule) {
+    let .Some(at) = l.locate(m) else { return }
+    if at.pill > 0 { tb_join_pills(mut l, at.section, at.pill - 1) }
+}
+
+pub fn TaskbarLayout.merge_with_next(mut l: TaskbarLayout, m: TaskbarModule) {
+    let .Some(at) = l.locate(m) else { return }
+    tb_join_pills(mut l, at.section, at.pill)
+}
+
+pub fn TaskbarLayout.set_grouped_preset(mut l: TaskbarLayout) {
+    let sections = taskbar_sections()
+    for z in sections {
+        let flat = tb_flat(l.zone(z))
+        let pills: Vec<Vec<TaskbarModule>> = []
+        if !flat.is_empty() { pills.push(flat) }
+        l.set_zone(z, move pills)
+    }
+}
+
+pub fn TaskbarLayout.set_separate_preset(mut l: TaskbarLayout) {
+    let sections = taskbar_sections()
+    for z in sections {
+        let pills = tb_singles(tb_flat(l.zone(z)))
+        l.set_zone(z, move pills)
+    }
+}
+
+priv fn tb_flat(pills: Vec<Vec<TaskbarModule>>) -> Vec<TaskbarModule> {
+    let out: Vec<TaskbarModule> = []
+    for pill in pills {
+        for m in pill { out.push(m) }
+    }
+    out
+}
+
+priv fn tb_singles(flat: Vec<TaskbarModule>) -> Vec<Vec<TaskbarModule>> {
+    let out: Vec<Vec<TaskbarModule>> = []
+    for m in flat { out.push([m]) }
+    out
+}
+
+pub fn TaskbarLayout.grouping_mode(l: TaskbarLayout) -> PillGrouping {
+    if l.left.len() <= 1 && l.center.len() <= 1 && l.right.len() <= 1 { return .Grouped }
+    let sections = taskbar_sections()
+    for z in sections {
+        let pills = l.zone(z)
+        for pill in pills {
+            if pill.len() != 1 { return .Custom }
+        }
+    }
+    .Separate
+}
+
+// ---------------------------------------------------------------------------
+// Visibility, input accessories, clock and size
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum ModuleVisibility {
+    AllMonitors
+    PrimaryOnly
+    Monitors(Vec<u64>)
+}
+
+@derive(Eq)
+pub struct ModuleRule {
+    pub module: TaskbarModule
+    pub mode: ModuleVisibility = ModuleVisibility.AllMonitors
+}
+
+@derive(Copy, Eq)
+pub enum InputAccessoryMode {
+    Auto
+    Always
+    Never
+}
+
+pub fn InputAccessoryMode.visible(m: InputAccessoryMode, signal: bool) -> bool {
+    match m {
+        .Auto => signal
+        .Always => true
+        .Never => false
+    }
+}
+
+pub fn InputAccessoryMode.name(m: InputAccessoryMode) -> str {
+    match m {
+        .Auto => "Auto"
+        .Always => "Always"
+        .Never => "Never"
+    }
+}
+
+pub fn InputAccessoryMode.parse(name: str) -> Option<InputAccessoryMode> {
+    if name == "Auto" { return .Some(.Auto) }
+    if name == "Always" { return .Some(.Always) }
+    if name == "Never" { return .Some(.Never) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct ClockPrefs {
+    pub show_seconds: bool = false
+    pub show_year: bool = true
+    pub show_date: bool = true
+    pub use_24h: bool = true
+}
+
+/// Local wall time as shown on the bar.
+@derive(Copy, Eq)
+pub struct BarClock {
+    pub hour: u16 = 0
+    pub minute: u16 = 0
+    pub day: u16 = 1
+    pub month: u16 = 1
+    pub year: u16 = 1
+}
+
+@derive(Eq)
+pub struct ClockLines {
+    pub time: str
+    pub date: Option<str> = .None
+}
+
+/// Seconds between repaints.
+pub fn ClockPrefs.interval(c: ClockPrefs, calendar: bool) -> u64 {
+    if calendar || c.show_seconds { 1 } else { 60 }
+}
+
+pub fn ClockPrefs.lines(c: ClockPrefs, now: BarClock, sec: u16) -> ClockLines {
+    let mm = pad2(now.minute)
+    let time = if c.use_24h {
+        "${pad2(now.hour)}:$mm"
+    } else {
+        let twelve = (now.hour + 11) % 12 + 1
+        "$twelve:$mm"
+    }
+    if c.show_seconds { time.push(":${pad2(sec)}") }
+    if !c.use_24h { time.push(if now.hour < 12 { " AM" } else { " PM" }) }
+    let date: Option<str> = .None
+    if c.show_date {
+        let day = "${pad2(now.day)}.${pad2(now.month)}."
+        if c.show_year { day.push("${now.year}") }
+        date = .Some(day)
+    }
+    ClockLines { time: time, date: date }
+}
+
+@derive(Copy, Eq)
+pub enum TaskbarSize {
+    Normal
+    Compact
+}
+
+pub fn TaskbarSize.name(s: TaskbarSize) -> str {
+    match s {
+        .Normal => "Normal"
+        .Compact => "Compact"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TaskbarMetrics {
+    pub strip_h: f32
+    pub pill_h: f32
+    pub pill_y: f32
+    pub pill_radius: f32
+    pub slot: f32
+    pub pitch: f32
+    pub slot_radius: f32
+    pub icon: f32
+    pub start_icon: f32
+    pub ind_active_w: f32
+    pub ind_idle_w: f32
+    pub ind_h: f32
+    pub stack_edge: f32
+}
+
+priv fn tb_blend(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Metrics between Normal (`t = 0`) and Compact (`t = 1`).
+pub fn TaskbarMetrics.at(t: f32) -> TaskbarMetrics {
+    TaskbarMetrics {
+        strip_h: tb_blend(54.0, 44.0, t),
+        pill_h: tb_blend(44.0, 36.0, t),
+        pill_y: 4.0,
+        pill_radius: 8.0,
+        slot: tb_blend(40.0, 32.0, t),
+        pitch: tb_blend(44.0, 35.0, t),
+        slot_radius: tb_blend(5.0, 4.0, t),
+        icon: tb_blend(24.0, 18.0, t),
+        start_icon: tb_blend(22.0, 18.0, t),
+        ind_active_w: tb_blend(16.0, 12.0, t),
+        ind_idle_w: tb_blend(6.0, 5.0, t),
+        ind_h: tb_blend(3.0, 2.5, t),
+        stack_edge: 2.5,
+    }
+}
+
+pub fn TaskbarSize.pick(s: TaskbarSize, normal: f32, compact: f32) -> f32 {
+    match s {
+        .Normal => normal
+        .Compact => compact
+    }
+}
+
+pub fn TaskbarSize.metrics(s: TaskbarSize) -> TaskbarMetrics {
+    TaskbarMetrics.at(s.pick(0.0, 1.0))
+}
+
+@derive(Copy, Eq)
+pub enum AiPillStyle {
+    Rings
+    ConcentricRings
+    CompactText
+}
+
+pub fn AiPillStyle.name(s: AiPillStyle) -> str {
+    match s {
+        .Rings => "Rings"
+        .ConcentricRings => "ConcentricRings"
+        .CompactText => "CompactText"
+    }
+}
+
+pub fn AiPillStyle.parse(name: str) -> Option<AiPillStyle> {
+    if name == "Rings" { return .Some(.Rings) }
+    if name == "ConcentricRings" { return .Some(.ConcentricRings) }
+    if name == "CompactText" { return .Some(.CompactText) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// TaskbarPrefs
+// ---------------------------------------------------------------------------
+
+/// The window a user picked for one AI provider's pill.
+@derive(Eq)
+pub struct AiSelection {
+    pub provider: str
+    pub window: str
+}
+
+@derive(Eq)
+pub struct TaskbarPrefs {
+    pub ai_pill_style: AiPillStyle = AiPillStyle.Rings
+    pub ai_usage_show_left: bool = false
+    /// Sorted by provider.
+    pub ai_usage_selected: Vec<AiSelection> = []
+    pub size: TaskbarSize = TaskbarSize.Normal
+    pub replace_shell: bool = true
+    pub quick_settings_native: bool = true
+    pub notifications_native: bool = true
+    pub notification_badge_color: NotificationBadgeColor = NotificationBadgeColor.Red
+    pub systray_native: bool = true
+    pub input_switcher_native: bool = false
+    pub tray_promoted: Vec<str> = []
+    pub tray_demoted: Vec<str> = []
+    pub taskbar_pins: Vec<str> = []
+    pub taskbar_monitor_mode: TaskbarMonitorMode = TaskbarMonitorMode.AllMonitors
+    pub layout: TaskbarLayout
+    /// Kept in `taskbar_modules()` order so equal settings compare equal.
+    pub module_visibility: Vec<ModuleRule> = []
+    pub clock: ClockPrefs
+    pub touch_keyboard: InputAccessoryMode = InputAccessoryMode.Auto
+    pub pen_ink: InputAccessoryMode = InputAccessoryMode.Auto
+}
+
+pub fn TaskbarPrefs.new() -> TaskbarPrefs {
+    TaskbarPrefs { layout: TaskbarLayout.default_layout(), clock: ClockPrefs {} }
+}
+
+pub fn TaskbarPrefs.selected_window(p: TaskbarPrefs, provider: str) -> Option<str> {
+    for row in p.ai_usage_selected {
+        if row.provider == provider { return .Some(row.window.clone()) }
+    }
+    .None
+}
+
+/// Selects a window; an empty name clears the provider's choice.
+pub fn TaskbarPrefs.select_window(mut p: TaskbarPrefs, provider: str, window: str) {
+    p.ai_usage_selected.retain { row => row.provider != provider }
+    if provider.is_empty() || window.is_empty() { return }
+    p.ai_usage_selected.push(AiSelection { provider: provider.clone(), window: window.clone() })
+    p.ai_usage_selected.sort_by { (a: AiSelection, b: AiSelection) -> Ordering => a.provider.cmp(b.provider) }
+}
+
+pub fn TaskbarPrefs.set_promoted(mut p: TaskbarPrefs, key: str, promoted: bool) {
+    p.tray_promoted.retain { k => k != key }
+    p.tray_demoted.retain { k => k != key }
+    if promoted {
+        p.tray_promoted.push(key.clone())
+    } else {
+        p.tray_demoted.push(key.clone())
+    }
+}
+
+pub fn TaskbarPrefs.set_visibility(mut p: TaskbarPrefs, module: TaskbarModule, move mode: ModuleVisibility) {
+    p.module_visibility.retain { r => r.module != module }
+    p.module_visibility.push(ModuleRule { module: module, mode: mode })
+    p.module_visibility.sort_by { (a: ModuleRule, b: ModuleRule) -> Ordering =>
+        tb_module_rank(a.module).cmp(tb_module_rank(b.module))
+    }
+}
+
+priv fn tb_module_rank(m: TaskbarModule) -> u64 {
+    let all = taskbar_modules()
+    for i in 0..all.len() {
+        if all[i] == m { return i }
+    }
+    all.len()
+}
+
+pub fn TaskbarPrefs.is_visible_on(p: TaskbarPrefs, module: TaskbarModule, monitor: BarMonitor) -> bool {
+    for r in p.module_visibility {
+        if r.module == module {
+            return match r.mode {
+                .AllMonitors => true
+                .PrimaryOnly => monitor.primary != 0
+                .Monitors(ids) => ids.contains(monitor.id)
+            }
+        }
+    }
+    true
+}
+
+pub fn TaskbarPrefs.reset_layout(mut p: TaskbarPrefs) {
+    p.layout = TaskbarLayout.default_layout()
+    p.module_visibility = []
+}
+
+/// Resets appearance and native toggles, keeping pins, tray overrides and the clock.
+pub fn TaskbarPrefs.reset_defaults(mut p: TaskbarPrefs) {
+    p.reset_layout()
+    p.size = .Normal
+    p.ai_pill_style = .Rings
+    p.ai_usage_show_left = false
+    p.ai_usage_selected = []
+    p.quick_settings_native = true
+    p.notifications_native = true
+    p.notification_badge_color = .Red
+    p.systray_native = true
+    p.input_switcher_native = false
+}
+
+pub fn TaskbarPrefs.toggle_widget(mut p: TaskbarPrefs, w: TaskbarModule) {
+    if p.layout.contains(w) {
+        p.layout.hide(w)
+    } else if p.layout.grouping_mode() == PillGrouping.Separate {
+        p.layout.insert_new_pill(w, w.home(), TASKBAR_END)
+    } else {
+        p.layout.insert(w, w.home(), TASKBAR_END)
+    }
+}
+
+/// `i + delta` when it stays inside `0..len`.
+priv fn tb_offset_index(i: u64, delta: i64, len: u64) -> Option<u64> {
+    let j = i.to_i64() + delta
+    if j < 0 || j >= len.to_i64() { return .None }
+    .Some(j.to_u64())
+}
+
+pub fn TaskbarPrefs.move_widget(mut p: TaskbarPrefs, w: TaskbarModule, delta: i64) {
+    let .Some(at) = p.layout.locate(w) else { return }
+    let pills = p.layout.zone(at.section)
+    if tb_offset_index(at.slot, delta, pills[at.pill].len()) is .Some(j) {
+        pills[at.pill].swap(at.slot, j)
+        p.layout.set_zone(at.section, move pills)
+        return
+    }
+    if tb_offset_index(at.pill, delta, pills.len()) is .Some(q) {
+        if pills[at.pill].len() == 1 {
+            pills.swap(at.pill, q)
+            p.layout.set_zone(at.section, move pills)
+        } else {
+            let slot: u64 = if delta < 0 { TASKBAR_END } else { 0 }
+            p.layout.insert_into_pill(w, at.section, q, slot)
+        }
+    }
+}
+
+/// Pins or unpins an application key.
+pub fn TaskbarPrefs.toggle(mut p: TaskbarPrefs, key: str) {
+    for i in 0..p.taskbar_pins.len() {
+        if tb_ieq(p.taskbar_pins[i], key) {
+            let _ = p.taskbar_pins.try_remove(i)
+            return
+        }
+    }
+    if pinnable_key(key) { p.taskbar_pins.push(key.clone()) }
+}
+
+/// Parses one pill, dropping modules an earlier pill already claimed.
+priv fn tb_read_pill(items: Vec<SVal>, mut seen: Vec<TaskbarModule>) -> Option<Vec<TaskbarModule>> {
+    let pill: Vec<TaskbarModule> = []
+    for item in items {
+        let name = tb_json_str(item)?
+        let m = TaskbarModule.parse(name)?
+        if !seen.contains(m) {
+            seen.push(m)
+            pill.push(m)
+        }
+    }
+    .Some(pill)
+}
+
+priv fn tb_read_zone(list: Vec<SVal>, separate: bool, mut seen: Vec<TaskbarModule>) -> Option<Vec<Vec<TaskbarModule>>> {
+    let out: Vec<Vec<TaskbarModule>> = []
+    let nested = !list.is_empty() && list[0] is .Arr(_)
+    if !nested && !separate {
+        let pill = tb_read_pill(list, mut seen)?
+        if !pill.is_empty() { out.push(pill) }
+        return .Some(out)
+    }
+    for item in list {
+        let items: Vec<SVal> = if nested { tb_json_arr(item)? } else { [item.clone()] }
+        let pill = tb_read_pill(items, mut seen)?
+        if !pill.is_empty() { out.push(pill) }
+    }
+    .Some(out)
+}
+
+/// Reads `key` as a bool, keeping `fallback` when it is absent.
+priv fn tb_read_flag(mut fields: SVal, key: str, fallback: bool) -> Option<bool> {
+    match tb_take_field(mut fields, key) {
+        .Some(v) => tb_json_bool(v)
+        .None => .Some(fallback)
+    }
+}
+
+priv fn tb_read_accessory(mut fields: SVal, key: str) -> Option<InputAccessoryMode> {
+    match tb_take_field(mut fields, key) {
+        .Some(v) => InputAccessoryMode.parse(tb_json_str(v)?)
+        .None => .Some(.Auto)
+    }
+}
+
+priv fn tb_read_strings(mut fields: SVal, key: str) -> Option<Vec<str>> {
+    match tb_take_field(mut fields, key) {
+        .Some(v) => tb_json_strings(v)
+        .None => .Some([])
+    }
+}
+
+priv fn tb_read_layout(mut fields: SVal, mut layout: TaskbarLayout) -> Option<()> {
+    let legacy = tb_take_field(mut fields, "taskbar_widgets")
+    let named = tb_take_field(mut fields, "taskbar_layout")
+    let plain = tb_take_field(mut fields, "layout")
+    let stored: Option<SVal> = if named.is_some() { named } else { plain }
+    if stored is .Some(v) {
+        let _ = tb_json_obj(v)?
+    }
+    let separate = tb_read_flag(mut fields, "left_pill_separate", false)?
+    let seen: Vec<TaskbarModule> = []
+    let missing: Vec<TaskbarSection> = []
+    let sections = taskbar_sections()
+    for z in sections {
+        let source: Option<SVal> = .None
+        if stored is .Some(v) {
+            source = v.get(z.key())
+        } else if z == TaskbarSection.Left {
+            source = legacy.clone()
+        }
+        if source is .Some(raw) {
+            let list = tb_json_arr(raw)?
+            let pills = tb_read_zone(list, separate, mut seen)?
+            layout.set_zone(z, move pills)
+        } else {
+            missing.push(z)
+        }
+    }
+    for z in missing {
+        let old = layout.zone(z)
+        let kept: Vec<Vec<TaskbarModule>> = []
+        for pill in old {
+            let row: Vec<TaskbarModule> = []
+            for m in pill {
+                if !seen.contains(m) { row.push(m) }
+            }
+            if !row.is_empty() { kept.push(row) }
+        }
+        if separate { kept = tb_singles(tb_flat(kept)) }
+        layout.set_zone(z, move kept)
+    }
+    .Some(())
+}
+
+priv fn tb_read_visibility(v: SVal) -> Option<ModuleVisibility> {
+    if tb_json_str(v) is .Some(name) {
+        if name == "AllMonitors" { return .Some(.AllMonitors) }
+        if name == "PrimaryOnly" { return .Some(.PrimaryOnly) }
+        return .None
+    }
+    let raw = v.get("Monitors")?
+    let list = tb_json_arr(raw)?
+    let ids: Vec<u64> = []
+    for item in list {
+        match item {
+            .Int(n) => {
+                if n < 0 { return .None }
+                ids.push(n.to_u64())
+            }
+            _ => return .None
+        }
+    }
+    .Some(.Monitors(ids))
+}
+
+/// Consumes the taskbar fields of a saved board. Missing fields inherit their default
+/// independently; a malformed field rejects the whole record.
+pub fn TaskbarPrefs.read(mut fields: SVal) -> Option<TaskbarPrefs> {
+    let prefs = TaskbarPrefs.new()
+    if tb_take_field(mut fields, "ai_pill_style") is .Some(v) {
+        prefs.ai_pill_style = AiPillStyle.parse(tb_json_str(v)?)?
+    }
+    if tb_take_field(mut fields, "ai_usage_selected") is .Some(v) {
+        let rows = tb_json_obj(v)?
+        for row in rows {
+            let window = tb_json_str(row.1)?
+            if !row.0.is_empty() && !window.is_empty() {
+                prefs.select_window(row.0, window)
+            }
+        }
+    }
+    if tb_take_field(mut fields, "taskbar_size") is .Some(v) {
+        let name = tb_json_str(v)?
+        if name == "Normal" {
+            prefs.size = .Normal
+        } else if name == "Compact" {
+            prefs.size = .Compact
+        } else {
+            return .None
+        }
+    }
+    if tb_take_field(mut fields, "notification_badge_color") is .Some(v) {
+        prefs.notification_badge_color = NotificationBadgeColor.parse(tb_json_str(v)?)?
+    }
+    if tb_take_field(mut fields, "taskbar_pins") is .Some(v) {
+        let keys = tb_json_strings(v)?
+        for key in keys {
+            if !pinnable_key(key) { return .None }
+            if !prefs.taskbar_pins.contains(key) { prefs.taskbar_pins.push(key.clone()) }
+        }
+    }
+    if tb_take_field(mut fields, "taskbar_monitor_mode") is .Some(v) {
+        prefs.taskbar_monitor_mode = TaskbarMonitorMode.parse(tb_json_str(v)?)?
+    }
+    let _ = tb_read_layout(mut fields, mut prefs.layout)?
+    if tb_take_field(mut fields, "module_visibility") is .Some(v) {
+        let rows = tb_json_obj(v)?
+        for row in rows {
+            let mode = tb_read_visibility(row.1)?
+            let module = TaskbarModule.parse(row.0)?
+            prefs.set_visibility(module, move mode)
+        }
+    }
+    if tb_take_field(mut fields, "clock") is .Some(v) {
+        let _ = tb_json_obj(v)?
+        let clock = v.clone()
+        prefs.clock.show_year = tb_read_flag(mut clock, "show_year", true)?
+        prefs.clock.show_date = tb_read_flag(mut clock, "show_date", true)?
+        prefs.clock.show_seconds = tb_read_flag(mut clock, "show_seconds", false)?
+        prefs.clock.use_24h = tb_read_flag(mut clock, "use_24h", true)?
+    }
+    prefs.touch_keyboard = tb_read_accessory(mut fields, "touch_keyboard")?
+    prefs.pen_ink = tb_read_accessory(mut fields, "pen_ink")?
+    prefs.ai_usage_show_left = tb_read_flag(mut fields, "ai_usage_show_left", false)?
+    prefs.replace_shell = tb_read_flag(mut fields, "replace_shell", true)?
+    prefs.quick_settings_native = tb_read_flag(mut fields, "quick_settings_native", true)?
+    prefs.notifications_native = tb_read_flag(mut fields, "notifications_native", true)?
+    prefs.systray_native = tb_read_flag(mut fields, "systray_native", true)?
+    prefs.input_switcher_native = tb_read_flag(mut fields, "input_switcher_native", false)?
+    prefs.tray_promoted = tb_read_strings(mut fields, "tray_promoted")?
+    prefs.tray_demoted = tb_read_strings(mut fields, "tray_demoted")?
+    .Some(prefs)
+}
+
+/// Writes the taskbar fields into `v`, leaving every other field untouched.
+pub fn TaskbarPrefs.write(p: TaskbarPrefs, mut v: SVal) {
+    v = v.set("ai_pill_style", SVal.Str(p.ai_pill_style.name()))
+    v = v.set("ai_usage_show_left", SVal.Bool(p.ai_usage_show_left))
+    if !p.ai_usage_selected.is_empty() {
+        let rows: Vec<(str, SVal)> = []
+        for s in p.ai_usage_selected {
+            rows.push((s.provider.clone(), SVal.Str(s.window.clone())))
+        }
+        v = v.set("ai_usage_selected", SVal.Obj(rows))
+    }
+    v = v.set("taskbar_size", SVal.Str(p.size.name()))
+    v = v.set("replace_shell", SVal.Bool(p.replace_shell))
+    v = v.set("quick_settings_native", SVal.Bool(p.quick_settings_native))
+    v = v.set("notifications_native", SVal.Bool(p.notifications_native))
+    v = v.set("notification_badge_color", SVal.Str(p.notification_badge_color.name()))
+    v = v.set("systray_native", SVal.Bool(p.systray_native))
+    v = v.set("input_switcher_native", SVal.Bool(p.input_switcher_native))
+    v = v.set("tray_promoted", tb_json_from_strings(p.tray_promoted))
+    v = v.set("tray_demoted", tb_json_from_strings(p.tray_demoted))
+    v = v.set("left_pill_separate", SVal.Bool(p.layout.grouping_mode() == PillGrouping.Separate))
+    v = v.set("taskbar_pins", tb_json_from_strings(p.taskbar_pins))
+    v = v.set("taskbar_monitor_mode", SVal.Str(p.taskbar_monitor_mode.name()))
+    let empty: Vec<(str, SVal)> = []
+    let zones = v.get("layout") ?? SVal.Obj(empty)
+    let sections = taskbar_sections()
+    for z in sections {
+        let pills = p.layout.zone(z)
+        let rows: Vec<SVal> = []
+        for pill in pills {
+            let names: Vec<SVal> = []
+            for m in pill { names.push(SVal.Str(m.name())) }
+            rows.push(SVal.Arr(names))
+        }
+        zones = zones.set(z.key(), SVal.Arr(rows))
+    }
+    v = v.set("layout", zones)
+    let widgets: Vec<SVal> = []
+    let left = tb_flat(p.layout.left)
+    for m in left {
+        if m.is_widget() { widgets.push(SVal.Str(m.name())) }
+    }
+    v = v.set("taskbar_widgets", SVal.Arr(widgets))
+    let modes: Vec<(str, SVal)> = []
+    for r in p.module_visibility {
+        let mode: SVal = match r.mode {
+            .AllMonitors => SVal.Str("AllMonitors")
+            .PrimaryOnly => SVal.Str("PrimaryOnly")
+            .Monitors(ids) => {
+                let list: Vec<SVal> = []
+                for id in ids { list.push(SVal.Int(id.to_i64())) }
+                SVal.Obj([("Monitors", SVal.Arr(list))])
+            }
+        }
+        modes.push((r.module.name(), mode))
+    }
+    v = v.set("module_visibility", SVal.Obj(modes))
+    v = v.set("clock", SVal.Obj([
+        ("show_seconds", SVal.Bool(p.clock.show_seconds)),
+        ("show_year", SVal.Bool(p.clock.show_year)),
+        ("show_date", SVal.Bool(p.clock.show_date)),
+        ("use_24h", SVal.Bool(p.clock.use_24h)),
+    ]))
+    v = v.set("touch_keyboard", SVal.Str(p.touch_keyboard.name()))
+    v = v.set("pen_ink", SVal.Str(p.pen_ink.name()))
+}
+
+// ---------------------------------------------------------------------------
+// Pinnable identities
+// ---------------------------------------------------------------------------
+
+/// An absolute drive path to an `.exe` with no arguments or traversal.
+pub fn local_exe(p: str) -> bool {
+    if p.len() < 7 { return false }
+    if !std.text.is_ascii_alpha(p.byte(0)) || p.byte(1) != ':' || p.byte(2) != '\\' { return false }
+    if !tb_is_exe(p) { return false }
+    for i in 3..p.len() {
+        let b = p.byte(i)
+        if b == ':' || b == '"' || b == 0 || b == '/' { return false }
+    }
+    let parts = p.split("\\")
+    for part in parts {
+        if part == ".." { return false }
+    }
+    true
+}
+
+/// A packaged `Family!App` identity.
+pub fn shell_aumid(p: str) -> bool {
+    if p.is_empty() || p.len() > 260 || p.starts_with("window:") || p.contains("..") { return false }
+    let bang = p.find("!") catch { NotFound => return false }
+    if bang == 0 || bang + 1 == p.len() { return false }
+    for ch in p.chars() {
+        let c = ch.to_u64()
+        if c <= 0x20 || (c >= 0x7f && c <= 0xa0) { return false }
+        if c == 0x1680 || (c >= 0x2000 && c <= 0x200a) { return false }
+        if c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 { return false }
+        if c == 0x22 || c == 0x2f || c == 0x5c { return false }
+    }
+    true
+}
+
+pub fn pinnable_key(key: str) -> bool {
+    is_catalog_key(key) || local_exe(key) || shell_aumid(key)
+}
+
+// ---------------------------------------------------------------------------
+// Windows and groups
+// ---------------------------------------------------------------------------
+
+/// A live top-level window. `icon_id` names a texture the shell owns (0 = none), so
+/// grouping never copies pixels.
+pub struct TaskWindow {
+    pub hwnd: u64 = 0
+    pub pid: u32 = 0
+    pub title: str = ""
+    pub exe_path: str = ""
+    pub aumid: Option<str> = .None
+    pub monitor_id: u64 = 0
+    pub is_foreground: bool = false
+    pub is_minimized: bool = false
+    pub is_maximized: bool = false
+    pub is_flashing: bool = false
+    pub frame: BarRect = BarRect {}
+    pub icon_id: u64 = 0
+}
+
+/// One taskbar slot: a pin, its windows, or both. `app` indexes the catalog.
+pub struct TaskGroup {
+    pub key: str = ""
+    pub app: Option<u64> = .None
+    pub windows: Vec<TaskWindow> = []
+    pub pinned: bool = false
+}
+
+/// Where a group's icon comes from, in priority order.
+@derive(Eq)
+pub enum TaskIcon {
+    Missing
+    App(u64)
+    Window(u64)
+    Pin(str)
+}
+
+pub fn TaskGroup.name(g: TaskGroup, apps: [App], pin_names: Map<str, str>) -> str {
+    if g.app is .Some(i) && i < apps.len() { return apps[i].source.name.clone() }
+    if pin_names.get_view(ascii_lower_str(g.key)) is .Some(name) { return name.to_owned() }
+    let path = if g.windows.is_empty() || shell_aumid(g.key) { g.key.clone() } else { g.windows[0].exe_path.clone() }
+    if path.is_empty() || path.starts_with("window:") { return "Application" }
+    if shell_aumid(path) {
+        let bang = path.find("!") catch { NotFound => return path }
+        let app = path[bang + 1..path.len()].clone()
+        let colon = app.find(":") catch { NotFound => return app }
+        return app[0..colon].clone()
+    }
+    tb_stem(path)
+}
+
+/// `pin_icons` lists keys that have a resolved shell icon.
+pub fn TaskGroup.icon(g: TaskGroup, apps: [App], pin_icons: Vec<str>) -> TaskIcon {
+    if g.app is .Some(i) && i < apps.len() {
+        if apps[i].icon.is_some() { return .App(i) }
+    }
+    for w in g.windows {
+        if w.icon_id != 0 { return .Window(w.icon_id) }
+    }
+    if pin_icons.contains(g.key) { return .Pin(g.key.clone()) }
+    for key in pin_icons {
+        if tb_ieq(key, g.key) { return .Pin(key.clone()) }
+    }
+    .Missing
+}
+
+priv fn tb_generic_host(target: str) -> bool {
+    let host = ascii_lower_str(tb_stem(target))
+    let hosts: [str; 9] = ["explorer", "cmd", "powershell", "pwsh", "mmc", "rundll32", "mshta", "wscript", "cscript"]
+    for name in hosts {
+        if host == name { return true }
+    }
+    false
+}
+
+/// How well a catalog app owns a window; 0 rejects the pair.
+priv fn tb_match_score(a: App, exe: str, win_aumid: str) -> u64 {
+    let parts = tb_identity(a.source.identity)
+    let target = parts.0.clone()
+    let bare: u64 = if parts.1.is_empty() { 1 } else { 0 }
+    let app_aumid = tb_opt_text(a.aumid)
+    if !win_aumid.is_empty() {
+        if !app_aumid.is_empty() && tb_ieq(app_aumid, win_aumid) { return 8 }
+        if tb_ieq(target, win_aumid) { return 8 }
+        // Never collapse a window with its own AppUserModelID (a second Edge profile
+        // or a PWA) onto a shortcut stamped with a different one.
+        if !app_aumid.is_empty() { return 0 }
+    }
+    if tb_generic_host(target) && bare == 0 { return 0 }
+    if exe.is_empty() { return 0 }
+    if tb_ieq(target, exe) { return 4 + bare }
+    if tb_is_exe(target) && tb_ieq(tb_stem(target), tb_stem(exe)) { return 2 + bare }
+    0
+}
+
+/// Best owner of a window; the first app wins a tie.
+priv fn tb_match_app(apps: [App], w: TaskWindow, prefs: TaskbarPrefs) -> Option<u64> {
+    let win_aumid = tb_opt_text(w.aumid)
+    let best: u64 = 0
+    let found: Option<u64> = .None
+    for i in 0..apps.len() {
+        let score = tb_match_score(apps[i], w.exe_path, win_aumid)
+        if score == 0 { continue }
+        if prefs.taskbar_pins.contains(apps[i].key) { score += 1 }
+        if score > best {
+            best = score
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn tb_window_key(w: TaskWindow, prefs: TaskbarPrefs) -> str {
+    let aumid = tb_opt_text(w.aumid)
+    let wanted = if aumid.is_empty() { w.exe_path.clone() } else { aumid }
+    if wanted.is_empty() { return "window:${w.pid}" }
+    for pin in prefs.taskbar_pins {
+        if tb_ieq(pin, wanted) { return pin.clone() }
+    }
+    wanted
+}
+
+priv fn tb_same_group(g: TaskGroup, key: str, has_app: bool, w: TaskWindow) -> bool {
+    let aumid = tb_opt_text(w.aumid)
+    if !aumid.is_empty() {
+        for old in g.windows {
+            let other = tb_opt_text(old.aumid)
+            if !other.is_empty() && !tb_ieq(other, aumid) { return false }
+        }
+    }
+    if tb_ieq(g.key, key) { return true }
+    if has_app || g.app.is_some() || g.windows.is_empty() { return false }
+    let first = tb_opt_text(g.windows[0].aumid)
+    if !aumid.is_empty() { return !first.is_empty() && tb_ieq(first, aumid) }
+    first.is_empty() && !w.exe_path.is_empty() && tb_ieq(tb_stem(w.exe_path), tb_stem(g.windows[0].exe_path))
+}
+
+priv fn tb_order_rank(order: Vec<str>, key: str) -> u64 {
+    for i in 0..order.len() {
+        if order[i] == key { return i }
+    }
+    TASKBAR_END
+}
+
+/// Pins first in pin order, then unpinned groups in drag order. `monitor` 0 means every
+/// screen; pins stay on each bar even when their windows are elsewhere.
+pub fn task_groups(apps: [App], windows: [TaskWindow], prefs: TaskbarPrefs, order: Vec<str>, monitor: u64) -> Vec<TaskGroup> {
+    let list: Vec<TaskGroup> = []
+    for key in prefs.taskbar_pins {
+        let owner: Option<u64> = .None
+        for i in 0..apps.len() {
+            if apps[i].key == key {
+                owner = .Some(i)
+                break
+            }
+        }
+        list.push(TaskGroup { key: key.clone(), app: owner, pinned: true })
+    }
+    let local_only = monitor != 0 && prefs.taskbar_monitor_mode == TaskbarMonitorMode.ActiveMonitorOnly
+    for w in windows {
+        if local_only && w.monitor_id != monitor { continue }
+        let app = tb_match_app(apps, w, prefs)
+        let key = if app is .Some(i) { apps[i].key.clone() } else { tb_window_key(w, prefs) }
+        let slot = list.len()
+        for i in 0..list.len() {
+            if tb_same_group(list[i], key, app.is_some(), w) {
+                slot = i
+                break
+            }
+        }
+        if slot < list.len() {
+            list[slot].windows.push(w.clone())
+        } else {
+            list.push(TaskGroup { key: key, app: app, windows: [w.clone()] })
+        }
+    }
+    list.sort_by { (a: TaskGroup, b: TaskGroup) -> Ordering =>
+        if a.pinned || b.pinned {
+            let left: u64 = if a.pinned { 0 } else { 1 }
+            let right: u64 = if b.pinned { 0 } else { 1 }
+            left.cmp(right)
+        } else {
+            tb_order_rank(order, a.key).cmp(tb_order_rank(order, b.key))
+        }
+    }
+    list
+}
+
+/// Applies a drag. Dropping a pinnable window inside the pinned run pins it.
+pub fn reorder_task_groups(mut p: TaskbarPrefs, mut order: Vec<str>, move slots: Vec<TaskGroup>, from: u64, to: u64) {
+    if from == to || from >= slots.len() || to >= slots.len() { return }
+    let .Some(item) = slots.try_remove(from) else { return }
+    if to < p.taskbar_pins.len() && !item.pinned && (pinnable_key(item.key) || item.app.is_some()) {
+        item.pinned = true
+    }
+    tb_insert(mut slots, to, move item)
+    let pins: Vec<str> = []
+    let keys: Vec<str> = []
+    for g in slots {
+        if g.pinned { pins.push(g.key.clone()) }
+        keys.push(g.key.clone())
+    }
+    p.taskbar_pins = pins
+    order = keys
+}
+
+// ---------------------------------------------------------------------------
+// Physical geometry
+// ---------------------------------------------------------------------------
+
+/// Physical pixels, matching Win32 `RECT`.
+@repr(C) @derive(Copy, Eq)
+pub struct BarRect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn BarRect.width(r: BarRect) -> i32 { r.right - r.x }
+pub fn BarRect.height(r: BarRect) -> i32 { r.bottom - r.y }
+
+pub fn BarRect.contains(r: BarRect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.right && y >= r.y && y < r.bottom
+}
+
+pub fn BarRect.intersect(a: BarRect, b: BarRect) -> BarRect {
+    let x = tb_imax(a.x, b.x)
+    let y = tb_imax(a.y, b.y)
+    let right = tb_imin(a.right, b.right)
+    let bottom = tb_imin(a.bottom, b.bottom)
+    if right > x && bottom > y {
+        BarRect { x: x, y: y, right: right, bottom: bottom }
+    } else {
+        BarRect {}
+    }
+}
+
+pub fn BarRect.area(r: BarRect) -> i64 {
+    tb_imax(r.width(), 0).to_i64() * tb_imax(r.height(), 0).to_i64()
+}
+
+@derive(Copy, Eq)
+pub struct BarMonitor {
+    pub id: u64 = 0
+    pub bounds: BarRect = BarRect {}
+    pub work: BarRect = BarRect {}
+    pub dpi: u32 = 0
+    pub primary: u32 = 0
+}
+
+pub fn BarMonitor.px(m: BarMonitor, dip: f32) -> i32 {
+    (dip * m.dpi.to_f32() / 96.0).round().to_i32()
+}
+
+/// The bar's strip along the physical bottom edge.
+pub fn BarMonitor.strip(m: BarMonitor, strip_h: f32) -> BarRect {
+    BarRect { y: m.bounds.bottom - m.px(strip_h), ..m.bounds }
+}
+
+/// Flyout bounds centered on `center` above the bar, clamped to the work area.
+pub fn BarMonitor.above(m: BarMonitor, bar: BarRect, center: i32, w: f32, h: f32) -> BarRect {
+    tb_above_with_gap(m, bar, center, w, h, 4.0, 12.0)
+}
+
+pub fn BarMonitor.start_bounds(m: BarMonitor, bar: BarRect, w: f32, h: f32) -> BarRect {
+    tb_above_with_gap(m, bar, bar.x + bar.width() / 2, w, h, 8.0, 0.0)
+}
+
+@derive(Copy, Eq)
+pub struct StartCards {
+    pub start: BarRect
+    pub phone: Option<BarRect> = .None
+}
+
+/// Start and its Phone companion as two cards; the companion drops out when too narrow.
+pub fn BarMonitor.start_cards(m: BarMonitor, bar: BarRect, w: f32, h: f32, phone: bool) -> StartCards {
+    let r = m.start_bounds(bar, w - FRAME_MARGIN, h - FRAME_MARGIN)
+    let needed = m.px(window_client_width(MIN_MEDIUM, true) - FRAME_MARGIN)
+    if !phone || r.width() < needed { return StartCards { start: r } }
+    let card = BarRect { x: r.right - m.px(PHONE_PANEL_W), ..r }
+    let start = BarRect { right: card.x - m.px(PHONE_GAP), ..r }
+    StartCards { start: start, phone: .Some(card) }
+}
+
+priv fn tb_above_with_gap(m: BarMonitor, bar: BarRect, center: i32, w: f32, h: f32, gap: f32, margin: f32) -> BarRect {
+    let bottom = bar.y - m.px(gap)
+    let left = m.work.x + m.px(margin)
+    let right = m.work.right - m.px(margin)
+    let width = tb_imax(tb_imin(m.px(w), right - left), 1)
+    let height = tb_imax(tb_imin(m.px(h), bottom - m.work.y), 1)
+    let x = tb_imin(tb_imax(center - width / 2, left), tb_imax(right - width, left))
+    BarRect { x: x, y: bottom - height, right: x + width, bottom: bottom }
+}
+
+// ---------------------------------------------------------------------------
+// Drag state and Start resizing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct ModuleDrag {
+    pub monitor: u64
+    pub module: TaskbarModule
+    pub section: TaskbarSection
+    pub pill: u64
+    pub slot: Option<u64> = .None
+    pub drag_x: f32 = 0.0
+    pub offset: f32 = 0.0
+}
+
+pub struct TaskDrag {
+    pub monitor: u64
+    pub key: str
+    pub from: u64
+    pub target: u64
+    pub dx: f32
+}
+
+pub fn TaskDrag.new(monitor: u64, key: str, from: u64, dx: f32, pitch: f32, count: u64) -> TaskDrag {
+    let last: u64 = if count > 0 { count - 1 } else { 0 }
+    let base = from.to_f32() * pitch
+    let x = std.f32.clamp(base + dx, 0.0, last.to_f32() * pitch)
+    TaskDrag { monitor: monitor, key: key.clone(), from: from, target: (x / pitch).round().to_u64(), dx: x - base }
+}
+
+pub fn TaskDrag.x(d: TaskDrag, pitch: f32) -> f32 { d.from.to_f32() * pitch + d.dx }
+
+@derive(Copy, Eq)
+pub enum StartResizeEdge {
+    Top
+    Left
+    Right
+    TopLeft
+    TopRight
+}
+
+@derive(Copy, Eq)
+pub struct StartDimensions {
+    pub columns: u16
+    pub height: f32
+}
+
+/// Snaps a Start drag to whole medium columns and a clamped height. A centered menu
+/// grows on both sides, so the width follows twice the pointer travel.
+pub fn snap_start_resize(edge: StartResizeEdge, start_cols: u16, start_height: f32, dx: f32, dy: f32, show_phone: bool, max_w: f32, max_h: f32) -> StartDimensions {
+    let limit = std.f32.max(max_h, MIN_HEIGHT).floor()
+    let vertical = edge is .Top | .TopLeft | .TopRight
+    let wanted = if vertical { start_height - dy } else { start_height }
+    let height = std.f32.clamp(wanted, MIN_HEIGHT, limit).round()
+    if edge is .Top { return StartDimensions { columns: start_cols, height: height } }
+    let outward = if edge is .Left | .TopLeft { 0.0 - dx } else { dx }
+    let phone = show_phone && max_w.round() >= window_client_width(MIN_MEDIUM, true)
+    let fit = ((max_w - window_client_width(0, phone)) / (2.0 * STEP)).floor().to_i32()
+    let max_cols = tb_imax(fit, MIN_MEDIUM.to_i32()).to_u16()
+    let snapped = nearest_medium(window_client_width(start_cols, phone) + 2.0 * outward, phone)
+    StartDimensions { columns: std.num.clamp(snapped, MIN_MEDIUM, max_cols), height: height }
+}
+
+// ---------------------------------------------------------------------------
+// Start menu slide
+// ---------------------------------------------------------------------------
+
+/// Offsets are physical pixels until the shell converts them to DIPs.
+@derive(Copy, Eq)
+pub enum StartAnim {
+    Closed
+    Opening { started: u64, waiting: bool, monitor: u64, target: BarRect, initial: f32 }
+    Open(u64)
+    Closing { started: u64, monitor: u64, from: BarRect, initial: f32 }
+}
+
+/// Card bounds, downward offset and opacity for one frame.
+@derive(Copy, Eq)
+pub struct StartFrame {
+    pub rect: BarRect = BarRect {}
+    pub offset: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+pub fn StartAnim.monitor(a: StartAnim) -> Option<u64> {
+    match a {
+        .Closed => .None
+        .Opening { monitor, .. } => .Some(monitor)
+        .Open(monitor) => .Some(monitor)
+        .Closing { monitor, .. } => .Some(monitor)
+    }
+}
+
+pub fn StartAnim.moving(a: StartAnim) -> bool {
+    match a {
+        .Opening { .. } | .Closing { .. } => true
+        _ => false
+    }
+}
+
+/// True while Start is staged off screen until its cards have presented.
+pub fn StartAnim.waiting(a: StartAnim) -> bool {
+    match a {
+        .Opening { waiting, .. } => waiting
+        _ => false
+    }
+}
+
+pub fn StartAnim.open(mut a: StartAnim, now: u64, monitor: u64, target: BarRect, animate: bool) {
+    let initial = target.height().to_f32()
+    let cur = a
+    let reversing = match cur {
+        .Closing { .. } => true
+        _ => false
+    }
+    if reversing && cur.monitor() == .Some(monitor) { initial = a.step(now).offset }
+    if animate {
+        a = StartAnim.Opening { started: now, waiting: false, monitor: monitor, target: target, initial: initial }
+    } else {
+        a = StartAnim.Open(monitor)
+    }
+}
+
+pub fn StartAnim.stage_open(mut a: StartAnim, screen_bottom: i32) {
+    let cur = a
+    match cur {
+        .Opening { started, waiting, monitor, target, initial } => {
+            // Keep a pixel on the chosen monitor so the compositor can present.
+            let y = tb_imax(screen_bottom - 1 - target.y, 0).to_f32()
+            a = StartAnim.Opening { started: started, waiting: true, monitor: monitor, target: target, initial: y }
+        }
+        _ => {}
+    }
+}
+
+/// Returns true while the slide must keep waiting. Only probe card presentation when
+/// `waiting()` is true. A missing companion never strands Start for more than 500 ms.
+pub fn StartAnim.wait_for_cards(mut a: StartAnim, now: u64, ready: bool) -> bool {
+    let cur = a
+    match cur {
+        .Opening { started, waiting, monitor, target, initial } => {
+            if !waiting { return false }
+            if tb_elapsed(started, now) < 500000000 && !ready { return true }
+            a = StartAnim.Opening { started: now, waiting: false, monitor: monitor, target: target, initial: initial }
+        }
+        _ => {}
+    }
+    false
+}
+
+pub fn StartAnim.close(mut a: StartAnim, now: u64, monitor: u64, from: BarRect, animate: bool) {
+    if a.waiting() {
+        a = StartAnim.Closed
+        return
+    }
+    let y = a.step(now).offset
+    if animate && a != StartAnim.Closed {
+        a = StartAnim.Closing { started: now, monitor: monitor, from: from, initial: y }
+    } else {
+        a = StartAnim.Closed
+    }
+}
+
+/// Quintic ease-out over 220 ms to open, cubic ease-in over 150 ms to close.
+pub fn StartAnim.step(mut a: StartAnim, now: u64) -> StartFrame {
+    let cur = a
+    match cur {
+        .Closed => StartFrame {}
+        .Open(_) => StartFrame {}
+        .Opening { started, waiting, monitor, target, initial } => {
+            if waiting { return StartFrame { rect: target, offset: initial } }
+            let t = std.f32.min(tb_secs(started, now) / 0.220, 1.0)
+            if t >= 1.0 { a = StartAnim.Open(monitor) }
+            let rest = 1.0 - t
+            StartFrame { rect: target, offset: initial * (tb_cube(rest) * rest * rest) }
+        }
+        .Closing { started, monitor, from, initial } => {
+            let t = std.f32.min(tb_secs(started, now) / 0.150, 1.0)
+            if t >= 1.0 { a = StartAnim.Closed }
+            StartFrame { rect: from, offset: initial + (from.height().to_f32() - initial) * tb_cube(t) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bar motion
+// ---------------------------------------------------------------------------
+
+/// One eased scalar.
+@derive(Copy, Eq)
+pub struct MotionTrack {
+    priv start: Option<u64> = .None
+    priv from: f32 = 0.0
+    priv to: f32 = 0.0
+    pub value: f32 = 0.0
+}
+
+pub fn MotionTrack.fixed(value: f32) -> MotionTrack {
+    MotionTrack { value: value, from: value, to: value }
+}
+
+/// Moves toward `target`; returns true while still in motion.
+pub fn MotionTrack.step(mut t: MotionTrack, now: u64, target: f32, ms: f32, animate: bool) -> bool {
+    if !animate {
+        t = MotionTrack.fixed(target)
+        return false
+    }
+    if t.to != target {
+        t.from = t.value
+        t.to = target
+        t.start = .Some(now)
+    }
+    let .Some(at) = t.start.clone() else { return false }
+    let p = tb_progress(now, at, ms)
+    if p >= 1.0 {
+        t = MotionTrack.fixed(target)
+        return false
+    }
+    t.value = t.from + (target - t.from) * tb_ease(p)
+    true
+}
+
+@derive(Copy, Eq)
+pub struct MotionSpan {
+    pub x: MotionTrack = MotionTrack {}
+    pub width: MotionTrack = MotionTrack {}
+}
+
+pub fn MotionSpan.update(mut s: MotionSpan, now: u64, x: f32, w: f32, animate: bool) -> bool {
+    let a = s.x.step(now, x, 200.0, animate)
+    let b = s.width.step(now, w, 200.0, animate)
+    a || b
+}
+
+/// Animated state of one app slot, kept while it fades out.
+pub struct AppMotion {
+    pub key: str = ""
+    priv settling: bool = false
+    pub x: MotionTrack = MotionTrack {}
+    pub presence: MotionTrack = MotionTrack {}
+    pub indicator: MotionTrack = MotionTrack {}
+    pub active: MotionTrack = MotionTrack {}
+    pub stack: MotionTrack = MotionTrack {}
+    pub icon: TaskIcon = TaskIcon.Missing
+    priv pinned: bool = false
+    pub closing: bool = false
+}
+
+/// Hands a dropped slot back to the layout from its pointer position.
+pub fn AppMotion.release(mut a: AppMotion, x: f32) {
+    a.x = MotionTrack.fixed(x)
+    a.settling = true
+}
+
+pub fn AppMotion.glide(mut a: AppMotion, now: u64, x: f32, animate: bool) -> bool {
+    let ms: f32 = if a.settling { 160.0 } else { 190.0 }
+    let moving = a.x.step(now, x, ms, animate)
+    if !moving { a.settling = false }
+    moving
+}
+
+pub fn AppMotion.width(a: AppMotion, pitch: f32) -> f32 { a.presence.value * pitch }
+
+@derive(Copy, Eq)
+pub struct SongLocation {
+    pub section: u64
+    pub x: f32
+    pub width: f32
+}
+
+pub struct BarMotion {
+    pub initialized: bool = false
+    pub zones: [MotionSpan; 3] = [MotionSpan {}, MotionSpan {}, MotionSpan {}]
+    pub widgets: Map<TaskbarModule, MotionSpan> = Map.new()
+    pub apps: Vec<AppMotion> = []
+    pub music: MotionTrack = MotionTrack {}
+    pub song_location: Option<SongLocation> = .None
+}
+
+pub fn BarMotion.app_index(b: BarMotion, key: str) -> Option<u64> {
+    for i in 0..b.apps.len() {
+        if b.apps[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Steps every slot toward `list`. Removed, unpinned slots stay as fading ghosts.
+pub fn BarMotion.reconcile(mut b: BarMotion, now: u64, list: Vec<TaskGroup>, m: TaskbarMetrics, animate: bool, icon: TaskGroup -> TaskIcon) -> bool {
+    let live = animate && b.initialized
+    let moving = false
+    for i in 0..list.len() {
+        let x = i.to_f32() * m.pitch
+        let found = b.app_index(list[i].key)
+        let at = b.apps.len()
+        if found is .Some(ix) {
+            at = ix
+        } else {
+            let shown: f32 = if list[i].pinned { 1.0 } else { 0.0 }
+            b.apps.push(AppMotion { key: list[i].key.clone(), x: MotionTrack.fixed(x), presence: MotionTrack.fixed(shown) })
+        }
+        b.apps[at].closing = false
+        b.apps[at].pinned = list[i].pinned
+        b.apps[at].icon = icon(list[i])
+        let active = false
+        for w in list[i].windows {
+            if w.is_foreground && !w.is_minimized { active = true }
+        }
+        let count = list[i].windows.len()
+        let bar: f32 = if active { m.ind_active_w } else if count == 0 { 0.0 } else { m.ind_idle_w }
+        let on: f32 = if active { 1.0 } else { 0.0 }
+        let many: f32 = if count > 1 { 1.0 } else { 0.0 }
+        if b.apps[at].glide(now, x, live) { moving = true }
+        if b.apps[at].presence.step(now, 1.0, 220.0, live) { moving = true }
+        if b.apps[at].indicator.step(now, bar, 180.0, live) { moving = true }
+        if b.apps[at].active.step(now, on, 180.0, live) { moving = true }
+        if b.apps[at].stack.step(now, many, 180.0, live) { moving = true }
+    }
+    let k: u64 = 0
+    while k < b.apps.len() {
+        let present = false
+        for g in list {
+            if g.key == b.apps[k].key { present = true }
+        }
+        if present {
+            k += 1
+            continue
+        }
+        b.apps[k].closing = true
+        let keep = !b.apps[k].pinned && b.apps[k].presence.value > 0.0
+        if keep { keep = b.apps[k].presence.step(now, 0.0, 200.0, live) }
+        if keep {
+            moving = true
+            k += 1
+        } else {
+            let _ = b.apps.try_remove(k)
+        }
+    }
+    moving
+}
+
+/// Indexes of slots that are fading out.
+pub fn BarMotion.ghosts(b: BarMotion) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.apps.len() {
+        if b.apps[i].closing { out.push(i) }
+    }
+    out
+}
+
+/// Scale and vertical offset of a pressed icon.
+@derive(Copy, Eq)
+pub struct BounceFrame {
+    pub scale: f32 = 1.0
+    pub dy: f32 = 0.0
+}
+
+/// Downward offset and opacity of an opening flyout.
+@derive(Copy, Eq)
+pub struct EntranceFrame {
+    pub dy: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+priv struct BarPress {
+    monitor: u64
+    key: str
+    at: u64
+    cold: bool
+    start: bool
+}
+
+priv fn tb_press_ms(start: bool) -> f32 { if start { 160.0 } else { 240.0 } }
+
+priv fn tb_smooth(v: f32) -> f32 { v * v * (3.0 - 2.0 * v) }
+
+priv fn tb_press_frame(p: BarPress, now: u64) -> BounceFrame {
+    let t = tb_progress(now, p.at, tb_press_ms(p.start))
+    if t >= 1.0 { return BounceFrame {} }
+    let scale: f32 = if p.start {
+        1.0 - 0.12 * tb_smooth(1.0 - (2.0 * t - 1.0).abs())
+    } else if t < 0.25 {
+        1.0 - 0.16 * tb_smooth(t * 4.0)
+    } else if t < 0.625 {
+        0.84 + 0.21 * tb_smooth((t - 0.25) / 0.375)
+    } else {
+        1.05 - 0.05 * tb_smooth((t - 0.625) / 0.375)
+    }
+    let dy: f32 = if p.cold { 0.0 - 5.0 * std.f32.sin(std.f32.PI * t) } else { 0.0 }
+    BounceFrame { scale: scale, dy: dy }
+}
+
+@derive(Copy)
+priv struct FlyoutEntry {
+    at: u64
+    preview: bool
+}
+
+pub struct TaskbarMotion {
+    pub bars: Map<u64, BarMotion> = Map.new()
+    pub moving: bool = false
+    priv size: Option<MotionTrack> = .None
+    priv presses: Vec<BarPress> = []
+    priv now: u64 = 0
+    priv flyout: Option<FlyoutEntry> = .None
+    priv badge: Option<u64> = .None
+    priv count: Option<u64> = .None
+    priv bell: Option<MotionTrack> = .None
+}
+
+pub fn TaskbarMotion.active(m: TaskbarMotion) -> bool {
+    m.moving || !m.presses.is_empty() || m.flyout.is_some() || m.badge.is_some()
+}
+
+pub fn TaskbarMotion.metrics(m: TaskbarMotion, size: TaskbarSize) -> TaskbarMetrics {
+    let t = if m.size is .Some(track) { track.value } else { size.pick(0.0, 1.0) }
+    TaskbarMetrics.at(t)
+}
+
+/// Starts a bounce. An empty key is the Start button; `cold` adds the launch hop.
+pub fn TaskbarMotion.press(mut m: TaskbarMotion, monitor: u64, key: str, cold: bool, now: u64) {
+    m.presses.retain { p => !(p.monitor == monitor && p.key == key) }
+    m.presses.push(BarPress { monitor: monitor, key: key.clone(), at: now, cold: cold, start: key.is_empty() })
+    m.now = now
+}
+
+pub fn TaskbarMotion.bounce(m: TaskbarMotion, monitor: u64, key: str) -> BounceFrame {
+    for p in m.presses {
+        if p.monitor == monitor && p.key == key { return tb_press_frame(p, m.now) }
+    }
+    BounceFrame {}
+}
+
+pub fn TaskbarMotion.dismiss(mut m: TaskbarMotion) { m.flyout = .None }
+
+pub fn TaskbarMotion.open(mut m: TaskbarMotion, kind: TaskbarSurface, now: u64, animate: bool) {
+    m.now = now
+    if animate {
+        m.flyout = .Some(FlyoutEntry { at: now, preview: kind == TaskbarSurface.Preview })
+    } else {
+        m.flyout = .None
+    }
+}
+
+pub fn TaskbarMotion.entrance(m: TaskbarMotion) -> EntranceFrame {
+    let .Some(f) = m.flyout.clone() else { return EntranceFrame {} }
+    let ms: f32 = if f.preview { 130.0 } else { 160.0 }
+    let travel: f32 = if f.preview { 8.0 } else { 12.0 }
+    let alpha = tb_ease(tb_progress(m.now, f.at, ms))
+    EntranceFrame { dy: (1.0 - alpha) * travel, alpha: alpha }
+}
+
+pub fn TaskbarMotion.badge_scale(m: TaskbarMotion) -> f32 {
+    let .Some(at) = m.badge.clone() else { return 1.0 }
+    let t = tb_progress(m.now, at, 180.0)
+    if t < 0.55 {
+        0.6 + 0.55 * tb_ease(t / 0.55)
+    } else {
+        1.15 - 0.15 * tb_ease((t - 0.55) / 0.45)
+    }
+}
+
+pub fn TaskbarMotion.bell_x(m: TaskbarMotion, empty: bool) -> f32 {
+    if m.bell is .Some(track) { track.value } else { tb_bell_target(empty) }
+}
+
+priv fn tb_bell_target(empty: bool) -> f32 { if empty { 302.0 } else { 216.0 } }
+
+/// Steps bar-wide animations. `notices` counts listed notices, `badge` the bell badge.
+pub fn TaskbarMotion.advance(mut m: TaskbarMotion, now: u64, animate: bool, size: TaskbarSize, notices: u64, badge: u64) {
+    m.now = now
+    m.moving = false
+    let compact = size.pick(0.0, 1.0)
+    let scale = m.size ?? MotionTrack.fixed(compact)
+    if scale.step(now, compact, 200.0, animate) { m.moving = true }
+    m.size = .Some(scale)
+    let x = tb_bell_target(notices == 0)
+    let bell = m.bell ?? MotionTrack.fixed(x)
+    if bell.step(now, x, 180.0, animate) { m.moving = true }
+    m.bell = .Some(bell)
+    if m.count is .Some(n) && badge > n { m.badge = .Some(now) }
+    m.count = .Some(badge)
+    let settled = false
+    if m.badge is .Some(at) { settled = tb_progress(now, at, 180.0) >= 1.0 }
+    if !animate || badge == 0 || settled { m.badge = .None }
+    m.presses.retain { p => animate && tb_progress(now, p.at, tb_press_ms(p.start)) < 1.0 }
+    if !animate || m.entrance().alpha >= 1.0 { m.flyout = .None }
+}
+
+// ---------------------------------------------------------------------------
+// Hover preview geometry
+// ---------------------------------------------------------------------------
+
+pub const PREVIEW_CARD_WIDTH: f32 = 216.0
+pub const PREVIEW_PAD: f32 = 8.0
+pub const PREVIEW_CARDS_HEIGHT: f32 = 164.0
+/// 300 ms, in nanoseconds.
+pub const PEEK_DELAY_NS: u64 = 300000000
+
+@derive(Copy, Eq)
+pub struct PreviewSlot {
+    pub index: u64
+    pub left: f32
+    pub thumb: BarRect
+}
+
+pub struct PreviewLayout {
+    pub cards: Vec<PreviewSlot> = []
+    pub clip: BarRect = BarRect {}
+    pub offset: f32 = 0.0
+    pub max: f32 = 0.0
+    pub radius: i32 = 0
+}
+
+pub struct SnapGroup {
+    pub monitor_bounds: BarRect
+    pub work: BarRect
+    pub windows: Vec<TaskWindow> = []
+}
+
+pub enum PreviewCard {
+    Window(TaskWindow)
+    Group(SnapGroup)
+}
+
+priv fn tb_dpi_scale(dpi: u32) -> f32 {
+    if dpi == 0 { return 1.0 / 96.0 }
+    dpi.to_f32() / 96.0
+}
+
+priv fn tb_scaled(dip: f32, scale: f32) -> i32 { (dip * scale).round().to_i32() }
+
+/// Rounds both edges in popup coordinates, including partially visible cards. The host
+/// clips after fitting, so scrolling never stretches a thumbnail.
+pub fn preview_slot_rects(width: f32, dpi: u32, count: u64, scroll: f32) -> PreviewLayout {
+    let scale = tb_dpi_scale(dpi)
+    let viewport = std.f32.max(width - 2.0 * PREVIEW_PAD, 0.0)
+    let max = std.f32.max(count.to_f32() * PREVIEW_CARD_WIDTH - viewport, 0.0)
+    let offset = std.f32.clamp(scroll, 0.0, max)
+    let clip = BarRect {
+        x: tb_scaled(PREVIEW_PAD, scale),
+        y: tb_scaled(36.0, scale),
+        right: tb_scaled(width - PREVIEW_PAD, scale),
+        bottom: tb_scaled(156.0, scale),
+    }
+    let first = (offset / PREVIEW_CARD_WIDTH).floor().to_u64()
+    let end = std.num.min(((offset + viewport) / PREVIEW_CARD_WIDTH).ceil().to_u64(), count)
+    let cards: Vec<PreviewSlot> = []
+    let index = first
+    while index < end {
+        let left = index.to_f32() * PREVIEW_CARD_WIDTH - offset
+        let thumb = BarRect {
+            x: tb_scaled(left + 2.0 * PREVIEW_PAD, scale),
+            right: tb_scaled(left + PREVIEW_CARD_WIDTH, scale),
+            ..clip
+        }
+        cards.push(PreviewSlot { index: index, left: left, thumb: thumb })
+        index += 1
+    }
+    PreviewLayout { cards: cards, clip: clip, offset: offset, max: max, radius: tb_scaled(6.0, scale) }
+}
+
+pub fn hovered_preview_card(bounds: BarRect, dpi: u32, count: u64, scroll: f32, x: i32, y: i32) -> Option<u64> {
+    if count == 0 || !bounds.contains(x, y) { return .None }
+    let scale = tb_dpi_scale(dpi)
+    let layout = preview_slot_rects(bounds.width().to_f32() / scale, dpi, count, scroll)
+    let lx = x - bounds.x
+    let ly = y - bounds.y
+    if ly < 0 || ly >= tb_scaled(PREVIEW_CARDS_HEIGHT, scale) { return .None }
+    if lx < layout.clip.x || lx >= layout.clip.right { return .None }
+    let pad = tb_scaled(PREVIEW_PAD, scale)
+    let card_w = tb_scaled(PREVIEW_CARD_WIDTH, scale)
+    for card in layout.cards {
+        let left = pad + tb_scaled(card.left, scale)
+        if lx >= left && lx < left + card_w { return .Some(card.index) }
+    }
+    .None
+}
+
+priv fn tb_overlap_ratio(a: BarRect, b: BarRect) -> f32 {
+    let smaller = std.num.min(a.area(), b.area())
+    if smaller <= 0 { return 0.0 }
+    a.intersect(b).area().to_f32() / smaller.to_f32()
+}
+
+priv fn tb_snap_tolerance(dpi: u32, dip: f32) -> i32 {
+    let safe: u32 = if dpi < 96 { 96 } else { dpi }
+    (dip * safe.to_f32() / 96.0).round().to_i32()
+}
+
+/// A tile fills part of the work area and touches at least two of its edges.
+priv fn tb_is_snapped(w: TaskWindow, m: BarMonitor) -> bool {
+    if w.monitor_id != m.id || w.is_maximized { return false }
+    let work_area = m.work.area()
+    let area = w.frame.area()
+    if work_area <= 0 || area <= 0 { return false }
+    if w.frame.intersect(m.work).area().to_f32() / area.to_f32() < 0.90 { return false }
+    if w.frame.width().to_f32() < m.work.width().to_f32() * 0.18 { return false }
+    if w.frame.height().to_f32() < m.work.height().to_f32() * 0.30 { return false }
+    if area.to_f32() >= work_area.to_f32() * 0.92 { return false }
+    let tol = tb_snap_tolerance(m.dpi, 20.0)
+    let edges: u64 = 0
+    if tb_iabs(w.frame.x - m.work.x) <= tol { edges += 1 }
+    if tb_iabs(w.frame.right - m.work.right) <= tol { edges += 1 }
+    if tb_iabs(w.frame.y - m.work.y) <= tol { edges += 1 }
+    if tb_iabs(w.frame.bottom - m.work.bottom) <= tol { edges += 1 }
+    edges >= 2
+}
+
+priv fn tb_tiles_adjacent(a: BarRect, b: BarRect, tol: i32) -> bool {
+    let v_overlap = tb_imax(tb_imin(a.bottom, b.bottom) - tb_imax(a.y, b.y), 0).to_f32()
+    let h_overlap = tb_imax(tb_imin(a.right, b.right) - tb_imax(a.x, b.x), 0).to_f32()
+    let min_h = tb_imax(tb_imin(a.height(), b.height()), 1).to_f32()
+    let min_w = tb_imax(tb_imin(a.width(), b.width()), 1).to_f32()
+    let near_x = tb_iabs(a.right - b.x) <= tol || tb_iabs(b.right - a.x) <= tol
+    let near_y = tb_iabs(a.bottom - b.y) <= tol || tb_iabs(b.bottom - a.y) <= tol
+    (near_x && v_overlap >= min_h * 0.4) || (near_y && h_overlap >= min_w * 0.4)
+}
+
+@derive(Copy)
+priv struct SnapCandidate {
+    index: u64
+    mismatch: u64
+    distance: u64
+}
+
+priv fn tb_same_window(a: TaskWindow, b: TaskWindow) -> bool { a.hwnd == b.hwnd && a.pid == b.pid }
+
+/// Snapped neighbours of `seed`, closest in Z order first, capped at four tiles.
+priv fn tb_snap_members(seed: TaskWindow, windows: [TaskWindow], m: BarMonitor) -> Vec<TaskWindow> {
+    let seed_z: u64 = 0
+    for i in 0..windows.len() {
+        if tb_same_window(windows[i], seed) {
+            seed_z = i
+            break
+        }
+    }
+    let candidates: Vec<SnapCandidate> = []
+    for i in 0..windows.len() {
+        if tb_same_window(windows[i], seed) || !tb_is_snapped(windows[i], m) { continue }
+        let mismatch: u64 = if windows[i].is_minimized != seed.is_minimized { 1 } else { 0 }
+        let distance = if i > seed_z { i - seed_z } else { seed_z - i }
+        candidates.push(SnapCandidate { index: i, mismatch: mismatch, distance: distance })
+    }
+    candidates.sort_by { (a: SnapCandidate, b: SnapCandidate) -> Ordering =>
+        if a.mismatch != b.mismatch { a.mismatch.cmp(b.mismatch) } else { a.distance.cmp(b.distance) }
+    }
+    let members: Vec<TaskWindow> = [seed.clone()]
+    for c in candidates {
+        if members.len() >= 4 { break }
+        let overlaps = false
+        for e in members {
+            if tb_overlap_ratio(e.frame, windows[c.index].frame) > 0.06 { overlaps = true }
+        }
+        if !overlaps { members.push(windows[c.index].clone()) }
+    }
+    members
+}
+
+priv fn tb_snap_complete(members: Vec<TaskWindow>, m: BarMonitor) -> bool {
+    if members.len() < 2 { return false }
+    let covered: i64 = 0
+    for w in members { covered += w.frame.intersect(m.work).area() }
+    if covered.to_f32() < m.work.area().to_f32() * 0.85 { return false }
+    let tol = tb_snap_tolerance(m.dpi, 24.0)
+    for i in 0..members.len() {
+        let touches = false
+        for j in 0..members.len() {
+            if i != j && tb_tiles_adjacent(members[i].frame, members[j].frame, tol) { touches = true }
+        }
+        if !touches { return false }
+    }
+    true
+}
+
+/// Snap layouts that include a window of `group`, each listed once.
+pub fn snap_groups_for(group: TaskGroup, windows: [TaskWindow], monitors: [BarMonitor]) -> Vec<SnapGroup> {
+    let out: Vec<SnapGroup> = []
+    let seen: Vec<Vec<u64>> = []
+    for seed in group.windows {
+        let screen: Option<BarMonitor> = .None
+        for m in monitors {
+            if m.id == seed.monitor_id && m.work.width() > 0 && m.work.height() > 0 {
+                screen = .Some(m)
+                break
+            }
+        }
+        let .Some(m) = screen else { continue }
+        if !tb_is_snapped(seed, m) { continue }
+        let members = tb_snap_members(seed, windows, m)
+        if !tb_snap_complete(members, m) { continue }
+        let key: Vec<u64> = []
+        for w in members { key.push(w.hwnd) }
+        key.sort()
+        if seen.contains(key) { continue }
+        seen.push(key)
+        members.sort_by { (a: TaskWindow, b: TaskWindow) -> Ordering =>
+            if a.frame.x / 32 != b.frame.x / 32 {
+                (a.frame.x / 32).cmp(b.frame.x / 32)
+            } else if a.frame.y / 32 != b.frame.y / 32 {
+                (a.frame.y / 32).cmp(b.frame.y / 32)
+            } else {
+                a.hwnd.cmp(b.hwnd)
+            }
+        }
+        let whole = m.bounds.width() > 0 && m.bounds.height() > 0
+        let bounds = if whole { m.bounds } else { m.work }
+        out.push(SnapGroup { monitor_bounds: bounds, work: m.work, windows: members })
+    }
+    out
+}
+
+/// One card per window, then one per snap layout.
+pub fn preview_cards(group: TaskGroup, windows: [TaskWindow], monitors: [BarMonitor]) -> Vec<PreviewCard> {
+    let cards: Vec<PreviewCard> = []
+    for w in group.windows { cards.push(PreviewCard.Window(w.clone())) }
+    let snaps = snap_groups_for(group, windows, monitors)
+    for sg in snaps { cards.push(PreviewCard.Group(sg.clone())) }
+    cards
+}
+
+priv fn tb_fraction(v: i32, size: f32) -> f32 { std.f32.clamp(v.to_f32() / size, 0.0, 1.0) }
+
+/// Places one window of a snap layout inside a thumbnail.
+pub fn map_snap_tile(frame: BarRect, work: BarRect, thumb: BarRect, inset: i32, gap: i32) -> BarRect {
+    let ww = tb_imax(work.width(), 1).to_f32()
+    let wh = tb_imax(work.height(), 1).to_f32()
+    let left = thumb.x + inset
+    let top = thumb.y + inset
+    let iw = (tb_imax(thumb.right - inset, left + 1) - left).to_f32()
+    let ih = (tb_imax(thumb.bottom - inset, top + 1) - top).to_f32()
+    let fx0 = tb_fraction(frame.x - work.x, ww)
+    let fx1 = tb_fraction(frame.right - work.x, ww)
+    let fy0 = tb_fraction(frame.y - work.y, wh)
+    let fy1 = tb_fraction(frame.bottom - work.y, wh)
+    let half = tb_imax(gap / 2, 0)
+    let x = left + (fx0 * iw).round().to_i32()
+    let right = left + (fx1 * iw).round().to_i32()
+    let y = top + (fy0 * ih).round().to_i32()
+    let bottom = top + (fy1 * ih).round().to_i32()
+    if fx0 > 0.02 { x += half }
+    if fx1 < 0.98 { right -= half }
+    if fy0 > 0.02 { y += half }
+    if fy1 < 0.98 { bottom -= half }
+    BarRect { x: x, y: y, right: tb_imax(right, x + 1), bottom: tb_imax(bottom, y + 1) }
+}
+
+@derive(Copy, Eq)
+pub struct PeekHover {
+    pub index: u64
+    pub since: u64
+}
+
+@derive(Copy, Eq)
+pub struct PeekState {
+    pub hovered: Option<PeekHover> = .None
+    pub active: Option<u64> = .None
+}
+
+/// `Wait` carries the remaining nanoseconds.
+@derive(Copy, Eq)
+pub enum PeekAction {
+    Idle
+    Wait(u64)
+    Activate(u64)
+    Clear
+}
+
+pub fn PeekState.step(mut p: PeekState, hovered: Option<u64>, now: u64) -> PeekAction {
+    let .Some(index) = hovered else {
+        let was_active = p.active.is_some()
+        p.reset()
+        return if was_active { PeekAction.Clear } else { PeekAction.Idle }
+    }
+    if p.active is .Some(current) {
+        // Once live preview is active, switching to a sibling card is instant.
+        p.hovered = .Some(PeekHover { index: index, since: now })
+        if current == index { return .Idle }
+        p.active = .Some(index)
+        return .Activate(index)
+    }
+    if p.hovered is .Some(h) && h.index == index {
+        let elapsed = tb_elapsed(h.since, now)
+        if elapsed >= PEEK_DELAY_NS {
+            p.active = .Some(index)
+            return .Activate(index)
+        }
+        return .Wait(PEEK_DELAY_NS - elapsed)
+    }
+    p.hovered = .Some(PeekHover { index: index, since: now })
+    .Wait(PEEK_DELAY_NS)
+}
+
+pub fn PeekState.reset(mut p: PeekState) {
+    p.hovered = .None
+    p.active = .None
+}
+
+// ---------------------------------------------------------------------------
+// Popup state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TaskbarSurface {
+    Preview
+    AppOverflow
+    Menu
+    Weather
+    Phone
+    AiUsage
+    NowPlaying
+    Settings
+    Overflow
+    QuickSettings
+    Keyboard
+    Calendar
+    Notifications
+}
+
+@derive(Copy, Eq)
+pub struct WindowId {
+    pub hwnd: u64
+    pub pid: u32
+}
+
+/// One thumbnail for the DWM host, in popup coordinates.
+@derive(Copy, Eq)
+pub struct ThumbSlot {
+    pub window: WindowId
+    pub id: u32
+    pub rect: BarRect
+    pub clip: BarRect
+    pub radius: i32
+}
+
+@derive(Copy, Eq)
+pub struct LiveThumb {
+    pub id: u32
+    pub window: WindowId
+}
+
+@derive(Eq)
+pub enum PreviewSource {
+    Live
+    Synthetic
+    Fallback(str)
+}
+
+pub struct TaskbarPopup {
+    pub kind: TaskbarSurface
+    pub monitor: u64
+    pub key: str = ""
+    pub center: f32 = 0.0
+    pub bounds: BarRect = BarRect {}
+    pub media: i32 = 0
+    pub spotify_tile: bool = false
+    pub scroll_x: f32 = 0.0
+    pub dpi: u32 = 96
+    pub cards: Vec<PreviewCard> = []
+    pub live: Vec<LiveThumb> = []
+    pub peek: PeekState = PeekState {}
+    pub hover_card: Option<u64> = .None
+    /// Windows with a rendered stand-in texture (offscreen captures and tests).
+    pub synthetic: Vec<WindowId> = []
+    pub prev_foreground: Option<u64> = .None
+}
+
+pub fn TaskbarPopup.new(kind: TaskbarSurface, monitor: u64, key: str) -> TaskbarPopup {
+    TaskbarPopup { kind: kind, monitor: monitor, key: key.clone() }
+}
+
+pub fn preview_slot_id(card: u64, sub: u64) -> u32 {
+    (card.to_u32() << 4) | (sub.to_u32() & 0x0f)
+}
+
+pub fn TaskbarPopup.preview_source(p: TaskbarPopup, card: u64, sub: u64, w: TaskWindow, synthetic: bool) -> PreviewSource {
+    let id = WindowId { hwnd: w.hwnd, pid: w.pid }
+    if p.live.contains(LiveThumb { id: preview_slot_id(card, sub), window: id }) { return .Live }
+    if synthetic && p.synthetic.contains(id) { return .Synthetic }
+    if w.is_minimized { .Fallback("Minimized") } else { .Fallback("Preview unavailable") }
+}
+
+/// Rebuilds the cards. Returns false when nothing is left to preview.
+pub fn TaskbarPopup.set_sources(mut p: TaskbarPopup, group: Option<TaskGroup>, windows: [TaskWindow], monitors: [BarMonitor], dpi: u32) -> bool {
+    p.dpi = dpi
+    if group is .Some(g) {
+        p.cards = preview_cards(g, windows, monitors)
+    } else {
+        p.cards = []
+    }
+    if p.peek.active is .Some(at) && at >= p.cards.len() { p.peek.reset() }
+    !p.cards.is_empty()
+}
+
+/// Thumbnails to register with DWM for the current scroll offset, which is clamped here.
+pub fn TaskbarPopup.thumb_slots(mut p: TaskbarPopup) -> Vec<ThumbSlot> {
+    let scale = tb_dpi_scale(p.dpi)
+    let layout = preview_slot_rects(p.bounds.width().to_f32() / scale, p.dpi, p.cards.len(), p.scroll_x)
+    p.scroll_x = layout.offset
+    let inset_px = tb_scaled(4.0, scale)
+    let sub_radius = tb_imax(inset_px, 2)
+    let slots: Vec<ThumbSlot> = []
+    for card in layout.cards {
+        if card.thumb.right <= layout.clip.x || card.thumb.x >= layout.clip.right { continue }
+        match p.cards[card.index] {
+            .Window(w) => slots.push(ThumbSlot {
+                window: WindowId { hwnd: w.hwnd, pid: w.pid },
+                id: preview_slot_id(card.index, 0),
+                rect: card.thumb,
+                clip: layout.clip,
+                radius: layout.radius,
+            })
+            .Group(sg) => {
+                let clip = card.thumb.intersect(layout.clip)
+                if clip.area() > 0 {
+                    for j in 0..sg.windows.len() {
+                        let tile = map_snap_tile(sg.windows[j].frame, sg.work, card.thumb, inset_px, inset_px)
+                        if tile.right > clip.x && tile.x < clip.right {
+                            slots.push(ThumbSlot {
+                                window: WindowId { hwnd: sg.windows[j].hwnd, pid: sg.windows[j].pid },
+                                id: preview_slot_id(card.index, j),
+                                rect: tile,
+                                clip: clip,
+                                radius: sub_radius,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    slots
+}
+
+pub fn TaskbarPopup.hover(mut p: TaskbarPopup, index: u64, on: bool) {
+    if on {
+        p.hover_card = .Some(index)
+    } else if p.hover_card == .Some(index) {
+        p.hover_card = .None
+    }
+}
+
+pub fn TaskbarPopup.scroll_by(mut p: TaskbarPopup, delta: f32, max: f32) {
+    p.scroll_x = std.f32.clamp(p.scroll_x + delta, 0.0, max)
+}
+
+// ---------------------------------------------------------------------------
+// Calendar
+// ---------------------------------------------------------------------------
+
+/// A civil date. Field order gives chronological ordering.
+@derive(Copy, Eq, Ord)
+pub struct CalDay {
+    pub year: i32
+    pub month: u16
+    pub day: u16
+}
+
+pub fn CalDay.new(year: i32, month: u16, day: u16) -> CalDay {
+    CalDay { year: year, month: month, day: day }
+}
+
+/// Days in this date's month.
+pub fn CalDay.days(d: CalDay) -> u16 {
+    if d.month == 2 {
+        let leap = d.year % 4 == 0 && (d.year % 100 != 0 || d.year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if d.month == 4 || d.month == 6 || d.month == 9 || d.month == 11 { 30 } else { 31 }
+}
+
+priv fn tb_floor_mod(a: i32, n: i32) -> i32 {
+    let r = a % n
+    if r < 0 { r + n } else { r }
+}
+
+/// The first day of the month `offset` months away.
+pub fn CalDay.month_at(d: CalDay, offset: i32) -> CalDay {
+    let idx = d.year * 12 + d.month.to_i32() - 1 + offset
+    let m = tb_floor_mod(idx, 12)
+    CalDay { year: (idx - m) / 12, month: m.to_u16() + 1, day: 1 }
+}
+
+pub fn CalDay.step(d: CalDay, forward: bool) -> CalDay {
+    if forward {
+        if d.day == d.days() { return d.month_at(1) }
+        return CalDay { day: d.day + 1, ..d }
+    }
+    if d.day == 1 {
+        let prev = d.month_at(-1)
+        return CalDay { day: prev.days(), ..prev }
+    }
+    CalDay { day: d.day - 1, ..d }
+}
+
+/// Monday is 0. Jan 1 of year 1 was a Monday.
+pub fn CalDay.weekday(d: CalDay) -> u64 {
+    let y = d.year - 1
+    let before: i32 = 0
+    let m: u16 = 1
+    while m < d.month {
+        before += CalDay.new(d.year, m, 1).days().to_i32()
+        m += 1
+    }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + before + d.day.to_i32() - 1
+    tb_floor_mod(days, 7).to_u64()
+}
+
+/// Six Monday-first weeks around this month.
+pub fn CalDay.grid(d: CalDay) -> Vec<CalDay> {
+    let at = d.month_at(0)
+    let lead = at.weekday()
+    for i in 0..lead { at = at.step(false) }
+    let out = Vec.with_capacity<CalDay>(42)
+    while out.len() < 42 {
+        out.push(at)
+        at = at.step(true)
+    }
+    out
+}
+
+/// Today from the bar clock, guarding the zeroed clock before the first tick.
+pub fn BarClock.today(c: BarClock) -> CalDay {
+    CalDay {
+        year: std.num.max(c.year, 1).to_i32(),
+        month: std.num.clamp(c.month, 1, 12),
+        day: std.num.max(c.day, 1),
+    }
+}
+
+pub struct Appointment {
+    pub start: CalDay
+    pub end: CalDay
+    pub time: str = ""
+    pub title: str = ""
+}
+
+pub fn Appointment.includes(a: Appointment, day: CalDay) -> bool { a.start <= day && day <= a.end }
+
+/// Builds an agenda row from an event's Unix seconds. The end is exclusive and all-day
+/// events keep their UTC dates. `.None` when a time is outside the calendar range.
+pub fn Appointment.from_event(start: u64, end: u64, all_day: bool, title: Option<str>) -> Option<Appointment> needs { win32.Kernel32Time } {
+    let last: u64 = if end > 0 { end - 1 } else { 0 }
+    let a = time(start, !all_day)?
+    let b = time(last, !all_day)?
+    let label = "All day"
+    if !all_day {
+        let from = time(start, true)?
+        let to = time(end, true)?
+        label = "${pad2(from.hour)}:${pad2(from.minute)} – ${pad2(to.hour)}:${pad2(to.minute)}"
+    }
+    .Some(Appointment {
+        start: CalDay.new(a.year.to_i32(), a.month, a.day),
+        end: CalDay.new(b.year.to_i32(), b.month, b.day),
+        time: label,
+        title: title.clone() ?? "Busy",
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tray
+// ---------------------------------------------------------------------------
+
+pub struct TrayItem {
+    /// Only this normalized key is persisted. Revalidate `runtime` and the full label
+    /// against Explorer before forwarding an activation.
+    pub key: str = ""
+    pub label: str = ""
+    pub exe_path: Option<str> = .None
+    pub icon_id: u64 = 0
+    pub os_promoted: bool = false
+    pub urgent: bool = false
+    pub runtime: str = ""
+}
+
+pub struct TrayMeta {
+    pub path: str
+    pub tip: str
+    pub stem: str
+    pub promoted: bool
+}
+
+/// Collapses changing tooltip text to a stable lower-case name.
+pub fn tray_identity(label: str) -> str {
+    let lines = label.trim().lines()
+    let line = if lines.is_empty() { "" } else { lines[0].clone() }
+    let seps: [str; 4] = [" - ", " – ", " — ", ": "]
+    for sep in seps {
+        let at = line.find(sep) catch { NotFound => line.len() }
+        if at < line.len() { line = line[0..at].clone() }
+    }
+    std.text.lower(std.text.join(line.split_whitespace(), " "))
+}
+
+pub fn TrayItem.new(label: str, main: bool) -> TrayItem {
+    let lower = std.text.lower(label)
+    let using = lower.contains("in use") || lower.contains("using")
+    let attention = if lower.contains("windows update") || lower.contains("aktualizace windows") {
+        "windows update"
+    } else if lower.contains("microphone") || lower.contains("mikrofon") {
+        "microphone"
+    } else if (lower.contains("location") && using) || lower.contains("používá polohu") {
+        "location"
+    } else {
+        ""
+    }
+    let urgent = !attention.is_empty()
+    let key = if urgent { attention } else { tray_identity(label) }
+    TrayItem { key: key, label: label.clone(), os_promoted: main || urgent, urgent: urgent }
+}
+
+/// User choices override Explorer and attention states.
+pub fn TrayItem.promoted(i: TrayItem, prefs: TaskbarPrefs) -> bool {
+    if prefs.tray_promoted.contains(i.key) { return true }
+    i.os_promoted && !prefs.tray_demoted.contains(i.key)
+}
+
+pub fn TrayMeta.new(path: str, tip: str, promoted: bool) -> TrayMeta {
+    TrayMeta { path: path.clone(), tip: tray_identity(tip), stem: std.text.lower(tb_stem(path)), promoted: promoted }
+}
+
+priv fn tb_meta_score(e: TrayMeta, name: str) -> u64 {
+    if !e.tip.is_empty() && e.tip == name { return 2 }
+    if e.stem.len() < 3 { return 0 }
+    if e.stem == name || name.starts_with("${e.stem} ") { return 1 }
+    0
+}
+
+/// Attaches an executable when the best metadata match is unambiguous.
+pub fn TrayItem.match_metadata(mut i: TrayItem, entries: Vec<TrayMeta>) {
+    let name = tray_identity(i.label)
+    let best: u64 = 0
+    let path: Option<str> = .None
+    let promoted = false
+    for e in entries {
+        let score = tb_meta_score(e, name)
+        if score == 0 { continue }
+        if score > best {
+            best = score
+            path = .Some(e.path.clone())
+            promoted = e.promoted
+        } else if score == best {
+            let same = if path is .Some(p) { tb_ieq(p, e.path) } else { true }
+            if !same { path = .None }
+            if e.promoted { promoted = true }
+        }
+    }
+    if path.is_some() {
+        i.exe_path = path
+        if promoted { i.os_promoted = true }
+    }
+}
+
+/// Explorer's own keyboard-layout button, which is not a notification icon.
+pub fn TrayItem.is_language_button(i: TrayItem) -> bool {
+    let name = i.label.trim()
+    if name.len() < 2 || name.len() > 3 { return false }
+    for k in 0..name.len() {
+        if !std.text.is_ascii_upper(name.byte(k)) { return false }
+    }
+    let path = tb_opt_text(i.exe_path)
+    path.is_empty() || (tb_ieq(tb_stem(path), "explorer") && tb_is_exe(path))
+}
+
+// ---------------------------------------------------------------------------
+// Right-side flyout state
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ControlChoice {
+    pub id: str = ""
+    pub name: str = ""
+    pub selected: bool = false
+}
+
+@derive(Eq)
+pub struct ChoiceText {
+    pub code: str
+    pub language: str
+    pub layout: str
+}
+
+/// Splits an input method's `code\nlanguage\nlayout` label.
+pub fn ControlChoice.metadata(c: ControlChoice) -> ChoiceText {
+    let lines = c.name.lines()
+    lines.retain { l => !l.is_empty() }
+    let code = lines.get_cloned(0) ?? "IME"
+    let language = lines.get_cloned(1) ?? code.clone()
+    let layout = lines.get_cloned(2) ?? language.clone()
+    ChoiceText { code: code, language: language, layout: layout }
+}
+
+@derive(Eq)
+pub struct BarControls {
+    pub touch: bool = false
+    pub pen: bool = false
+    pub volume: Option<u8> = .None
+    pub muted: bool = false
+    pub network: i32 = 0
+    pub bluetooth: Option<bool> = .None
+    pub battery: Option<u8> = .None
+    pub charging: bool = false
+    pub minutes: Option<u32> = .None
+    pub saver: bool = false
+    pub outputs: Vec<ControlChoice> = []
+    pub layouts: Vec<ControlChoice> = []
+}
+
+@derive(Copy, Eq, Hash)
+pub enum NoticeSource {
+    Toast(u32)
+    Phone(u64)
+}
+
+pub const NOTICE_WIDTH: f32 = 320.0
+
+/// Keeps the first axis for the whole gesture, even if the pointer later crosses the
+/// diagonal. The source stays stable when a group reorders.
+@derive(Eq)
+pub enum NoticeDrag {
+    Swipe { id: NoticeSource, dx: f32 }
+    SwipeGroup { app: str, dx: f32 }
+    Scroll(f32)
+}
+
+@derive(Eq)
+pub struct Notice {
+    pub id: NoticeSource
+    pub app: str = ""
+    pub aumid: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub epoch: u64 = 0
+    pub time: str = ""
+}
+
+/// Work the shell must forward to its Windows workers.
+@derive(Eq)
+pub enum RightCommand {
+    Idle
+    Volume(u8)
+    Mute(bool)
+    Brightness(u8)
+    Layout(str)
+    Settings(i32)
+    RemoveToasts(Vec<u32>)
+    ActivateTray(str)
+    RefreshQuick
+    RefreshTray
+    RefreshNotices
+}
+
+@derive(Copy, Eq)
+pub struct NoticeOffset {
+    pub dx: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+pub struct TrayDrop {
+    pub index: u64
+    pub promoted: bool
+}
+
+pub struct RightState {
+    pub native_quick_open: bool = false
+    pub native_overflow_open: bool = false
+    pub native_notifications_open: bool = false
+    pub controls: BarControls = BarControls {}
+    pub brightness: Option<u8> = .None
+    pub tray: Vec<TrayItem> = []
+    /// Lower-case AUMID or executable path to unread mark.
+    pub app_badges: Map<str, Mark> = Map.new()
+    pub tray_drop: Option<TrayDrop> = .None
+    pub dnd: bool = false
+    pub picker: bool = false
+    pub selected: Option<CalDay> = .None
+    pub hover: Option<NoticeSource> = .None
+    pub hover_group: Option<str> = .None
+    pub notice_drag: Option<NoticeDrag> = .None
+    pub suppress_click: Option<u64> = .None
+    pub expanded: Vec<str> = []
+    pub expanded_cards: Vec<NoticeSource> = []
+    pub seconds: u16 = 0
+    pub toasts: Vec<Notice> = []
+    pub hidden: Vec<u64> = []
+    pub agenda: Option<Vec<Appointment>> = .None
+    /// True once Windows workers feed this state.
+    pub attached: bool = false
+}
+
+/// Clears everything except Do not disturb.
+pub fn RightState.reset(mut r: RightState) {
+    let dnd = r.dnd
+    r = RightState { dnd: dnd }
+}
+
+priv fn tb_percent(value: i32) -> u8 { tb_imin(tb_imax(value, 0), 100).to_u8() }
+
+pub fn RightState.set_volume(mut r: RightState, value: i32) -> RightCommand {
+    if r.controls.volume.is_none() { return .Idle }
+    let v = tb_percent(value)
+    r.controls.volume = .Some(v)
+    .Volume(v)
+}
+
+pub fn RightState.toggle_mute(mut r: RightState) -> RightCommand {
+    if r.controls.volume.is_none() { return .Idle }
+    r.controls.muted = !r.controls.muted
+    .Mute(r.controls.muted)
+}
+
+pub fn RightState.set_brightness(mut r: RightState, value: i32) -> RightCommand {
+    if r.brightness.is_none() { return .Idle }
+    let v = tb_percent(value)
+    r.brightness = .Some(v)
+    .Brightness(v)
+}
+
+priv fn tb_select(mut choices: Vec<ControlChoice>, key: str) {
+    for i in 0..choices.len() { choices[i].selected = choices[i].id == key }
+}
+
+/// Picks an input layout or sound output. Windows owns output routing, so with live
+/// workers an output opens Settings and the selection follows the next refresh.
+pub fn RightState.choose(mut r: RightState, layout: bool, key: str) -> RightCommand {
+    let choices = if layout { r.controls.layouts.clone() } else { r.controls.outputs.clone() }
+    let known = false
+    for c in choices {
+        if c.id == key { known = true }
+    }
+    if !known { return .Idle }
+    if layout {
+        tb_select(mut r.controls.layouts, key)
+        return .Layout(key.clone())
+    }
+    if r.attached { return .Settings(4) }
+    tb_select(mut r.controls.outputs, key)
+    .Idle
+}
+
+pub fn RightState.hidden_count(r: RightState, prefs: TaskbarPrefs) -> u64 {
+    let n: u64 = 0
+    for item in r.tray {
+        if !item.promoted(prefs) { n += 1 }
+    }
+    n
+}
+
+/// What to refresh when a flyout opens.
+pub fn RightState.refresh_on_open(r: RightState, kind: TaskbarSurface) -> RightCommand {
+    if !r.attached { return .Idle }
+    match kind {
+        .QuickSettings => .RefreshQuick
+        .Overflow => .RefreshTray
+        .Notifications => .RefreshNotices
+        _ => .Idle
+    }
+}
+
+pub fn RightState.activate_tray(r: RightState, key: str) -> RightCommand {
+    for item in r.tray {
+        if item.key == key { return .ActivateTray(key.clone()) }
+    }
+    .Idle
+}
+
+/// Identity of a phone notice. Phone Link refreshes relative times and counters
+/// independently of content, so those are excluded.
+pub fn phone_notice_id(item: PhoneRecent) -> Option<u64> {
+    let .Some(p) = item.preview.clone() else { return .None }
+    let text = "${item.url}\n${item.title}\n${p.heading}\n${p.body}"
+    let bytes = std.bytes.of_str(text)
+    .Some(std.hash.fnv1a(bytes))
+}
+
+/// Toasts followed by phone notices the user has not dismissed.
+pub fn RightState.merged(r: RightState, card: Option<PhoneCard>) -> Vec<Notice> {
+    let list = r.toasts.clone()
+    let .Some(c) = card else { return list }
+    for item in c.recent {
+        let .Some(id) = phone_notice_id(item) else { continue }
+        let .Some(p) = item.preview.clone() else { continue }
+        if r.hidden.contains(id) { continue }
+        let known = false
+        for n in list {
+            if n.id == NoticeSource.Phone(id) { known = true }
+        }
+        if known { continue }
+        list.push(Notice {
+            id: NoticeSource.Phone(id),
+            app: item.title.clone(),
+            title: p.heading.clone(),
+            body: p.body.clone(),
+            time: p.time.clone(),
+        })
+    }
+    list
+}
+
+priv fn tb_swipe_offset(dx: f32) -> NoticeOffset {
+    NoticeOffset { dx: dx, alpha: std.f32.clamp(1.0 - dx / NOTICE_WIDTH * 0.85, 0.15, 1.0) }
+}
+
+pub fn RightState.notice_offset(r: RightState, id: NoticeSource) -> NoticeOffset {
+    if r.notice_drag is .Some(drag) {
+        match drag {
+            .Swipe { id: owner, dx } => if owner == id { return tb_swipe_offset(dx) }
+            _ => {}
+        }
+    }
+    NoticeOffset {}
+}
+
+pub fn RightState.group_offset(r: RightState, app: str) -> NoticeOffset {
+    if r.notice_drag is .Some(drag) {
+        match drag {
+            .SwipeGroup { app: owner, dx } => if owner == app { return tb_swipe_offset(dx) }
+            _ => {}
+        }
+    }
+    NoticeOffset {}
+}
+
+/// 1 swipes right, 2 scrolls, 0 stays undecided.
+priv fn tb_drag_axis(dx: f32, dy: f32) -> u64 {
+    if dx > 6.0 && dx > dy.abs() { return 1 }
+    if dy.abs() > 6.0 && dy.abs() >= dx.abs() { return 2 }
+    0
+}
+
+/// Tracks a card drag. Returns the list's new scroll offset for a vertical gesture;
+/// `scroll_y` is its current offset.
+pub fn RightState.drag_notice(mut r: RightState, id: NoticeSource, dx: f32, dy: f32, scroll_y: f32) -> Option<f32> {
+    if r.notice_drag.is_none() {
+        let axis = tb_drag_axis(dx, dy)
+        if axis == 1 { r.notice_drag = .Some(NoticeDrag.Swipe { id: id, dx: dx }) }
+        if axis == 2 { r.notice_drag = .Some(NoticeDrag.Scroll(scroll_y)) }
+    }
+    let .Some(drag) = r.notice_drag.clone() else { return .None }
+    match drag {
+        .Scroll(origin) => .Some(std.f32.max(origin - dy, 0.0))
+        .Swipe { id: owner, dx: old } => {
+            if owner == id { r.notice_drag = .Some(NoticeDrag.Swipe { id: id, dx: std.f32.max(dx, 0.0) }) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Dismisses the card when it was swiped past 35% of its width.
+pub fn RightState.finish_notice_drag(mut r: RightState, id: NoticeSource, now: u64) -> RightCommand {
+    let drag = r.notice_drag.take()
+    let .Some(d) = drag else { return .Idle }
+    r.suppress_click = .Some(now)
+    match d {
+        .Swipe { id: owner, dx } => {
+            if owner == id && dx >= NOTICE_WIDTH * 0.35 { r.dismiss([id]) } else { .Idle }
+        }
+        _ => .Idle
+    }
+}
+
+/// True when a click is the tail of a drag and must be ignored.
+pub fn RightState.consume_click_suppress(mut r: RightState, now: u64) -> bool {
+    if r.notice_drag.is_some() { return true }
+    let .Some(at) = r.suppress_click.take() else { return false }
+    tb_elapsed(at, now) < 160000000
+}
+
+pub fn RightState.drag_group(mut r: RightState, app: str, dx: f32, dy: f32, scroll_y: f32) -> Option<f32> {
+    if r.notice_drag.is_none() {
+        let axis = tb_drag_axis(dx, dy)
+        if axis == 1 { r.notice_drag = .Some(NoticeDrag.SwipeGroup { app: app.clone(), dx: dx }) }
+        if axis == 2 { r.notice_drag = .Some(NoticeDrag.Scroll(scroll_y)) }
+    }
+    let .Some(drag) = r.notice_drag.clone() else { return .None }
+    match drag {
+        .Scroll(origin) => .Some(std.f32.max(origin - dy, 0.0))
+        .SwipeGroup { app: owner, dx: old } => {
+            if owner == app { r.notice_drag = .Some(NoticeDrag.SwipeGroup { app: app.clone(), dx: std.f32.max(dx, 0.0) }) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn RightState.finish_group_drag(mut r: RightState, app: str, ids: Vec<NoticeSource>) -> RightCommand {
+    let .Some(d) = r.notice_drag.take() else { return .Idle }
+    let swiped = match d {
+        .SwipeGroup { app: owner, dx } => owner == app && dx >= NOTICE_WIDTH * 0.35
+        _ => false
+    }
+    if !swiped { return .Idle }
+    let command = r.dismiss(ids)
+    r.expanded.retain { k => k != app }
+    command
+}
+
+/// Removes notices. Phone notices are only hidden here; toasts are also removed from
+/// Windows through the returned command.
+pub fn RightState.dismiss(mut r: RightState, ids: Vec<NoticeSource>) -> RightCommand {
+    r.notice_drag = .None
+    let remove: Vec<u32> = []
+    for id in ids {
+        match id {
+            .Toast(n) => remove.push(n)
+            .Phone(n) => {
+                if !r.hidden.contains(n) { r.hidden.push(n) }
+            }
+        }
+    }
+    r.toasts.retain { t => !ids.contains(t.id) }
+    r.expanded_cards.retain { id => !ids.contains(id) }
+    r.hover = .None
+    r.hover_group = .None
+    if remove.is_empty() { return .Idle }
+    .RemoveToasts(remove)
+}
+
+pub fn RightState.toggle_group(mut r: RightState, app: str) {
+    if r.expanded.contains(app) {
+        r.expanded.retain { k => k != app }
+    } else {
+        r.expanded.push(app.clone())
+    }
+}
+
+pub fn RightState.toggle_card(mut r: RightState, id: NoticeSource) {
+    if r.expanded_cards.contains(id) {
+        r.expanded_cards.retain { k => k != id }
+    } else {
+        r.expanded_cards.push(id)
+    }
+}
+
+/// Bell badge count, capped at 99 and silenced by Do not disturb.
+pub fn RightState.badge(r: RightState, count: u64) -> u64 {
+    if r.dnd { 0 } else { std.num.min(count, 99) }
+}
+
+/// Notice indexes grouped by app, in first-seen order.
+pub fn group_notices(items: Vec<Notice>) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..items.len() {
+        let slot = groups.len()
+        for g in 0..groups.len() {
+            if items[groups[g][0]].app == items[i].app {
+                slot = g
+                break
+            }
+        }
+        if slot < groups.len() { groups[slot].push(i) } else { groups.push([i]) }
+    }
+    groups
+}
+
+priv fn tb_choice(id: str, name: str, selected: bool) -> ControlChoice {
+    ControlChoice { id: id.clone(), name: name.clone(), selected: selected }
+}
+
+priv fn tb_event(day: u16, label: str, title: str) -> Appointment {
+    let d = CalDay.new(2026, 12, day)
+    Appointment { start: d, end: d, time: label.clone(), title: title.clone() }
+}
+
+/// Synthetic flyout data for tests and offscreen captures.
+pub fn RightState.fixture() -> RightState {
+    let tray: Vec<TrayItem> = []
+    let names: [str; 12] = ["OneDrive", "Windows Security", "Bluetooth", "Teams", "Sound", "Power", "Cloud sync", "Display", "Headphones", "Mail", "Camera", "Location"]
+    for i in 0..names.len() {
+        tray.push(TrayItem { key: "$i", ..TrayItem.new(names[i], false) })
+    }
+    RightState {
+        controls: BarControls {
+            volume: .Some(64),
+            network: 2,
+            bluetooth: .Some(true),
+            battery: .Some(78),
+            minutes: .Some(312),
+            outputs: [
+                tb_choice("a", "Speakers · Realtek Audio", true),
+                tb_choice("b", "Studio headphones", false),
+            ],
+            layouts: [
+                tb_choice("en", "ENG\nAngličtina (Spojené státy)\nAnglické (Spojené státy)", true),
+                tb_choice("cs", "CES\nČeština\nČeské", false),
+            ],
+        },
+        brightness: .Some(72),
+        seconds: 22,
+        agenda: .Some([
+            tb_event(16, "10:00 – 10:45", "Design review"),
+            tb_event(16, "15:30 – 16:00", "Weekly planning"),
+            tb_event(18, "09:30 – 10:00", "Studio check-in"),
+            tb_event(22, "12:00 – 13:00", "Team lunch"),
+        ]),
+        tray: tray,
+        toasts: [
+            Notice { id: NoticeSource.Toast(42), app: "Outlook", title: "Project notes", body: "The updated brief is ready for review.", time: "2m ago" },
+            Notice { id: NoticeSource.Toast(43), app: "OneDrive", title: "Files synced", body: "Your photos are up to date.", time: "8m ago" },
+        ],
+    }
+}
+
+/// Replaces the fixture's toasts with four from one app.
+pub fn RightState.grouped_fixture(mut r: RightState) {
+    let first = Notice { id: NoticeSource.Toast(42), app: "Outlook", title: "Project notes", body: "The updated brief is ready for review.", time: "21:35" }
+    let titles: [str; 3] = ["Design review", "Planning notes", "Project schedule"]
+    let list: Vec<Notice> = [first.clone()]
+    for i in 0..titles.len() {
+        list.push(Notice { id: NoticeSource.Toast(50 + i.to_u32()), title: titles[i].clone(), time: "20:3$i", ..first.clone() })
+    }
+    r.toasts = list
+}
+
+// ---------------------------------------------------------------------------
+// Badges and notice matching
+// ---------------------------------------------------------------------------
+
+/// Reads Explorer's localized badge text: a count, a dot, or nothing.
+pub fn parse_taskbar_badge_help(help: str) -> Option<Mark> {
+    let trimmed = help.trim()
+    if trimmed.is_empty() { return .None }
+    let lower = std.text.lower(trimmed)
+    let empties: [str; 8] = ["0 ", "no ", "none", "žádné", "žádná", "žádný", "keine", "aucun"]
+    for prefix in empties {
+        if lower.starts_with(prefix) { return .None }
+    }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if !std.text.is_ascii_digit(trimmed.byte(i)) {
+            i += 1
+            continue
+        }
+        let n: u64 = 0
+        while i < trimmed.len() && std.text.is_ascii_digit(trimmed.byte(i)) {
+            if n <= 4294967295 { n = n * 10 + (trimmed.byte(i) - '0').to_u64() }
+            i += 1
+        }
+        if n > 4294967295 { continue }
+        if n == 0 { return .None }
+        let more = i < trimmed.len() && trimmed.byte(i) == '+'
+        if more && n < 100 { n = 100 }
+        return .Some(Mark.Count(n.to_u32()))
+    }
+    .Some(Mark.Dot)
+}
+
+/// The larger count wins; any count beats a dot.
+pub fn combine_marks(a: Option<Mark>, b: Option<Mark>) -> Option<Mark> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    match x {
+        .Dot => .Some(y)
+        .Count(n) => match y {
+            .Dot => .Some(x)
+            .Count(m) => .Some(Mark.Count(std.num.max(n, m)))
+        }
+    }
+}
+
+priv fn tb_app_name(name: str) -> str {
+    let s = std.text.ascii_lower_str(name.trim())
+    let suffixes: [str; 11] = [" (beta)", " (canary)", " (preview)", " (dev)", " (new)", " (classic)", " (work or school)", " (work)", " (personal)", " (64-bit)", " (32-bit)"]
+    for suffix in suffixes {
+        if s.ends_with(suffix) { return s[0..s.len() - suffix.len()].trim_end() }
+    }
+    s
+}
+
+priv fn tb_drop_vendor(name: str) -> str {
+    let vendor = "microsoft "
+    if name.starts_with(vendor) { name[vendor.len()..name.len()].clone() } else { name.clone() }
+}
+
+/// Matches names across release channels and an optional "Microsoft" prefix.
+pub fn app_matches_notice(app_name: str, notice_app: str) -> bool {
+    let a = tb_app_name(app_name)
+    let b = tb_app_name(notice_app)
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    let sa = tb_drop_vendor(a)
+    sa.len() >= 3 && sa == tb_drop_vendor(b)
+}
+
+/// Highest mark for any of these AUMIDs or executables.
+priv fn tb_lookup_badge(badges: Map<str, Mark>, appids: Vec<str>, exes: Vec<str>) -> Option<Mark> {
+    let best: Option<Mark> = .None
+    if badges.is_empty() { return best }
+    for id in appids {
+        let key = ascii_lower_str(id.trim())
+        if !key.is_empty() { best = combine_marks(best, badges.get_cloned(key)) }
+    }
+    for exe in exes {
+        let key = ascii_lower_str(exe.trim())
+        if key.is_empty() { continue }
+        let exact = badges.get_cloned(key)
+        if exact.is_some() {
+            best = combine_marks(best, exact)
+        } else if tb_is_exe(key) {
+            let wanted = tb_stem(key)
+            let keys = badges.keys_view()
+            for k in keys {
+                if tb_is_exe(k) && tb_ieq(tb_stem(k), wanted) {
+                    best = combine_marks(best, badges.get_cloned(k))
+                }
+            }
+        }
+    }
+    best
+}
+
+/// True when a window's executable is the target, or shares its file name.
+priv fn tb_exe_owns(target: str, exe: str) -> bool {
+    if target.is_empty() || exe.is_empty() { return false }
+    tb_ieq(exe, target) || (tb_is_exe(target) && tb_ieq(tb_stem(target), tb_stem(exe)))
+}
+
+priv fn tb_app_ids(app: App, mut appids: Vec<str>, mut exes: Vec<str>) {
+    let target = tb_identity(app.source.identity).0.clone()
+    if app.aumid is .Some(id) { appids.push(id.clone()) }
+    if app.source.kind == 2 {
+        appids.push(target)
+    } else if !target.is_empty() {
+        exes.push(target)
+    }
+}
+
+priv fn tb_window_ids(w: TaskWindow, mut appids: Vec<str>, mut exes: Vec<str>) {
+    if w.aumid is .Some(id) { appids.push(id.clone()) }
+    if !w.exe_path.is_empty() { exes.push(w.exe_path.clone()) }
+}
+
+/// Unread mark for a Start tile. Live windows contribute their AUMID, since Win32 and
+/// Electron shortcuts only name an executable. Callers must skip this while locked.
+pub fn badge_for_app(badges: Map<str, Mark>, app: App, windows: [TaskWindow]) -> Option<Mark> {
+    let appids: Vec<str> = []
+    let exes: Vec<str> = []
+    tb_app_ids(app, mut appids, mut exes)
+    let target = tb_identity(app.source.identity).0.clone()
+    for w in windows {
+        if tb_ieq(tb_opt_text(w.aumid), target) || tb_exe_owns(target, w.exe_path) {
+            tb_window_ids(w, mut appids, mut exes)
+        }
+    }
+    tb_lookup_badge(badges, appids, exes)
+}
+
+/// Unread mark for a taskbar slot. Callers must skip this while locked.
+pub fn badge_for_group(badges: Map<str, Mark>, g: TaskGroup, apps: [App]) -> Option<Mark> {
+    let appids: Vec<str> = []
+    let exes: Vec<str> = []
+    if g.app is .Some(i) && i < apps.len() { tb_app_ids(apps[i], mut appids, mut exes) }
+    if local_exe(g.key) {
+        exes.push(g.key.clone())
+    } else if g.app.is_none() && !g.key.starts_with("window:") {
+        appids.push(g.key.clone())
+    }
+    for w in g.windows { tb_window_ids(w, mut appids, mut exes) }
+    tb_lookup_badge(badges, appids, exes)
+}
+
+/// What clicking a notice should do.
+pub enum NoticeTarget {
+    Missing
+    /// Index into the phone card's recent list; `.None` opens the phone itself.
+    Phone(Option<u64>)
+    Window(TaskWindow)
+    App(u64)
+    Aumid(str)
+}
+
+priv fn tb_notice_app(n: Notice, apps: [App]) -> Option<u64> {
+    if !n.aumid.is_empty() {
+        for i in 0..apps.len() {
+            if tb_ieq(tb_opt_text(apps[i].aumid), n.aumid) { return .Some(i) }
+            if apps[i].source.kind == 2 && tb_ieq(tb_identity(apps[i].source.identity).0, n.aumid) { return .Some(i) }
+        }
+    }
+    if !n.app.is_empty() {
+        for i in 0..apps.len() {
+            if app_matches_notice(apps[i].source.name, n.app) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// First visible window, else the first minimized one.
+priv fn tb_pick_window(windows: [TaskWindow], owns: TaskWindow -> bool) -> Option<TaskWindow> {
+    let fallback: Option<TaskWindow> = .None
+    for w in windows {
+        if !owns(w) { continue }
+        if !w.is_minimized { return .Some(w.clone()) }
+        if fallback.is_none() { fallback = .Some(w.clone()) }
+    }
+    fallback
+}
+
+priv fn tb_app_owns_window(app: App, w: TaskWindow) -> bool {
+    let target = tb_identity(app.source.identity).0.clone()
+    let id = tb_opt_text(w.aumid)
+    if !id.is_empty() {
+        if tb_ieq(tb_opt_text(app.aumid), id) { return true }
+        if app.source.kind == 2 && tb_ieq(target, id) { return true }
+    }
+    tb_exe_owns(target, w.exe_path)
+}
+
+priv fn tb_notice_window(n: Notice, app: Option<u64>, apps: [App], windows: [TaskWindow]) -> Option<TaskWindow> {
+    if !n.aumid.is_empty() {
+        let direct = tb_pick_window(windows, { w => tb_ieq(tb_opt_text(w.aumid), n.aumid) })
+        if direct.is_some() { return direct }
+    }
+    if app is .Some(i) {
+        let owned = tb_pick_window(windows, { w => tb_app_owns_window(apps[i], w) })
+        if owned.is_some() { return owned }
+    }
+    if n.app.is_empty() { return .None }
+    tb_pick_window(windows, { w => app_matches_notice(tb_stem(w.exe_path), n.app) || app_matches_notice(w.title, n.app) })
+}
+
+/// Resolves a notice to a running window, then a catalog app, then its raw AUMID.
+/// The caller dismisses the notice and closes the flyout before acting.
+pub fn resolve_notice(n: Notice, apps: [App], windows: [TaskWindow], card: Option<PhoneCard>) -> NoticeTarget {
+    match n.id {
+        .Phone(id) => {
+            if card is .Some(c) {
+                for i in 0..c.recent.len() {
+                    if phone_notice_id(c.recent[i]) == .Some(id) { return .Phone(.Some(i)) }
+                }
+            }
+            .Phone(.None)
+        }
+        .Toast(_) => {
+            let app = tb_notice_app(n, apps)
+            if tb_notice_window(n, app, apps, windows) is .Some(w) { return .Window(w.clone()) }
+            if app is .Some(i) { return .App(i) }
+            if n.aumid.is_empty() { .Missing } else { .Aumid(n.aumid.clone()) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn tbt_app(path: str) -> App {
+    App.new(Entry { aliases: [], kind: 0, name: "Fixture", path: "", identity: path.clone() })
+}
+
+priv fn tbt_window(hwnd: u64, path: str, monitor: u64) -> TaskWindow {
+    TaskWindow { hwnd: hwnd, pid: 1, exe_path: path.clone(), monitor_id: monitor }
+}
+
+priv fn tbt_monitor(dpi: u32) -> BarMonitor {
+    BarMonitor {
+        dpi: dpi,
+        bounds: BarRect { x: -1920, y: -200, right: 0, bottom: 880 },
+        work: BarRect { x: -1880, y: -200, right: 0, bottom: 808 },
+    }
+}
+
+priv fn tbt_json(text: str) -> SVal { sval_parse_str(text) ?? SVal.Null }
+
+/// Reads prefs from JSON, falling back to a value no test expects.
+priv fn tbt_prefs(v: SVal) -> TaskbarPrefs {
+    let fields = v.clone()
+    let broken = TaskbarPrefs.new()
+    broken.taskbar_pins = ["unreadable"]
+    TaskbarPrefs.read(mut fields) ?? broken
+}
+
+priv fn tbt_ms(n: u64) -> u64 { 1000000000 + n * 1000000 }
+
+priv fn tbt_near(a: f32, b: f32) -> bool {
+    let d = a - b
+    d < 0.01 && d > -0.01
+}
+
+priv fn tbt_edge(aumid: str, hwnd: u64) -> TaskWindow {
+    let w = tbt_window(hwnd, r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", 1)
+    w.aumid = .Some(aumid.clone())
+    w
+}
+
+test "taskbar pins come first and windows group by aumid then exe" {
+    let apps: Vec<App> = [tbt_app("C:\\A.exe\n"), tbt_app("B!App")]
+    let prefs = TaskbarPrefs.new()
+    prefs.toggle(apps[1].key)
+    prefs.toggle(apps[0].key)
+    let hosted = tbt_window(4, r"C:\Host.exe", 1)
+    hosted.aumid = .Some("b!app")
+    let windows: Vec<TaskWindow> = [
+        tbt_window(1, r"C:\Z.exe", 1),
+        tbt_window(2, r"c:\a.EXE", 2),
+        tbt_window(3, r"D:\A.exe", 1),
+        hosted,
+    ]
+    let list = task_groups(apps.view_of(), windows.view_of(), prefs, [], 1)
+    assert list.len() == 3
+    assert list[0].windows[0].hwnd == 4
+    assert list[1].windows.len() == 2
+    assert !list[2].pinned
+}
+
+test "taskbar screens filter windows but keep every pin" {
+    let prefs = TaskbarPrefs.new()
+    prefs.toggle(r"C:\a.exe")
+    let apps: Vec<App> = []
+    let windows: Vec<TaskWindow> = [tbt_window(1, r"C:\a.exe", 1), tbt_window(2, r"C:\b.exe", 2)]
+    assert task_groups(apps.view_of(), windows.view_of(), prefs, [], 1).len() == 2
+    assert task_groups(apps.view_of(), windows.view_of(), prefs, [], 2).len() == 2
+    prefs.taskbar_monitor_mode = .ActiveMonitorOnly
+    assert task_groups(apps.view_of(), windows.view_of(), prefs, [], 1).len() == 1
+    let second = task_groups(apps.view_of(), windows.view_of(), prefs, [], 2)
+    assert second[0].windows.is_empty() && second[0].pinned
+    assert second[1].windows[0].hwnd == 2
+}
+
+test "taskbar drags reorder running apps and pin into the pinned run" {
+    let prefs = TaskbarPrefs.new()
+    prefs.toggle(r"C:\one.exe")
+    let apps: Vec<App> = []
+    let windows: Vec<TaskWindow> = [tbt_window(1, r"C:\two.exe", 1), tbt_window(2, r"C:\three.exe", 1)]
+    let order: Vec<str> = []
+    let first = task_groups(apps.view_of(), windows.view_of(), prefs, order, 1)
+    reorder_task_groups(mut prefs, mut order, move first, 2, 1)
+    let second = task_groups(apps.view_of(), windows.view_of(), prefs, order, 1)
+    assert second[1].windows[0].hwnd == 2
+    reorder_task_groups(mut prefs, mut order, move second, 1, 0)
+    assert prefs.taskbar_pins[0] == r"C:\three.exe"
+}
+
+test "taskbar Explorer windows skip an SDK folder shortcut" {
+    let sdk = App.new(Entry {
+        aliases: [],
+        kind: 1,
+        name: "Windows Software Development Kit",
+        path: r"C:\ProgramData\Start\Windows Software Development Kit.lnk",
+        identity: "C:\\Windows\\explorer.exe\n\"C:\\Program Files (x86)\\Windows Kits\\10\\\"",
+    })
+    let explorer = App.new(Entry {
+        aliases: [],
+        kind: 2,
+        name: "File Explorer",
+        path: "Microsoft.Windows.Explorer",
+        identity: "Microsoft.Windows.Explorer",
+    })
+    let w = tbt_window(42, r"C:\Windows\explorer.exe", 1)
+    w.aumid = .Some("Microsoft.Windows.Explorer")
+    let windows: Vec<TaskWindow> = [w]
+    let prefs = TaskbarPrefs.new()
+    let only_sdk: Vec<App> = [sdk.clone()]
+    let plain = task_groups(only_sdk.view_of(), windows.view_of(), prefs, [], 1)
+    assert plain.len() == 1 && plain[0].app.is_none()
+    assert plain[0].key == "Microsoft.Windows.Explorer"
+    let both: Vec<App> = [sdk, explorer]
+    let matched = task_groups(both.view_of(), windows.view_of(), prefs, [], 1)
+    assert matched.len() == 1 && matched[0].app == .Some(1)
+}
+
+test "taskbar keeps distinct Edge profiles apart" {
+    let edge = App.new(Entry {
+        aliases: [],
+        kind: 1,
+        name: "Microsoft Edge",
+        path: r"C:\ProgramData\Start\Microsoft Edge.lnk",
+        identity: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    })
+    edge.aumid = .Some("MSEdge")
+    let prefs = TaskbarPrefs.new()
+    prefs.taskbar_pins.push(edge.key.clone())
+    let apps: Vec<App> = [edge]
+    let windows: Vec<TaskWindow> = [
+        tbt_edge("MSEdge", 1),
+        tbt_edge("MSEdge.UserData.Profile4", 2),
+        tbt_edge("MSEdge.UserData.Profile4", 3),
+    ]
+    let list = task_groups(apps.view_of(), windows.view_of(), prefs, [], 1)
+    assert list.len() == 2
+    assert list[0].pinned && list[0].app == .Some(0) && list[0].windows.len() == 1
+    assert !list[1].pinned && list[1].app.is_none()
+    assert list[1].key == "MSEdge.UserData.Profile4" && list[1].windows.len() == 2
+}
+
+test "taskbar secondary tiles pin, group and show their shell name" {
+    let tile = "MicrosoftCorporationII.Windows365_8wekyb3d8bbwe!Windows365:da65eb6c-dd06-4892-ba91-67671a6820a5"
+    assert shell_aumid(tile) && pinnable_key(tile)
+    let bad: [str; 9] = [
+        "",
+        "window:123",
+        "NoBangHere",
+        "!MissingFamily",
+        "MissingApp!",
+        r"Pkg!App\..\evil",
+        "Pkg!App/bad",
+        "Pkg!App with space",
+        "Pkg!App\"quote",
+    ]
+    for s in bad { assert !shell_aumid(s) }
+    let prefs = TaskbarPrefs.new()
+    prefs.toggle(tile)
+    let w = tbt_window(901, r"C:\Program Files\WindowsApps\msrdc\msrdc.exe", 1)
+    w.aumid = .Some(tile.clone())
+    let apps: Vec<App> = []
+    let windows: Vec<TaskWindow> = [w]
+    let list = task_groups(apps.view_of(), windows.view_of(), prefs, [], 1)
+    assert list.len() == 1 && list[0].pinned && list[0].key == tile
+    assert list[0].windows.len() == 1
+    let names: Map<str, str> = Map.new()
+    assert list[0].name(apps.view_of(), names) == "Windows365"
+    names.insert(ascii_lower_str(tile), "testdevbox")
+    assert list[0].name(apps.view_of(), names) == "testdevbox"
+    let dragged = TaskbarPrefs.new()
+    dragged.toggle(r"C:\Apps\Alpha.exe")
+    let slots = task_groups(apps.view_of(), windows.view_of(), dragged, [], 1)
+    assert slots.len() == 2 && !slots[1].pinned
+    let order: Vec<str> = []
+    reorder_task_groups(mut dragged, mut order, move slots, 1, 0)
+    assert dragged.taskbar_pins == [tile, r"C:\Apps\Alpha.exe"]
+}
+
+test "taskbar rejects unsafe pin targets" {
+    let bad: [str; 5] = [
+        "https://example.invalid",
+        r"\\server\app.exe",
+        r"..\app.exe",
+        r"C:\file.cmd",
+        r"C:\x.exe -q",
+    ]
+    for s in bad {
+        assert !local_exe(s)
+        let prefs = TaskbarPrefs.new()
+        prefs.toggle(s)
+        assert prefs.taskbar_pins.is_empty()
+    }
+    assert local_exe(r"C:\Tools\editor.EXE")
+    assert !local_exe(r"C:\a\..\b.exe")
+}
+
+test "taskbar layout splits, merges and prunes pills" {
+    let a = TaskbarLayout.default_layout()
+    assert a.right == [[
+        TaskbarModule.Overflow,
+        TaskbarModule.Input,
+        TaskbarModule.QuickStatus,
+        TaskbarModule.Clock,
+        TaskbarModule.Phone,
+        TaskbarModule.Notifications,
+    ]]
+    a.split_pill(.AiUsage)
+    a.split_pill(.NowPlaying)
+    assert a.left == [[TaskbarModule.Weather], [TaskbarModule.NowPlaying], [TaskbarModule.AiUsage]]
+    a.insert_into_pill(.NowPlaying, .Left, 2, 1)
+    assert a.left[1] == [TaskbarModule.AiUsage, TaskbarModule.NowPlaying]
+    a.merge_with_prev(.AiUsage)
+    assert a.left[0] == [TaskbarModule.Weather, TaskbarModule.AiUsage, TaskbarModule.NowPlaying]
+    a.set_separate_preset()
+    assert a.grouping_mode() == PillGrouping.Separate
+    a.merge_with_next(.Weather)
+    assert a.left[0] == [TaskbarModule.Weather, TaskbarModule.AiUsage]
+    a.set_grouped_preset()
+    assert a == TaskbarLayout.default_layout()
+    a.insert_new_pill(.Apps, .Left, 0)
+    assert a.center.is_empty()
+    a.hide(.Apps)
+    assert a.left.len() == 1
+}
+
+test "taskbar modules move across every zone and reset" {
+    let prefs = TaskbarPrefs.new()
+    let modules = taskbar_modules()
+    let sections = taskbar_sections()
+    for m in modules {
+        for z in sections {
+            prefs.layout.insert(m, z, 0)
+            assert prefs.layout.locate(m) == .Some(ModulePosition { section: z, pill: 0, slot: 0 })
+            prefs.layout.insert(m, z, TASKBAR_END)
+            let flat = tb_flat(prefs.layout.zone(z))
+            assert flat[flat.len() - 1] == m
+            let total = tb_flat(prefs.layout.left).len() + tb_flat(prefs.layout.center).len() + tb_flat(prefs.layout.right).len()
+            assert total == 10
+        }
+    }
+    assert prefs.layout.center.is_empty() && prefs.layout.left.is_empty()
+    prefs.reset_layout()
+    assert prefs.layout == TaskbarLayout.default_layout()
+}
+
+test "taskbar prefs round trip and keep unrelated board fields" {
+    let v = tbt_json("{\"taskbar_size\":\"Compact\",\"other\":7}")
+    let fields = v.clone()
+    let prefs = TaskbarPrefs.read(mut fields) ?? TaskbarPrefs.new()
+    assert prefs.size == TaskbarSize.Compact
+    assert fields.get("taskbar_size").is_none() && fields.u64_field("other") == .Some(7)
+    prefs.ai_usage_show_left = true
+    prefs.ai_pill_style = .ConcentricRings
+    prefs.select_window("Codex", "5h Session")
+    prefs.notification_badge_color = .Purple
+    prefs.set_promoted("onedrive", true)
+    prefs.set_promoted("microphone", false)
+    prefs.set_visibility(.Clock, .Monitors([17, 18]))
+    prefs.set_visibility(.Apps, .PrimaryOnly)
+    prefs.clock.show_date = false
+    prefs.touch_keyboard = .Always
+    prefs.pen_ink = .Never
+    prefs.input_switcher_native = true
+    prefs.write(mut v)
+    assert tbt_prefs(v) == prefs
+    assert v.u64_field("other") == .Some(7)
+    prefs.reset_defaults()
+    assert prefs.ai_usage_selected.is_empty() && prefs.module_visibility.is_empty()
+    assert prefs.tray_promoted == ["onedrive"]
+    assert !prefs.clock.show_date
+}
+
+test "taskbar prefs reject malformed fields" {
+    let bad: [str; 6] = [
+        "{\"taskbar_size\":\"Huge\"}",
+        "{\"taskbar_pins\":[\"https://example.invalid\"]}",
+        "{\"layout\":{\"left\":[\"Nope\"]}}",
+        "{\"layout\":[]}",
+        "{\"clock\":{\"show_seconds\":1}}",
+        "{\"module_visibility\":{\"Clock\":\"Sometimes\"}}",
+    ]
+    for text in bad {
+        let v = tbt_json(text)
+        assert TaskbarPrefs.read(mut v).is_none()
+    }
+}
+
+test "taskbar widget prefs upgrade and customize" {
+    let old = tbt_json("{\"taskbar_pins\":[\"C:\\\\Tools\\\\editor.exe\"],\"taskbar_monitor_mode\":\"ActiveMonitorOnly\",\"taskbar_widgets\":[\"Weather\",\"Phone\"]}")
+    let p = tbt_prefs(old)
+    assert p.layout.left == [[TaskbarModule.Weather, TaskbarModule.Phone]]
+    assert p.layout.grouping_mode() == PillGrouping.Grouped
+    p.toggle_widget(.AiUsage)
+    p.move_widget(.AiUsage, -1)
+    p.move_widget(.Weather, -1)
+    p.move_widget(.Phone, 1)
+    assert p.layout.left == [[TaskbarModule.Weather, TaskbarModule.AiUsage, TaskbarModule.Phone]]
+    p.toggle_widget(.Phone)
+    p.toggle_widget(.Weather)
+    p.toggle_widget(.AiUsage)
+    p.layout.set_separate_preset()
+    p.write(mut old)
+    assert old.bool_field("left_pill_separate") == .Some(true)
+    assert tbt_prefs(old) == p
+    assert p.taskbar_pins == [r"C:\Tools\editor.exe"]
+    assert p.taskbar_monitor_mode == TaskbarMonitorMode.ActiveMonitorOnly
+}
+
+test "taskbar legacy separate pills keep hidden widgets hidden" {
+    let v = tbt_json("{\"taskbar_widgets\":[\"Phone\",\"Weather\",\"Phone\"],\"left_pill_separate\":true}")
+    let p = tbt_prefs(v)
+    assert p.layout.left == [[TaskbarModule.Phone], [TaskbarModule.Weather]]
+    assert p.layout.center == [[TaskbarModule.Apps]]
+    assert p.layout.right == [
+        [TaskbarModule.Overflow],
+        [TaskbarModule.Input],
+        [TaskbarModule.QuickStatus],
+        [TaskbarModule.Clock],
+        [TaskbarModule.Notifications],
+    ]
+    assert p.layout.grouping_mode() == PillGrouping.Separate
+}
+
+test "taskbar flat and nested pills migrate" {
+    let flat = tbt_prefs(tbt_json("{\"layout\":{\"left\":[\"Weather\",\"Phone\",\"Weather\"],\"center\":[\"Apps\",\"Phone\"],\"right\":[]},\"left_pill_separate\":false}"))
+    assert flat.layout.left == [[TaskbarModule.Weather, TaskbarModule.Phone]]
+    assert flat.layout.center == [[TaskbarModule.Apps]] && flat.layout.right.is_empty()
+    let split = tbt_prefs(tbt_json("{\"layout\":{\"left\":[\"Weather\",\"Phone\",\"Weather\"],\"center\":[\"Apps\",\"Phone\"],\"right\":[]},\"left_pill_separate\":true}"))
+    assert split.layout.left == [[TaskbarModule.Weather], [TaskbarModule.Phone]]
+    let v = tbt_json("{\"taskbar_layout\":{\"left\":[[],[\"Phone\",\"Weather\"],[\"Weather\"],[\"AiUsage\"]],\"center\":[[\"Apps\"]],\"right\":[[\"Phone\"],[]]},\"left_pill_separate\":true}")
+    let nested = tbt_prefs(v)
+    assert nested.layout.left == [[TaskbarModule.Phone, TaskbarModule.Weather], [TaskbarModule.AiUsage]]
+    assert nested.layout.grouping_mode() == PillGrouping.Custom
+    assert nested.layout.right.is_empty()
+    let fields = v.clone()
+    assert TaskbarPrefs.read(mut fields).is_some()
+    nested.write(mut fields)
+    assert tbt_prefs(fields) == nested
+}
+
+test "taskbar module visibility follows the monitor" {
+    let p = TaskbarPrefs.new()
+    let primary = BarMonitor { id: 57, primary: 1 }
+    let secondary = BarMonitor { id: 72 }
+    assert p.is_visible_on(.Apps, primary) && p.is_visible_on(.Apps, secondary)
+    p.set_visibility(.Apps, .PrimaryOnly)
+    assert p.is_visible_on(.Apps, primary) && !p.is_visible_on(.Apps, secondary)
+    p.set_visibility(.Apps, .Monitors([72]))
+    assert !p.is_visible_on(.Apps, primary) && p.is_visible_on(.Apps, secondary)
+    p.set_visibility(.Apps, .Monitors([]))
+    assert !p.is_visible_on(.Apps, primary) && !p.is_visible_on(.Apps, secondary)
+    assert p.is_visible_on(.Weather, secondary)
+}
+
+test "taskbar clock formats and cadence" {
+    let c = ClockPrefs {}
+    let now = BarClock { hour: 14, minute: 38, day: 16, month: 12, year: 2026 }
+    assert c.lines(now, 22) == ClockLines { time: "14:38", date: .Some("16.12.2026") }
+    assert c.interval(false) == 60 && c.interval(true) == 1
+    c.show_seconds = true
+    c.show_year = false
+    assert c.interval(false) == 1
+    assert c.lines(now, 22) == ClockLines { time: "14:38:22", date: .Some("16.12.") }
+    c.use_24h = false
+    c.show_date = false
+    assert c.lines(now, 22) == ClockLines { time: "2:38:22 PM" }
+    c.show_seconds = false
+    assert c.lines(now, 22).time == "2:38 PM"
+    assert c.lines(BarClock { hour: 0, minute: 5 }, 0).time == "12:05 AM"
+    assert c.lines(BarClock { hour: 12, minute: 5 }, 0).time == "12:05 PM"
+}
+
+test "taskbar badge colors keep readable ink" {
+    assert NotificationBadgeColor.parse("Teal").is_none()
+    let all = notification_badge_colors()
+    for c in all { assert NotificationBadgeColor.parse(c.name()) == .Some(c) }
+    assert NotificationBadgeColor.Red.rgb_hex(true, 0) == 0xd13438
+    assert !NotificationBadgeColor.Red.use_dark_text(false, 0)
+    assert NotificationBadgeColor.SystemAccent.use_dark_text(false, 0xffffd700)
+    assert !NotificationBadgeColor.SystemAccent.use_dark_text(false, 0x000080)
+}
+
+test "taskbar strips follow physical dpi" {
+    let dpis: [u32; 4] = [96, 120, 144, 192]
+    let heights: [i32; 4] = [54, 68, 81, 108]
+    for i in 0..dpis.len() {
+        let r = tbt_monitor(dpis[i]).strip(TaskbarSize.Normal.metrics().strip_h)
+        assert r.x == -1920 && r.width() == 1920 && r.bottom == 880
+        assert r.height() == heights[i]
+    }
+    assert TaskbarSize.Compact.metrics().strip_h == 44.0
+}
+
+test "taskbar flyouts center above the bar and clamp" {
+    let m = tbt_monitor(144)
+    let bar = BarRect { x: -1920, y: 720, right: 0, bottom: 801 }
+    let r = m.above(bar, -960, 812.0, 440.0)
+    assert r.x + r.width() / 2 == -960
+    assert r.bottom == 714
+    let big = m.above(bar, -50, 1600.0, 1000.0)
+    assert big.x == -1862 && big.y == -200 && big.right == -18
+    let start = m.start_bounds(bar, 1044.0, 850.0)
+    assert start.bottom == bar.y - m.px(8.0)
+    assert start.x >= m.work.x && start.right <= m.work.right && start.y >= m.work.y
+}
+
+test "taskbar Start cards leave a fixed phone gap" {
+    let dpis: [u32; 5] = [96, 120, 144, 168, 192]
+    let width = window_client_width(MIN_MEDIUM, true)
+    let bar = BarRect { x: -4000, y: 900, right: 0, bottom: 1000 }
+    for dpi in dpis {
+        let m = tbt_monitor(dpi)
+        m.work.x = -4000
+        m.work.right = 0
+        let cards = m.start_cards(bar, width, 600.0, true)
+        let phone = cards.phone ?? BarRect {}
+        assert phone.x - cards.start.right == m.px(PHONE_GAP)
+        assert phone.width() == m.px(PHONE_PANEL_W)
+        assert phone.y == cards.start.y && phone.bottom == cards.start.bottom
+        assert phone.right - cards.start.x == m.px(width - FRAME_MARGIN)
+        m.work.x = -300
+        assert m.start_cards(bar, width, 600.0, true).phone.is_none()
+    }
+}
+
+test "taskbar Start resize snaps columns and clamps height" {
+    let top = snap_start_resize(.Top, 6, 760.0, 99.0, -40.0, true, 1920.0, 1020.0)
+    assert top == StartDimensions { columns: 6, height: 800.0 }
+    assert snap_start_resize(.Top, 6, 760.0, 0.0, 500.0, true, 1920.0, 1020.0).height == MIN_HEIGHT
+    assert snap_start_resize(.Top, 6, 760.0, 0.0, -600.0, true, 1920.0, 1020.0).height == 1020.0
+    assert snap_start_resize(.Right, 6, 760.0, 58.0, 0.0, true, 1920.0, 1020.0).columns == 7
+    assert snap_start_resize(.Left, 6, 760.0, -58.0, 0.0, true, 1920.0, 1020.0).columns == 7
+    assert snap_start_resize(.Right, 6, 760.0, -116.0, 0.0, true, 1920.0, 1020.0).columns == 4
+    let corner = snap_start_resize(.TopLeft, 6, 760.0, -58.0, -30.0, false, 1920.0, 1020.0)
+    assert corner == StartDimensions { columns: 7, height: 790.0 }
+    let other = snap_start_resize(.TopRight, 6, 760.0, 58.0, 40.0, false, 1920.0, 1020.0)
+    assert other == StartDimensions { columns: 7, height: 720.0 }
+}
+
+test "taskbar Start waits for its cards before sliding" {
+    let r = BarRect { y: 187, bottom: 1018 }
+    let anim = StartAnim.Closed
+    anim.open(tbt_ms(0), 1, r, true)
+    anim.stage_open(1080)
+    assert anim.waiting()
+    let cancelled = anim
+    cancelled.close(tbt_ms(20), 1, r, true)
+    assert cancelled == StartAnim.Closed
+    let late = anim
+    assert !late.wait_for_cards(tbt_ms(500), false)
+    assert late.step(tbt_ms(720)).offset == 0.0
+    assert anim.wait_for_cards(tbt_ms(80), false)
+    assert anim.step(tbt_ms(80)).offset == 892.0
+    assert !anim.wait_for_cards(tbt_ms(100), true)
+    assert anim.step(tbt_ms(100)).offset == 892.0
+    assert !anim.wait_for_cards(tbt_ms(140), false)
+    assert tbt_near(anim.step(tbt_ms(210)).offset, 27.875)
+    assert anim.step(tbt_ms(320)).offset == 0.0
+}
+
+test "taskbar Start slide reverses from its current offset" {
+    let r = BarRect { y: 123, bottom: 763 }
+    let a = StartAnim.Closed
+    a.open(tbt_ms(0), 7, r, true)
+    assert a.step(tbt_ms(0)).offset == 640.0
+    assert tbt_near(a.step(tbt_ms(110)).offset, 20.0)
+    assert a.step(tbt_ms(220)).offset == 0.0
+    assert a == StartAnim.Open(7)
+    a.close(tbt_ms(220), 7, r, true)
+    let mid = a.step(tbt_ms(295)).offset
+    assert tbt_near(mid, 80.0)
+    a.open(tbt_ms(295), 7, r, true)
+    assert a.step(tbt_ms(295)).offset == mid
+    a.close(tbt_ms(515), 7, r, true)
+    assert a.step(tbt_ms(665)).offset == 640.0
+    assert a == StartAnim.Closed
+}
+
+test "taskbar reduced motion has no transition frames" {
+    let a = StartAnim.Closed
+    a.open(tbt_ms(0), 1, BarRect { bottom: 720 }, false)
+    assert !a.moving() && a.step(tbt_ms(0)) == StartFrame {}
+    a.close(tbt_ms(0), 1, BarRect {}, false)
+    assert a == StartAnim.Closed
+    let t = MotionTrack.fixed(3.0)
+    assert !t.step(tbt_ms(0), 9.0, 200.0, false) && t.value == 9.0
+}
+
+test "taskbar tracks ease out and settle on target" {
+    let t = MotionTrack.fixed(0.0)
+    assert t.step(tbt_ms(0), 100.0, 200.0, true)
+    assert t.value == 0.0
+    assert t.step(tbt_ms(100), 100.0, 200.0, true)
+    assert tbt_near(t.value, 87.5)
+    assert !t.step(tbt_ms(200), 100.0, 200.0, true)
+    assert t.value == 100.0
+}
+
+test "taskbar slots fade in and closed apps leave a ghost" {
+    let bar = BarMotion {}
+    let m = TaskbarSize.Normal.metrics()
+    let pinned = TaskGroup { key: "a", pinned: true }
+    let running = TaskGroup { key: "b", windows: [tbt_window(1, r"C:\b.exe", 1)] }
+    let one: Vec<TaskGroup> = [pinned.clone()]
+    assert !bar.reconcile(tbt_ms(0), one, m, true, { g => TaskIcon.Missing })
+    assert bar.apps[0].presence.value == 1.0
+    bar.initialized = true
+    let two: Vec<TaskGroup> = [pinned, running]
+    assert bar.reconcile(tbt_ms(10), two, m, true, { g => TaskIcon.Missing })
+    let at = bar.app_index("b") ?? 99
+    assert bar.apps[at].x.value == m.pitch && bar.apps[at].presence.value == 0.0
+    assert !bar.reconcile(tbt_ms(400), two, m, true, { g => TaskIcon.Missing })
+    assert bar.apps[at].presence.value == 1.0
+    assert bar.apps[at].indicator.value == m.ind_idle_w
+    assert bar.reconcile(tbt_ms(410), one, m, true, { g => TaskIcon.Missing })
+    assert bar.ghosts() == [at]
+    assert !bar.reconcile(tbt_ms(700), one, m, true, { g => TaskIcon.Missing })
+    assert bar.app_index("b").is_none() && bar.apps.len() == 1
+}
+
+test "taskbar presses bounce and flyouts enter" {
+    let m = TaskbarMotion {}
+    m.press(1, "app", true, tbt_ms(0))
+    assert m.active() && m.bounce(1, "app").scale == 1.0
+    m.advance(tbt_ms(60), true, .Normal, 0, 0)
+    assert tbt_near(m.bounce(1, "app").scale, 0.84)
+    assert m.bounce(1, "app").dy < 0.0
+    assert m.bounce(2, "app") == BounceFrame {}
+    m.advance(tbt_ms(240), true, .Normal, 0, 0)
+    assert m.bounce(1, "app") == BounceFrame {}
+    m.open(.Preview, tbt_ms(300), true)
+    assert m.entrance() == EntranceFrame { dy: 8.0, alpha: 0.0 }
+    m.advance(tbt_ms(430), true, .Normal, 0, 0)
+    assert m.entrance() == EntranceFrame {}
+}
+
+test "taskbar badge pops only when its count grows" {
+    let m = TaskbarMotion {}
+    assert m.bell_x(true) == 302.0 && m.bell_x(false) == 216.0
+    m.advance(tbt_ms(0), true, .Normal, 1, 1)
+    assert m.badge_scale() == 1.0
+    m.advance(tbt_ms(10), true, .Normal, 2, 2)
+    assert tbt_near(m.badge_scale(), 0.6)
+    m.advance(tbt_ms(200), true, .Normal, 2, 2)
+    assert m.badge_scale() == 1.0
+    m.advance(tbt_ms(210), true, .Normal, 1, 1)
+    assert m.badge_scale() == 1.0
+}
+
+test "taskbar preview slots match popup pixels at each dpi" {
+    let dpis: [u32; 4] = [96, 120, 144, 192]
+    for dpi in dpis {
+        let m = tbt_monitor(dpi)
+        let two = preview_slot_rects(448.0, dpi, 2, 48.0)
+        assert two.offset == 0.0 && two.cards.len() == 2 && two.radius == m.px(6.0)
+        for i in 0..two.cards.len() {
+            let left = 216.0 * i.to_f32()
+            assert two.cards[i].thumb == BarRect {
+                x: m.px(16.0 + left),
+                y: m.px(36.0),
+                right: m.px(216.0 + left),
+                bottom: m.px(156.0),
+            }
+        }
+        let many = preview_slot_rects(448.0, dpi, 8, 324.0)
+        assert many.cards.len() == 3
+        assert many.cards[0].index == 1 && many.cards[2].index == 3
+        assert many.clip.x == m.px(8.0) && many.clip.right == m.px(440.0)
+        assert many.cards[0].thumb.x == m.px(-92.0)
+        assert many.cards[2].thumb.right == m.px(540.0)
+    }
+}
+
+test "taskbar preview scroll clamps when a group shrinks" {
+    let end = preview_slot_rects(448.0, 96, 5, 9999.0)
+    assert end.offset == 648.0 && end.cards[0].index == 3
+    assert end.cards[end.cards.len() - 1].thumb.right == 432
+    let first = preview_slot_rects(448.0, 96, 1, end.offset)
+    assert first.offset == 0.0 && first.cards.len() == 1
+    assert preview_slot_rects(448.0, 96, 0, 0.0).cards.is_empty()
+}
+
+test "taskbar preview hover hits whole cards only" {
+    let bounds = BarRect { x: 100, y: 200, right: 548, bottom: 364 }
+    assert hovered_preview_card(bounds, 96, 2, 0.0, 110, 260) == .Some(0)
+    assert hovered_preview_card(bounds, 96, 2, 0.0, 330, 260) == .Some(1)
+    assert hovered_preview_card(bounds, 96, 2, 0.0, 102, 260).is_none()
+    assert hovered_preview_card(bounds, 96, 0, 0.0, 110, 260).is_none()
+    assert hovered_preview_card(bounds, 96, 2, 0.0, 50, 260).is_none()
+}
+
+priv fn tbt_tile(hwnd: u64, x: i32, y: i32, right: i32, bottom: i32) -> TaskWindow {
+    let w = tbt_window(hwnd, "tile.exe", 1)
+    w.pid = hwnd.to_u32()
+    w.frame = BarRect { x: x, y: y, right: right, bottom: bottom }
+    w
+}
+
+test "taskbar snap groups find tiled windows and skip floating ones" {
+    let m = BarMonitor {
+        id: 1,
+        bounds: BarRect { right: 1920, bottom: 1080 },
+        work: BarRect { right: 1920, bottom: 1032 },
+        dpi: 96,
+        primary: 1,
+    }
+    let monitors: Vec<BarMonitor> = [m]
+    let all: Vec<TaskWindow> = [
+        tbt_tile(10, 0, 0, 960, 1032),
+        tbt_tile(11, 960, 0, 1920, 516),
+        tbt_tile(12, 960, 516, 1920, 1032),
+        tbt_tile(13, 300, 120, 1100, 820),
+    ]
+    let left = TaskGroup { key: "a", windows: [all[0].clone()] }
+    let found = snap_groups_for(left, all.view_of(), monitors.view_of())
+    assert found.len() == 1 && found[0].windows.len() == 3
+    assert found[0].windows[0].hwnd == 10 && found[0].windows[1].hwnd == 11 && found[0].windows[2].hwnd == 12
+    let floating = TaskGroup { key: "b", windows: [all[3].clone()] }
+    assert snap_groups_for(floating, all.view_of(), monitors.view_of()).is_empty()
+    let same_app = TaskGroup { key: "a", windows: [all[0].clone(), all[1].clone()] }
+    assert snap_groups_for(same_app, all.view_of(), monitors.view_of()).len() == 1
+    let popup = TaskbarPopup.new(.Preview, 1, "a")
+    popup.bounds = BarRect { right: 448, bottom: 164 }
+    assert popup.set_sources(.Some(left), all.view_of(), monitors.view_of(), 96)
+    let slots = popup.thumb_slots()
+    assert popup.cards.len() == 2 && slots.len() == 4
+    assert slots[0].id == preview_slot_id(0, 0) && slots[3].id == preview_slot_id(1, 2)
+}
+
+test "taskbar snap tiles keep a gap inside the thumbnail" {
+    let work = BarRect { right: 2000, bottom: 1000 }
+    let thumb = BarRect { x: 16, y: 36, right: 216, bottom: 156 }
+    let left = map_snap_tile(BarRect { right: 1000, bottom: 1000 }, work, thumb, 4, 4)
+    let right = map_snap_tile(BarRect { x: 1000, right: 2000, bottom: 1000 }, work, thumb, 4, 4)
+    assert left.x == thumb.x + 4 && right.right == thumb.right - 4
+    assert left.right < right.x
+}
+
+test "taskbar peek waits, switches at once and clears" {
+    let peek = PeekState {}
+    assert peek.step(.Some(0), tbt_ms(0)) == PeekAction.Wait(PEEK_DELAY_NS)
+    assert peek.step(.Some(0), tbt_ms(120)) == PeekAction.Wait(180000000)
+    assert peek.step(.Some(0), tbt_ms(310)) == PeekAction.Activate(0)
+    assert peek.step(.Some(1), tbt_ms(320)) == PeekAction.Activate(1)
+    assert peek.step(.None, tbt_ms(330)) == PeekAction.Clear
+    assert peek.step(.None, tbt_ms(340)) == PeekAction.Idle
+}
+
+test "taskbar live previews need the exact window identity" {
+    let p = TaskbarPopup.new(.Preview, 1, "")
+    let w = TaskWindow { hwnd: 42, pid: 13 }
+    assert p.preview_source(0, 0, w, false) == PreviewSource.Fallback("Preview unavailable")
+    p.live.push(LiveThumb { id: preview_slot_id(0, 0), window: WindowId { hwnd: 42, pid: 13 } })
+    assert p.preview_source(0, 0, w, false) == PreviewSource.Live
+    w.is_minimized = true
+    assert p.preview_source(0, 0, w, false) == PreviewSource.Live
+    w.pid = 14
+    p.synthetic.push(WindowId { hwnd: 42, pid: 14 })
+    assert p.preview_source(0, 0, w, false) == PreviewSource.Fallback("Minimized")
+    assert p.preview_source(0, 0, w, true) == PreviewSource.Synthetic
+}
+
+test "taskbar calendar grids start on Monday" {
+    let d = CalDay.new(2026, 12, 16)
+    assert d.weekday() == 2
+    let grid = d.grid()
+    assert grid.len() == 42
+    assert grid[0] == CalDay.new(2026, 11, 30) && grid[41] == CalDay.new(2027, 1, 10)
+    assert CalDay.new(2024, 2, 1).days() == 29 && CalDay.new(1900, 2, 1).days() == 28
+    assert d.month_at(1) == CalDay.new(2027, 1, 1) && d.month_at(-12) == CalDay.new(2025, 12, 1)
+    assert CalDay.new(2027, 1, 1).step(false) == CalDay.new(2026, 12, 31)
+    assert BarClock { month: 0, day: 0, year: 0 }.today() == CalDay.new(1, 1, 1)
+    let event = Appointment { start: CalDay.new(2026, 12, 30), end: CalDay.new(2027, 1, 2) }
+    assert event.includes(CalDay.new(2027, 1, 1)) && !event.includes(CalDay.new(2027, 1, 3))
+}
+
+test "taskbar calendar events treat the end as exclusive" {
+    provide { win32.Kernel32Time } {
+        // 2026-12-16 00:00 UTC, one whole day.
+        let a = Appointment.from_event(1797379200, 1797465600, true, .None)
+        assert a.is_some()
+        if a is .Some(e) {
+            assert e.start == CalDay.new(2026, 12, 16) && e.end == e.start
+            assert e.time == "All day" && e.title == "Busy"
+        }
+    }
+}
+
+test "taskbar notice swipes dismiss past a third of the card" {
+    let r = RightState.fixture()
+    let id = NoticeSource.Toast(42)
+    assert r.drag_notice(id, 3.0, 2.0, 0.0).is_none() && r.notice_drag.is_none()
+    assert r.drag_notice(id, 40.0, 5.0, 0.0).is_none()
+    assert r.drag_notice(id, 60.0, 200.0, 0.0).is_none()
+    assert r.notice_offset(id).dx == 60.0
+    assert r.notice_offset(NoticeSource.Toast(43)) == NoticeOffset {}
+    assert r.finish_notice_drag(id, tbt_ms(0)) == RightCommand.Idle
+    assert r.toasts.len() == 2 && r.consume_click_suppress(tbt_ms(100))
+    assert !r.consume_click_suppress(tbt_ms(110))
+    let _ = r.drag_notice(id, 200.0, 0.0, 0.0)
+    assert r.finish_notice_drag(id, tbt_ms(200)) == RightCommand.RemoveToasts([42])
+    assert r.toasts.len() == 1
+    assert !r.consume_click_suppress(tbt_ms(400))
+}
+
+test "taskbar vertical notice drags scroll" {
+    let r = RightState.fixture()
+    let id = NoticeSource.Toast(42)
+    assert r.drag_notice(id, 1.0, -20.0, 30.0) == .Some(50.0)
+    assert r.drag_notice(id, 90.0, 100.0, 70.0) == .Some(0.0)
+    assert r.finish_notice_drag(id, tbt_ms(0)) == RightCommand.Idle
+    assert r.toasts.len() == 2
+}
+
+test "taskbar notice groups collapse, expand and dismiss" {
+    let r = RightState.fixture()
+    assert group_notices(r.toasts) == [[0], [1]]
+    r.grouped_fixture()
+    assert group_notices(r.toasts) == [[0, 1, 2, 3]]
+    r.toggle_group("Outlook")
+    assert r.expanded == ["Outlook"]
+    let ids: Vec<NoticeSource> = []
+    for n in r.toasts { ids.push(n.id) }
+    let _ = r.drag_group("Outlook", 150.0, 0.0, 0.0)
+    assert r.group_offset("Outlook").dx == 150.0
+    assert r.finish_group_drag("Outlook", ids) == RightCommand.RemoveToasts([42, 50, 51, 52])
+    assert r.toasts.is_empty() && r.expanded.is_empty()
+    assert r.badge(140) == 99
+    r.dnd = true
+    assert r.badge(5) == 0
+    r.reset()
+    assert r.dnd && r.tray.is_empty()
+}
+
+test "taskbar controls clamp and route output changes to Settings" {
+    let r = RightState.fixture()
+    assert r.set_volume(140) == RightCommand.Volume(100)
+    assert r.set_brightness(-5) == RightCommand.Brightness(0)
+    assert r.toggle_mute() == RightCommand.Mute(true)
+    assert r.choose(true, "cs") == RightCommand.Layout("cs")
+    assert r.controls.layouts[1].selected && !r.controls.layouts[0].selected
+    assert r.choose(false, "b") == RightCommand.Idle && r.controls.outputs[1].selected
+    r.attached = true
+    assert r.choose(false, "a") == RightCommand.Settings(4) && r.controls.outputs[1].selected
+    assert r.choose(true, "missing") == RightCommand.Idle
+    assert r.refresh_on_open(.Overflow) == RightCommand.RefreshTray
+    let blank = RightState {}
+    assert blank.set_volume(5) == RightCommand.Idle && blank.toggle_mute() == RightCommand.Idle
+    assert blank.set_brightness(5) == RightCommand.Idle
+}
+
+test "taskbar input layouts expose their metadata" {
+    let r = RightState.fixture()
+    assert r.controls.layouts[1].metadata() == ChoiceText { code: "CES", language: "Čeština", layout: "České" }
+    assert ControlChoice {}.metadata().code == "IME"
+    assert InputAccessoryMode.Auto.visible(true) && !InputAccessoryMode.Auto.visible(false)
+    assert InputAccessoryMode.Always.visible(false) && !InputAccessoryMode.Never.visible(true)
+}
+
+test "taskbar tray choices override Explorer and attention" {
+    let items: Vec<TrayItem> = [
+        TrayItem.new("Windows Update pending", false),
+        TrayItem.new("Microphone in use", false),
+        TrayItem.new("Location in use", false),
+        TrayItem.new("Security", true),
+    ]
+    for item in items {
+        let p = TaskbarPrefs.new()
+        assert item.promoted(p) && item.urgent == (item.key != "security")
+        p.set_promoted(item.key, false)
+        assert !item.promoted(p)
+        p.set_promoted(item.key, true)
+        assert item.promoted(p) && p.tray_demoted.is_empty()
+    }
+    let p = TaskbarPrefs.new()
+    let drive = TrayItem.new("OneDrive\nUp to date", false)
+    assert !drive.promoted(p)
+    p.set_promoted(drive.key, true)
+    assert TrayItem.new(" ONEDRIVE - syncing", false).promoted(p)
+    assert RightState.fixture().hidden_count(p) == 12
+}
+
+test "taskbar tray metadata prefers tooltips over ambiguous stems" {
+    let item = TrayItem.new("OneDrive - Syncing\n3 files", false)
+    let entries: Vec<TrayMeta> = [
+        TrayMeta.new(r"C:\OneDrive.exe", "", false),
+        TrayMeta.new(r"D:\OneDrive.exe", "", true),
+    ]
+    item.match_metadata(entries)
+    assert item.exe_path.is_none()
+    entries.push(TrayMeta.new(r"D:\Client.exe", " ONEDRIVE: Ready ", true))
+    item.match_metadata(entries)
+    assert item.key == "onedrive" && item.os_promoted
+    assert item.exe_path == .Some(r"D:\Client.exe")
+}
+
+test "taskbar language buttons are not tray icons" {
+    let names: [str; 4] = ["CES", "ENG", "DEU", "EN"]
+    for n in names {
+        let item = TrayItem.new(n, true)
+        assert item.is_language_button()
+        item.exe_path = .Some(r"C:\Windows\Explorer.EXE")
+        assert item.is_language_button()
+        item.exe_path = .Some(r"C:\Tools\VPN.exe")
+        assert !item.is_language_button()
+    }
+    assert !TrayItem.new("Mic", true).is_language_button()
+    assert !TrayItem.new("OneDrive", true).is_language_button()
+}
+
+test "taskbar badge help reads localized counts" {
+    assert parse_taskbar_badge_help("").is_none()
+    assert parse_taskbar_badge_help("0 unread").is_none()
+    assert parse_taskbar_badge_help("Žádné nové").is_none()
+    assert parse_taskbar_badge_help("3 unread messages") == .Some(Mark.Count(3))
+    assert parse_taskbar_badge_help("99+ unread") == .Some(Mark.Count(100))
+    assert parse_taskbar_badge_help("New activity") == .Some(Mark.Dot)
+    assert combine_marks(.Some(.Dot), .Some(.Count(2))) == .Some(Mark.Count(2))
+    assert combine_marks(.Some(.Count(5)), .Some(.Count(2))) == .Some(Mark.Count(5))
+}
+
+test "taskbar notices match apps across channels and vendors" {
+    assert app_matches_notice("T3 Code", "T3 Code (Beta)")
+    assert app_matches_notice("Outlook", "Microsoft Outlook")
+    assert !app_matches_notice("Out", "Outlook") && !app_matches_notice("", "")
+    let apps: Vec<App> = [tbt_app(r"C:\Tools\Mail.exe")]
+    let windows: Vec<TaskWindow> = [tbt_window(7, r"C:\Tools\mail.exe", 1)]
+    let n = Notice { id: NoticeSource.Toast(1), app: "Fixture" }
+    let direct = match resolve_notice(n, apps.view_of(), windows.view_of(), .None) {
+        .Window(w) => w.hwnd == 7
+        _ => false
+    }
+    assert direct
+    let none: Vec<TaskWindow> = []
+    let launched = match resolve_notice(n, apps.view_of(), none.view_of(), .None) {
+        .App(i) => i == 0
+        _ => false
+    }
+    assert launched
+    let badges: Map<str, Mark> = Map.new()
+    badges.insert(r"c:\other\mail.exe", Mark.Count(4))
+    assert badge_for_app(badges, apps[0], none.view_of()) == .Some(Mark.Count(4))
+    let g = TaskGroup { key: r"C:\Tools\mail.exe", windows: [windows[0].clone()] }
+    assert badge_for_group(badges, g, apps.view_of()) == .Some(Mark.Count(4))
+}
+
+test "taskbar drags follow the pointer inside the strip" {
+    let d = TaskDrag.new(1, "a", 1, 60.0, 44.0, 4)
+    assert d.target == 2 && d.x(44.0) == 104.0
+    let far = TaskDrag.new(1, "a", 1, 900.0, 44.0, 4)
+    assert far.target == 3 && far.x(44.0) == 132.0
+    let back = TaskDrag.new(1, "a", 1, -900.0, 44.0, 4)
+    assert back.target == 0 && back.x(44.0) == 0.0
+}

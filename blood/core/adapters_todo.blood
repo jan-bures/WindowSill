@@ -1,0 +1,1238 @@
+namespace core
+
+// To Do tile source. Port of `src/adapters/todo.rs` and `src/adapters/todo_replica.rs`.
+//
+// Three local sources feed the same views, and none of them touches the network:
+//   1. a summary JSON file the user picked, or that the desktop app exports
+//   2. the "to-do-or-not-to-do" desktop replica (`cache.sqlite`, snapshot plus event tail)
+//   3. Microsoft To Do's cache (`todosqlite.db`), only when a grant names it
+//
+// The databases are opened read-only. Titles leave this file only when the grant allows it.
+
+pub const TODO_SCHEMA: str = "windowsill.todo-summary.v1"
+pub const TODO_LEGACY_SCHEMA: str = "fluent-metro.todo-summary.v1"
+/// Seconds a summary stays valid.
+pub const TODO_TTL: u64 = 900u64
+/// Seconds between checks of a picked file.
+pub const TODO_INTERVAL: u64 = 60u64
+/// Seconds between checks of an automatic source.
+pub const TODO_AUTO_INTERVAL: u64 = 5u64
+priv const TODO_MAX_JSON: u64 = 262144u64
+priv const TODO_MAX_ROWS: u64 = 100000u64
+priv const TODO_MAX_BYTES: u64 = 134217728u64
+priv const TODO_PACKAGE: str = "Microsoft.Todos_8wekyb3d8bbwe"
+priv const TODO_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+// ---------------------------------------------------------------------------------------------
+// Civil dates
+// ---------------------------------------------------------------------------------------------
+
+/// A calendar date. `days` counts whole days, so it can be compared across months and years.
+@derive(Copy, Eq)
+pub struct TodoDay {
+    pub days: u64
+    pub year: u64
+    pub month: u64
+    pub day: u64
+}
+
+priv fn todo_digits(s: str, from: u64, to: u64) -> Option<u64> {
+    let n = 0u64
+    for i in from..to {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn todo_month_days(year: u64, month: u64) -> u64 {
+    if month == 2u64 {
+        let leap = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || year % 400u64 == 0u64
+        return if leap { 29u64 } else { 28u64 }
+    }
+    if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 { 30u64 } else { 31u64 }
+}
+
+/// Parse `YYYY-MM-DD`.
+pub fn todo_day(s: str) -> Option<TodoDay> {
+    if s.len() != 10u64 || s.byte(4u64) != '-' || s.byte(7u64) != '-' { return .None }
+    let .Some(year) = todo_digits(s, 0u64, 4u64) else { return .None }
+    let .Some(month) = todo_digits(s, 5u64, 7u64) else { return .None }
+    let .Some(day) = todo_digits(s, 8u64, 10u64) else { return .None }
+    if year < 1601u64 || month < 1u64 || month > 12u64 { return .None }
+    if day < 1u64 || day > todo_month_days(year, month) { return .None }
+    // Count years from March, so that a leap day is the last day of its year.
+    let y = if month > 2u64 { year } else { year - 1u64 }
+    let from_march = (month + 9u64) % 12u64
+    let in_year = (153u64 * from_march + 2u64) / 5u64 + day - 1u64
+    let days = y * 365u64 + y / 4u64 - y / 100u64 + y / 400u64 + in_year
+    .Some(TodoDay { days, year, month, day })
+}
+
+/// A short due date relative to `today`. Text that is not a date is returned unchanged.
+pub fn todo_due_label(raw: str, today: str) -> str {
+    let .Some(d) = todo_day(raw) else { return raw.clone() }
+    let .Some(t) = todo_day(today) else { return raw.clone() }
+    if d.days == t.days { return "Today" }
+    if d.days == t.days + 1u64 { return "Tomorrow" }
+    if d.days + 1u64 == t.days { return "Yesterday" }
+    let month = TODO_MONTHS[d.month - 1u64].clone()
+    if d.year == t.year { "$month ${d.day}" } else { "$month ${d.day}, ${d.year}" }
+}
+
+/// Today's local date as `YYYY-MM-DD`.
+pub fn todo_today() -> str needs { win32.Kernel32Time } {
+    todo_date_text(win32.local_date_yyyymmdd())
+}
+
+priv fn todo_date_text(n: i32) -> str {
+    if n < 10000101i32 { return "" }
+    let v = n.to_u64()
+    "${v / 10000u64}-${todo_two(v / 100u64 % 100u64)}-${todo_two(v % 100u64)}"
+}
+
+priv fn todo_two(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct TodoTask {
+    pub title: str = ""
+    pub due_label: Option<str> = .None
+    pub overdue: bool = false
+    pub important: bool = false
+}
+
+@derive(Eq)
+pub struct TodoSummary {
+    /// Identity of the source file. Tiles bound to one file share their counts.
+    pub file: str = ""
+    pub label: str = ""
+    pub open_count: u32 = 0u32
+    pub overdue_count: u32 = 0u32
+    pub upcoming: Vec<TodoTask> = []
+}
+
+@derive(Eq)
+pub struct TodoView {
+    pub id: str = ""
+    pub summary: TodoSummary = TodoSummary {}
+}
+
+@derive(Eq)
+pub struct TodoSnapshot {
+    pub generated_at: u64 = 0u64
+    pub views: Vec<TodoView> = []
+}
+
+pub fn TodoSummary.signal(s: TodoSummary, compact: bool) -> str {
+    let n = s.open_count
+    if n == 0u32 { return if compact { "All clear" } else { "No open tasks" } }
+    if compact { "$n open" } else { "$n open · ${s.overdue_count} overdue" }
+}
+
+pub fn TodoSnapshot.find(s: TodoSnapshot, id: str) -> Option<u64> {
+    for i in 0..s.views.len() {
+        if s.views[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Summary JSON
+// ---------------------------------------------------------------------------------------------
+
+// A field that must be visible text of at most `max` characters.
+priv fn todo_text(v: SVal, key: str, max: u64) -> Option<str> {
+    let .Some(s) = v.str_field(key) else { return .None }
+    if s.trim().is_empty() || std.text.char_count(s) > max { return .None }
+    for ch in s.chars() {
+        if tile_is_control(ch.to_u64()) { return .None }
+    }
+    .Some(s)
+}
+
+priv fn todo_whole(v: SVal, key: str) -> Option<u64> {
+    let .Some(x) = v.get(key) else { return .None }
+    match x {
+        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn todo_count(v: SVal, key: str) -> Option<u32> {
+    let .Some(n) = todo_whole(v, key) else { return .None }
+    if n > 4294967295u64 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn todo_rows(v: SVal, key: str) -> Option<Vec<SVal>> {
+    let .Some(x) = v.get(key) else { return .None }
+    match x {
+        .Arr(rows) => .Some(rows.clone())
+        _ => .None
+    }
+}
+
+priv fn todo_parse_task(item: SVal) -> Option<TodoTask> {
+    let due_label: Option<str> = .None
+    if item.get("due_label") is .Some(_) {
+        let .Some(due) = todo_text(item, "due_label", 48u64) else { return .None }
+        due_label = .Some(due)
+    }
+    let .Some(title) = todo_text(item, "title", 200u64) else { return .None }
+    let .Some(overdue) = item.bool_field("overdue") else { return .None }
+    .Some(TodoTask { title, due_label, overdue })
+}
+
+priv fn todo_parse_view(row: SVal, file: str) -> Option<TodoView> {
+    let .Some(id) = todo_text(row, "id", 64u64) else { return .None }
+    let .Some(label) = todo_text(row, "label", 64u64) else { return .None }
+    let .Some(open_count) = todo_count(row, "open_count") else { return .None }
+    let .Some(overdue_count) = todo_count(row, "overdue_count") else { return .None }
+    let .Some(items) = todo_rows(row, "upcoming") else { return .None }
+    if overdue_count > open_count { return .None }
+    if items.len() > 32u64 || items.len() > open_count.to_u64() { return .None }
+    let upcoming: Vec<TodoTask> = []
+    let late = 0u64
+    for item in items {
+        let .Some(task) = todo_parse_task(item) else { return .None }
+        if task.overdue { late += 1u64 }
+        upcoming.push(task)
+    }
+    if late > overdue_count.to_u64() { return .None }
+    let summary = TodoSummary { file: file.clone(), label, open_count, overdue_count, upcoming }
+    .Some(TodoView { id, summary })
+}
+
+/// Read an exported summary. One bad field rejects the whole document.
+pub fn todo_parse_doc(doc: SVal, file: str) -> Option<TodoSnapshot> {
+    let schema = doc.str_field("schema") ?? ""
+    if schema != TODO_SCHEMA && schema != TODO_LEGACY_SCHEMA { return .None }
+    let .Some(generated_at) = todo_whole(doc, "generated_at") else { return .None }
+    let .Some(rows) = todo_rows(doc, "views") else { return .None }
+    if rows.is_empty() || rows.len() > 32u64 { return .None }
+    let out = TodoSnapshot { generated_at }
+    for row in rows {
+        let .Some(view) = todo_parse_view(row, file) else { return .None }
+        if out.find(view.id) is .Some(_) { return .None }
+        out.views.push(view)
+    }
+    .Some(out)
+}
+
+/// An absolute drive path to a `.json` file, without empty, `.` or `..` parts.
+pub fn todo_json_path(path: str) -> bool {
+    let n = path.len()
+    if n < 9u64 || n > 131072u64 { return false }
+    let d = path.byte(0u64)
+    let letter = (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+    if !letter || path.byte(1u64) != ':' { return false }
+    if path.byte(2u64) != 92u8 && path.byte(2u64) != '/' { return false }
+    if !ascii_lower_str(path).ends_with(".json") { return false }
+    let start = 3u64
+    for i in 3u64..n + 1u64 {
+        let c: u8 = if i == n { 92u8 } else { path.byte(i) }
+        if c == 0u8 || c == ':' { return false }
+        if c == 92u8 || c == '/' {
+            let part = path[start..i].clone()
+            if part.is_empty() || part == "." || part == ".." { return false }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
+// Stable identity of a file across renames of its folder. Empty when it cannot be read.
+priv fn todo_file_id(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return "" }
+    "${st.dev}:${st.inode_hi}:${st.inode}"
+}
+
+/// Read a bounded local JSON file. Network, linked and cloud-only files are refused.
+pub fn todo_read_json(path: str) -> Option<SVal> needs { std.sys.Fs, win32.Kernel32 } {
+    if !todo_json_path(path) || !win32.local_file(path) { return .None }
+    let raw = std.sys.Fs.read_regular_bounded(path, TODO_MAX_JSON) catch { _ => return .None }
+    sval_parse(raw.view_of())
+}
+
+pub fn todo_read(path: str) -> Option<TodoSnapshot> needs { std.sys.Fs, win32.Kernel32 } {
+    let .Some(doc) = todo_read_json(path) else { return .None }
+    todo_parse_doc(doc, todo_file_id(path))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grants
+// ---------------------------------------------------------------------------------------------
+
+/// The views of a chosen file, by identity and label only. Nothing is granted yet.
+pub fn todo_choices(path: str) -> Option<SVal> needs { std.sys.Fs, win32.Kernel32 } {
+    let .Some(export) = todo_read(path) else { return .None }
+    .Some(todo_choices_from(path, export))
+}
+
+pub fn todo_choices_from(path: str, export: TodoSnapshot) -> SVal {
+    let views: Vec<SVal> = []
+    for v in export.views {
+        views.push(SVal.Obj([("id", sval_str(v.id)), ("label", sval_str(v.summary.label))]))
+    }
+    SVal.Obj([("path", sval_str(path)), ("views", SVal.Arr(views))])
+}
+
+/// Turn choice `index` into a grant. Titles stay hidden until the user turns them on.
+pub fn todo_grant(selection: SVal, index: u64) -> Option<SVal> {
+    let .Some(views) = todo_rows(selection, "views") else { return .None }
+    if index >= views.len() { return .None }
+    let .Some(id) = views[index].str_field("id") else { return .None }
+    let .Some(path) = selection.str_field("path") else { return .None }
+    .Some(SVal.Obj([
+        ("provider", SVal.Str("ToDo")),
+        ("path", SVal.Str(path)),
+        ("view_id", SVal.Str(id)),
+        ("show_titles", SVal.Bool(false)),
+    ]))
+}
+
+/// The grant that selects Microsoft To Do's local cache. No other grant reads that database.
+pub fn todo_microsoft_grant(view_id: str, show_titles: bool) -> SVal {
+    SVal.Obj([
+        ("provider", SVal.Str("ToDo")),
+        ("source", SVal.Str("microsoft")),
+        ("view_id", sval_str(view_id)),
+        ("show_titles", SVal.Bool(show_titles)),
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Building views from task rows
+// ---------------------------------------------------------------------------------------------
+
+/// One visible list.
+pub struct TodoListRow {
+    pub id: str = ""
+    pub name: str = ""
+    pub position: str = ""
+}
+
+/// One open task. `due` and `my_day` are `YYYY-MM-DD`.
+pub struct TodoRow {
+    pub id: str = ""
+    pub list: str = ""
+    pub title: str = ""
+    pub due: Option<str> = .None
+    pub my_day: Option<str> = .None
+    pub position: str = ""
+    pub important: bool = false
+}
+
+priv fn todo_order(a: str, b: str, then_a: str, then_b: str, id_a: str, id_b: str) -> Ordering {
+    let first = a.cmp(b)
+    if first != Ordering.Equal { return first }
+    let second = then_a.cmp(then_b)
+    if second != Ordering.Equal { return second }
+    id_a.cmp(id_b)
+}
+
+priv fn todo_add_view(mut out: TodoSnapshot, id: str, label: str, file: str) {
+    let summary = TodoSummary { file: file.clone(), label: tile_clean(label, 64u64) }
+    out.views.push(TodoView { id: id.clone(), summary })
+}
+
+priv fn todo_add_task(mut out: TodoSnapshot, at: u64, task: TodoTask) {
+    out.views[at].summary.open_count += 1u32
+    if task.overdue { out.views[at].summary.overdue_count += 1u32 }
+    if out.views[at].summary.upcoming.len() < 5u64 {
+        out.views[at].summary.upcoming.push(task.clone())
+    }
+}
+
+/// Group open tasks into My Day, Planned, All tasks and one view per list. Tasks in a list that
+/// is not in `lists` are skipped. `flagged` adds an Important view.
+pub fn todo_build(move lists: Vec<TodoListRow>, move tasks: Vec<TodoRow>, date: str, flagged: bool, file: str, now: u64) -> TodoSnapshot {
+    lists.sort_by { (a: TodoListRow, b: TodoListRow) -> Ordering => todo_order(a.position, b.position, "", "", a.id, b.id) }
+    tasks.sort_by { (a: TodoRow, b: TodoRow) -> Ordering =>
+        // "~" sorts after every date, so tasks without one come last.
+        todo_order(a.due.clone() ?? "~", b.due.clone() ?? "~", a.position, b.position, a.id, b.id)
+    }
+    let out = TodoSnapshot { generated_at: now }
+    todo_add_view(mut out, "my_day", "My Day", file)
+    todo_add_view(mut out, "planned", "Planned", file)
+    todo_add_view(mut out, "all", "All tasks", file)
+    if flagged { todo_add_view(mut out, "important", "Important", file) }
+    let index: Map<str, u64> = Map.new()
+    for l in lists {
+        index.insert(l.id.clone(), out.views.len())
+        todo_add_view(mut out, l.id, l.name, file)
+    }
+    for t in tasks {
+        let .Some(own) = index.lookup(t.list) else { continue }
+        let due = t.due.clone() ?? ""
+        let dated = !due.is_empty()
+        let overdue = dated && due.cmp(date) == Ordering.Less
+        let label: Option<str> = if !dated { .None } else if due == date { .Some("Today") } else { .Some(due.clone()) }
+        let task = TodoTask { title: tile_clean(t.title, 200u64), due_label: label, overdue, important: t.important }
+        if t.my_day == .Some(date.clone()) || overdue || (dated && due == date) { todo_add_task(mut out, 0u64, task) }
+        if dated { todo_add_task(mut out, 1u64, task) }
+        todo_add_task(mut out, 2u64, task)
+        if flagged && t.important { todo_add_task(mut out, 3u64, task) }
+        todo_add_task(mut out, own, task)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Desktop replica: a state snapshot plus the events after it
+// ---------------------------------------------------------------------------------------------
+
+/// The replica's entities by id.
+pub struct TodoReplica {
+    pub collections: Map<str, SVal> = Map.new()
+    pub lists: Map<str, SVal> = Map.new()
+    pub tasks: Map<str, SVal> = Map.new()
+}
+
+priv fn todo_entities(state: SVal, key: str) -> Option<Map<str, SVal>> {
+    let .Some(x) = state.get(key) else { return .None }
+    let out: Map<str, SVal> = Map.new()
+    match x {
+        .Obj(rows) => {
+            for r in rows { out.insert(r.0.clone(), r.1.clone()) }
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+pub fn TodoReplica.from_state(state: SVal) -> Option<TodoReplica> {
+    let .Some(collections) = todo_entities(state, "collections") else { return .None }
+    let .Some(lists) = todo_entities(state, "lists") else { return .None }
+    let .Some(tasks) = todo_entities(state, "tasks") else { return .None }
+    .Some(TodoReplica { collections, lists, tasks })
+}
+
+priv fn TodoReplica.item(r: TodoReplica, kind: str, id: str) -> Option<SVal> {
+    match kind {
+        "collection" => r.collections.lookup(id)
+        "list" => r.lists.lookup(id)
+        _ => r.tasks.lookup(id)
+    }
+}
+
+priv fn TodoReplica.put(mut r: TodoReplica, kind: str, id: str, item: SVal) {
+    match kind {
+        "collection" => r.collections.insert(id.clone(), item.clone())
+        "list" => r.lists.insert(id.clone(), item.clone())
+        _ => r.tasks.insert(id.clone(), item.clone())
+    }
+}
+
+priv fn TodoReplica.drop_item(mut r: TodoReplica, kind: str, id: str) {
+    if kind == "collection" {
+        let _ = r.collections.remove(id)
+    } else if kind == "list" {
+        let _ = r.lists.remove(id)
+    } else {
+        let _ = r.tasks.remove(id)
+    }
+}
+
+// The stored field a change writes, or `.None` for a field the tile does not use.
+priv fn todo_change_field(kind: str, field: str) -> Option<str> {
+    if field == "position" { return .Some("position") }
+    if kind == "task" {
+        if field == "task_list" { return .Some("list") }
+        for known in ["title", "due", "my_day", "completed_at", "merged_into", "priority", "status"] {
+            if field == known { return .Some(field.clone()) }
+        }
+        return .None
+    }
+    if field == "name" { return .Some("name") }
+    if kind == "list" && field == "list_collection" { return .Some("collection") }
+    .None
+}
+
+/// Apply one event payload. False means the event does not fit the state, so the replica cannot
+/// be trusted.
+pub fn TodoReplica.replay(mut r: TodoReplica, p: SVal) -> bool {
+    let .Some(op) = p.str_field("op") else { return false }
+    let entity = op == "created" || op == "withdrawn"
+    let target = p.get(if entity { "entity" } else { "target" }) ?? SVal.Null
+    let .Some(kind) = target.str_field("kind") else { return false }
+    if kind != "collection" && kind != "list" && kind != "task" { return true }
+    if entity {
+        let data = target.get("data") ?? SVal.Null
+        let .Some(new_item) = data.str_field("id") else { return false }
+        if op == "created" { r.put(kind, new_item, data) } else { r.drop_item(kind, new_item) }
+        return true
+    }
+    let .Some(id) = target.str_field("id") else { return false }
+    let .Some(stored) = r.item(kind, id) else { return false }
+    let item = stored
+    if op == "deleted" {
+        let .Some(tombstone) = p.get("tombstone") else { return false }
+        item = item.set("deleted", tombstone)
+    } else if op == "restored" {
+        item = item.set("deleted", SVal.Null)
+    } else if op == "updated" {
+        let .Some(changes) = todo_rows(p, "changes") else { return false }
+        for change in changes {
+            let .Some(name) = change.str_field("field") else { return false }
+            let .Some(field) = todo_change_field(kind, name) else { continue }
+            let .Some(value) = change.get("new") else { return false }
+            item = item.set(field, value)
+        }
+    } else {
+        return false
+    }
+    r.put(kind, id, item)
+    true
+}
+
+priv fn todo_unset(v: SVal, key: str) -> bool {
+    let .Some(x) = v.get(key) else { return true }
+    x.is_null()
+}
+
+/// Project the replica into views. Deleted, merged and completed tasks are left out.
+pub fn TodoReplica.project(r: TodoReplica, date: str, file: str, now: u64) -> Option<TodoSnapshot> {
+    let lists: Vec<TodoListRow> = []
+    for id in r.lists.keys_view() {
+        let .Some(l) = r.lists.lookup(id) else { continue }
+        if !todo_unset(l, "deleted") { continue }
+        if !todo_unset(l, "collection") {
+            let .Some(owner) = l.str_field("collection") else { continue }
+            let .Some(c) = r.collections.lookup(owner) else { continue }
+            if !todo_unset(c, "deleted") { continue }
+        }
+        let .Some(name) = l.str_field("name") else { return .None }
+        lists.push(TodoListRow { id: id.clone(), name, position: l.str_field("position") ?? "" })
+    }
+    let tasks: Vec<TodoRow> = []
+    for id in r.tasks.keys_view() {
+        let .Some(t) = r.tasks.lookup(id) else { continue }
+        if !todo_unset(t, "deleted") || !todo_unset(t, "merged_into") || !todo_unset(t, "completed_at") { continue }
+        let .Some(list) = t.str_field("list") else { continue }
+        tasks.push(TodoRow {
+            id: id.clone(),
+            list,
+            title: t.str_field("title") ?? "",
+            due: t.str_field("due"),
+            my_day: t.str_field("my_day"),
+            position: t.str_field("position") ?? "",
+        })
+    }
+    .Some(todo_build(move lists, move tasks, date, false, file, now))
+}
+
+priv fn todo_cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn todo_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    cell.as_str()
+}
+
+priv fn todo_cell_size(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 {
+    let .Some(cell) = rows.cell(row, column) else { return 0u64 }
+    match cell {
+        .Text(b) => b.len()
+        .Blob(b) => b.len()
+        _ => 0u64
+    }
+}
+
+priv fn todo_cell_json(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<SVal> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    match cell {
+        .Text(b) => sval_parse(b.view_of())
+        .Blob(b) => sval_parse(b.view_of())
+        _ => .None
+    }
+}
+
+priv fn todo_replica_state(mut db: bsqlite.Database) -> Option<TodoReplica> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let version = db.query("PRAGMA user_version")?
+    if todo_cell_int(version, 0u64, 0u64) != .Some(2i64) { return .None }
+    // One transaction, so the snapshot and the events after it belong together.
+    let _ = db.exec("BEGIN DEFERRED")?
+    let snapshot = db.query("SELECT cursor, state FROM snapshot WHERE id = 1")?
+    let cursor = todo_cell_int(snapshot, 0u64, 0u64) ?? 0i64
+    let events = db.query_params("SELECT seq, event FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT 100001", [bsqlite.OwnedVal.Int(cursor)])?
+    let _ = db.exec("COMMIT")?
+    if cursor < 0i64 || events.len() > TODO_MAX_ROWS { return .None }
+    let state = TodoReplica {}
+    let total = 0u64
+    if !snapshot.is_empty() {
+        total = todo_cell_size(snapshot, 0u64, 1u64)
+        if total > TODO_MAX_BYTES { return .None }
+        let .Some(doc) = todo_cell_json(snapshot, 0u64, 1u64) else { return .None }
+        let .Some(loaded) = TodoReplica.from_state(doc) else { return .None }
+        state = loaded
+    }
+    for i in 0..events.len() {
+        total += todo_cell_size(events, i, 1u64)
+        if total > TODO_MAX_BYTES { return .None }
+        let .Some(seq) = todo_cell_int(events, i, 0u64) else { return .None }
+        // A gap means events are missing, so the counts would be wrong.
+        if seq - cursor != 1i64 { return .None }
+        let .Some(event) = todo_cell_json(events, i, 1u64) else { return .None }
+        if !state.replay(event.get("payload") ?? SVal.Null) { return .None }
+        cursor = seq
+    }
+    .Some(state)
+}
+
+/// Read the desktop replica from an open database.
+pub fn todo_replica_read(mut db: bsqlite.Database, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
+    let found = todo_replica_state(mut db) catch { _ => return .None }
+    let .Some(state) = found else { return .None }
+    state.project(date, file, now)
+}
+
+/// Read the desktop replica at `path`.
+pub fn todo_replica_load(path: str, date: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
+    let file = todo_file_id(path)
+    let db = bsqlite.Database.open(path) catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(1000))
+    todo_replica_read(mut db, date, file, now)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Microsoft To Do cache
+// ---------------------------------------------------------------------------------------------
+
+// Rows arrive in display order. A fixed-width rank keeps that order in the shared builder.
+priv fn todo_rank(i: u64) -> str {
+    let n = 1000000000u64 + i
+    "$n"
+}
+
+// The date part of a stored date or timestamp.
+priv fn todo_date_part(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw.clone() else { return .None }
+    if s.len() < 10u64 || !std.text.is_ascii(s) { return .None }
+    let day = s[0u64..10u64].clone()
+    if todo_day(day) is .None { return .None }
+    .Some(day)
+}
+
+priv fn todo_microsoft_rows(mut db: bsqlite.Database, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN DEFERRED")?
+    let folders = db.query("SELECT local_id, name FROM task_folders WHERE (deleted IS NULL OR deleted = 0) AND (delete_after_sync IS NULL OR delete_after_sync = 0) ORDER BY position ASC LIMIT 1001")?
+    // New tasks are added on top, so the newest position comes first.
+    let open = db.query("SELECT local_id, task_folder_local_id, subject, due_date, committed_date, importance FROM tasks WHERE (deleted IS NULL OR deleted = 0) AND (delete_after_sync IS NULL OR delete_after_sync = 0) AND (status IS NULL OR status <> 'Completed') AND completed_datetime IS NULL ORDER BY position DESC LIMIT 100001")?
+    let _ = db.exec("COMMIT")?
+    if folders.len() > 1000u64 || open.len() > TODO_MAX_ROWS { return .None }
+    let lists: Vec<TodoListRow> = []
+    for i in 0..folders.len() {
+        let .Some(id) = todo_cell_text(folders, i, 0u64) else { return .None }
+        lists.push(TodoListRow { id, name: todo_cell_text(folders, i, 1u64) ?? "", position: todo_rank(i) })
+    }
+    let tasks: Vec<TodoRow> = []
+    for i in 0..open.len() {
+        let .Some(id) = todo_cell_text(open, i, 0u64) else { return .None }
+        let .Some(list) = todo_cell_text(open, i, 1u64) else { continue }
+        tasks.push(TodoRow {
+            id,
+            list,
+            title: todo_cell_text(open, i, 2u64) ?? "",
+            due: todo_date_part(todo_cell_text(open, i, 3u64)),
+            my_day: todo_date_part(todo_cell_text(open, i, 4u64)),
+            position: todo_rank(i),
+            important: (todo_cell_int(open, i, 5u64) ?? 0i64) > 0i64,
+        })
+    }
+    .Some(todo_build(move lists, move tasks, date, true, file, now))
+}
+
+/// Read Microsoft To Do's cache from an open database.
+pub fn todo_microsoft_read(mut db: bsqlite.Database, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
+    todo_microsoft_rows(mut db, date, file, now) catch { _ => .None }
+}
+
+/// Read Microsoft To Do's cache at `path`.
+pub fn todo_microsoft_load(path: str, date: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
+    let file = todo_file_id(path)
+    let db = bsqlite.Database.open(path) catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(1000))
+    todo_microsoft_read(mut db, date, file, now)
+}
+
+/// The most recently written `todosqlite.db`. The app keeps one per account under
+/// `LocalState\AccountsRoot\<account>`. A database directly in `LocalState` is accepted too.
+pub fn todo_microsoft_db(local: str) -> Option<str> needs { std.sys.Fs } {
+    let state = "$local\\Packages\\$TODO_PACKAGE\\LocalState"
+    let accounts = "$state\\AccountsRoot"
+    let roots: Vec<str> = [state.clone()]
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(accounts) catch { _ => [] }
+    for e in entries {
+        if e.kind is .Dir { roots.push("$accounts\\${e.name}") }
+    }
+    let best: Option<str> = .None
+    let newest = 0i64
+    for root in roots {
+        let path = "$root\\todosqlite.db"
+        let st = std.sys.Fs.stat(path) catch { _ => continue }
+        if !(st.kind is .File) { continue }
+        if best is .None || st.modified.ns > newest {
+            newest = st.modified.ns
+            best = .Some(path)
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------------------------
+// Automatic sources
+// ---------------------------------------------------------------------------------------------
+
+/// What an automatic tile reads. Two equal sources mean nothing changed on disk since.
+@derive(Eq)
+pub struct TodoSource {
+    pub date: str = ""
+    pub summaries: Vec<str> = []
+    pub db: Option<str> = .None
+    pub microsoft: bool = false
+    pub stamps: Vec<str> = []
+}
+
+/// A read summary, and whether it came from a database instead of an export with its own time.
+pub struct TodoFound {
+    pub export: TodoSnapshot = TodoSnapshot {}
+    pub replica: bool = false
+}
+
+// Last write and size of an ordinary local file. Empty when there is none.
+priv fn todo_stamp(path: str) -> str needs { std.sys.Fs, win32.Kernel32 } {
+    if !win32.local_file(path) { return "" }
+    let st = std.sys.Fs.stat(path) catch { _ => return "" }
+    "${st.modified.ns}:${st.len}"
+}
+
+priv fn todo_pairing(id: str) -> bool {
+    if id.len() != 32u64 { return false }
+    for i in 0..32u64 {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+// The paired replica. Signed-out and recovering installations have none.
+priv fn todo_paired_db(config: str, local: str) -> Option<str> needs { std.sys.Fs, win32.Kernel32 } {
+    if todo_stamp("$config\\device-token.bin").is_empty() { return .None }
+    let .Some(doc) = todo_read_json("$config\\config.json") else { return .None }
+    let .Some(pairing) = doc.str_field("pairing") else { return .None }
+    if !todo_pairing(pairing) { return .None }
+    let root = "$local\\pairings\\$pairing"
+    for marker in ["recovery.json", "start-fresh.json"] {
+        let found = std.sys.Fs.exists("$root\\$marker") catch { _ => return .None }
+        if found { return .None }
+    }
+    let db = "$root\\cache.sqlite"
+    if todo_stamp(db).is_empty() { return .None }
+    .Some(db)
+}
+
+/// The desktop app's files, given its settings folder and its data folder.
+pub fn todo_source_at(config: str, local: str, date: str) -> TodoSource needs { std.sys.Fs, win32.Kernel32 } {
+    let out = TodoSource { date: date.clone() }
+    for name in ["tile-summary.json", "windowsill-summary.json", "fluent-metro-summary.json"] {
+        let path = "$local\\$name"
+        out.stamps.push(todo_stamp(path))
+        out.summaries.push(path)
+    }
+    out.stamps.push(todo_stamp("$config\\config.json"))
+    if todo_paired_db(config, local) is .Some(db) {
+        out.stamps.push(todo_stamp("$db-wal"))
+        out.stamps.push(todo_stamp(db))
+        out.db = .Some(db.clone())
+    }
+    out
+}
+
+/// Find the source an automatic grant reads. A simulated run only sees `TODO_DESKTOP_HOME`.
+pub fn todo_discover(g: SVal, simulated: bool) -> Option<TodoSource> needs { std.sys.Fs, std.sys.Env, win32.Kernel32, win32.Kernel32Time } {
+    let date = todo_today()
+    if g.str_field("source") == .Some("microsoft") {
+        if simulated { return .None }
+        let .Some(root) = std.sys.Env.var("LOCALAPPDATA") else { return .None }
+        let .Some(db) = todo_microsoft_db(root) else { return .None }
+        let stamps: Vec<str> = [todo_stamp("$db-wal"), todo_stamp(db)]
+        return .Some(TodoSource { date, db: .Some(db), microsoft: true, stamps })
+    }
+    let home = std.sys.Env.var("TODO_DESKTOP_HOME") ?? ""
+    if !home.is_empty() { return .Some(todo_source_at(home, home, date)) }
+    if simulated { return .None }
+    let .Some(roaming) = std.sys.Env.var("APPDATA") else { return .None }
+    let .Some(local) = std.sys.Env.var("LOCALAPPDATA") else { return .None }
+    .Some(todo_source_at("$roaming\\to-do-or-not-to-do", "$local\\to-do-or-not-to-do", date))
+}
+
+/// Read a source. A fresh exported summary wins over the database.
+pub fn TodoSource.read(s: TodoSource, now: u64) -> Option<TodoFound> needs { std.sys.Fs, win32.Kernel32 } {
+    for path in s.summaries {
+        let .Some(export) = todo_read(path) else { continue }
+        if todo_fresh(export.generated_at, now) { return .Some(TodoFound { export, replica: false }) }
+    }
+    let .Some(db) = s.db.clone() else { return .None }
+    let loaded = if s.microsoft { todo_microsoft_load(db, s.date, now) } else { todo_replica_load(db, s.date, now) }
+    let .Some(export) = loaded else { return .None }
+    .Some(TodoFound { export, replica: true })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tile snapshots
+// ---------------------------------------------------------------------------------------------
+
+/// True while a summary written at `at` may be shown. A clock up to a minute ahead is accepted.
+pub fn todo_fresh(at: u64, now: u64) -> bool {
+    if at > now { return at - now <= 60u64 }
+    now - at < TODO_TTL
+}
+
+/// Task titles the largest visible tile has room for.
+pub fn todo_limit(sizes: [TileSize]) -> u64 {
+    let limit = 0u64
+    for s in sizes {
+        let rows = if s == TileSize.Large { 5u64 } else if s == TileSize.Wide { 2u64 } else { 0u64 }
+        limit = std.num.max(limit, rows)
+    }
+    limit
+}
+
+/// Whether to read again. A failed read has no previous source, so it is retried every time.
+pub fn todo_due(force: bool, automatic: bool, previous: Option<TodoSource>, source: Option<TodoSource>, expires: Option<u64>, now: u64) -> bool {
+    if force || !automatic || previous != source { return true }
+    match expires {
+        .Some(at) => !todo_fresh(at, now)
+        .None => false
+    }
+}
+
+priv fn todo_picked(path: str) -> Option<TodoFound> needs { std.sys.Fs, win32.Kernel32 } {
+    let .Some(export) = todo_read(path) else { return .None }
+    .Some(TodoFound { export, replica: false })
+}
+
+/// Build the tile for a grant. `source` is used only by automatic grants, which have no path.
+pub fn todo_project(key: AdapterBinding, generation: u64, grant: Option<SVal>, limit: u64, now: u64, now_ns: u64, source: Option<TodoSource>) -> TileSnapshot needs { std.sys.Fs, win32.Kernel32 } {
+    let g = grant.clone() ?? SVal.Null
+    let found: Option<TodoFound> = .None
+    if todo_grant_valid(g) {
+        if g.str_field("path") is .Some(path) {
+            found = todo_picked(path)
+        } else if todo_unset(g, "path") {
+            if source is .Some(s) { found = s.read(now) }
+        }
+    }
+    todo_show(key, generation, g, move found, limit, now, now_ns)
+}
+
+priv fn todo_grant_valid(g: SVal) -> bool {
+    g.str_field("provider") == .Some("ToDo") && todo_text(g, "view_id", 64u64) is .Some(_)
+}
+
+/// Build the tile from what was read. Pure, so every privacy and expiry rule can be tested.
+pub fn todo_show(key: AdapterBinding, generation: u64, g: SVal, move found: Option<TodoFound>, limit: u64, now: u64, now_ns: u64) -> TileSnapshot {
+    let v = TileSnapshot.empty(key, generation, TileStatus.Error { message: "Summary unavailable", retry_eligible: true }, now_ns)
+    v.actions = [TileAction.OpenApp, TileAction.RefreshTile]
+    if !todo_grant_valid(g) { return v }
+    let automatic = todo_unset(g, "path")
+    let .Some(got) = found else {
+        if automatic { v.status = TileStatus.Inactive }
+        return v
+    }
+    let TodoFound { export, replica } = move got
+    for view in export.views { v.views.push((view.id.clone(), view.summary.label.clone())) }
+    let at = export.find(g.str_field("view_id") ?? "")
+    if at is .None && automatic { at = .Some(export.find("my_day") ?? 0u64) }
+    let .Some(i) = at else { return v }
+    if i >= export.views.len() { return v }
+    v.subject_id = .Some(export.views[i].id.clone())
+    if !todo_fresh(export.generated_at, now) {
+        v.status = TileStatus.Stale
+        return v
+    }
+    let summary = export.views[i].summary.clone()
+    let keep = if g.bool_field("show_titles") == .Some(true) { limit } else { 0u64 }
+    if summary.upcoming.len() > keep { summary.upcoming.truncate(keep) }
+    let age = if now > export.generated_at { now - export.generated_at } else { 0u64 }
+    v.source_time = if replica { .None } else { .Some(export.generated_at) }
+    v.expires_ns = v.checked_ns + (TODO_TTL - age) * 1000000000u64
+    v.status = TileStatus.Active
+    v.payload = LivePayload.ToDo(summary)
+    v
+}
+
+pub fn todo_attention(v: TileSnapshot) -> AttentionState {
+    if v.status != TileStatus.Active { return AttentionState.Unknown }
+    match v.payload {
+        .ToDo(s) => if s.open_count == 0u32 { AttentionState.Clear } else { AttentionState.Count(s.open_count) }
+        _ => AttentionState.Unknown
+    }
+}
+
+priv fn todo_mark(v: TileSnapshot, subject: str, state: AttentionState, mut feed: AttentionFeed) {
+    let key = AttentionKey { provider: "ToDo", binding_id: v.binding_id.clone(), subject_id: subject.clone() }
+    feed.publish(move key, AttentionRecord { state, checked_ns: v.checked_ns, expires_ns: v.expires_ns, disclosure_allowed: true })
+}
+
+/// Publish the badge of a tile. `previous` is the subject the tile showed before, whose count
+/// must not be added to the new one.
+pub fn todo_publish(v: TileSnapshot, previous: Option<str>, mut feed: AttentionFeed) {
+    if previous is .Some(old) {
+        if v.subject_id != .Some(old.clone()) { todo_mark(v, old.clone(), AttentionState.Unknown, mut feed) }
+    }
+    if v.subject_id is .Some(id) { todo_mark(v, id, todo_attention(v), mut feed) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+priv const TODO_T_NOW: u64 = 1765830000u64
+priv const TODO_T_MS: u64 = 5000000000u64
+
+priv fn todo_t_doc() -> SVal {
+    sval_parse_str(r#"{"schema":"windowsill.todo-summary.v1","generated_at":1765830000,"ignored":"not retained","views":[
+        {"id":"today","label":"Today","open_count":3,"overdue_count":1,"upcoming":[{"title":"Synthetic drawing","due_label":"14:00","overdue":false,"extra":"x"}]},
+        {"id":"later","label":"Later","open_count":0,"overdue_count":0,"upcoming":[]}]}"#) ?? SVal.Null
+}
+
+// `doc` with one field of its first view replaced, or removed when `value` is `.None`.
+priv fn todo_t_edit(doc: SVal, key: str, value: Option<SVal>) -> SVal {
+    let views = todo_rows(doc, "views") ?? []
+    let first = views[0].clone()
+    views[0] = if value is .Some(v) { first.set(key, v) } else { first.without(key) }
+    doc.set("views", SVal.Arr(views))
+}
+
+priv fn todo_t_view(key: str, value: Option<SVal>) -> SVal {
+    todo_t_edit(todo_t_doc(), key, value)
+}
+
+priv fn todo_t_item(key: str, value: Option<SVal>) -> SVal {
+    let views = todo_rows(todo_t_doc(), "views") ?? []
+    let items = todo_rows(views[0], "upcoming") ?? []
+    let first = items[0].clone()
+    let next = if value is .Some(v) { first.set(key, v) } else { first.without(key) }
+    todo_t_view("upcoming", .Some(SVal.Arr([next])))
+}
+
+priv fn todo_t_repeat(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push("a") }
+    out
+}
+
+priv fn todo_t_grant(view: str, titles: bool) -> SVal {
+    SVal.Obj([("provider", SVal.Str("ToDo")), ("path", SVal.Str("C:\\a.json")), ("view_id", sval_str(view)), ("show_titles", SVal.Bool(titles))])
+}
+
+priv fn todo_t_found() -> Option<TodoFound> {
+    let .Some(export) = todo_parse_doc(todo_t_doc(), "f") else { return .None }
+    .Some(TodoFound { export, replica: false })
+}
+
+priv fn todo_t_show(g: SVal, limit: u64, now: u64) -> TileSnapshot {
+    todo_show(AdapterBinding.ToDo("grant"), 1u64, g, todo_t_found(), limit, now, TODO_T_MS)
+}
+
+priv fn todo_t_shape(s: TodoSnapshot) -> str {
+    let out = ""
+    for v in s.views { out.push("${v.id}=${v.summary.open_count}/${v.summary.overdue_count} ") }
+    out
+}
+
+test "todo civil due dates" {
+    let cases: [(str, str); 6] = [
+        ("2026-12-16", "Today"),
+        ("2026-12-17", "Tomorrow"),
+        ("2026-12-15", "Yesterday"),
+        ("2026-12-07", "Dec 7"),
+        ("2027-01-04", "Jan 4, 2027"),
+        ("12:00", "12:00"),
+    ]
+    for c in cases { assert todo_due_label(c.0, "2026-12-16") == c.1 }
+    assert todo_due_label("2027-01-01", "2026-12-31") == "Tomorrow"
+    assert todo_due_label("2028-02-29", "2028-03-01") == "Yesterday"
+    assert todo_due_label("2026-02-29", "2026-02-28") == "2026-02-29"
+    assert todo_day("2026-13-01").is_none()
+    assert todo_date_text(20260304i32) == "2026-03-04"
+}
+
+test "todo summary labels" {
+    let s = TodoSummary { open_count: 3u32, overdue_count: 1u32 }
+    assert s.signal(true) == "3 open"
+    assert s.signal(false) == "3 open · 1 overdue"
+    assert TodoSummary {}.signal(true) == "All clear"
+    assert TodoSummary {}.signal(false) == "No open tasks"
+}
+
+test "todo summary contract accepts the sample and rejects bad fields" {
+    let export = todo_parse_doc(todo_t_doc(), "f") ?? TodoSnapshot {}
+    assert todo_t_shape(export) == "today=3/1 later=0/0 "
+    assert export.views[0].summary.upcoming[0].due_label == .Some("14:00")
+    assert todo_parse_doc(todo_t_doc().set("schema", SVal.Str(TODO_LEGACY_SCHEMA)), "") is .Some(_)
+    assert todo_parse_doc(todo_t_item("due_label", .None), "") is .Some(_)
+
+    let too_many: Vec<SVal> = []
+    for _ in 0..33u64 { too_many.push(SVal.Obj([("title", SVal.Str("t")), ("overdue", SVal.Bool(false))])) }
+    let bad = [
+        todo_t_doc().set("schema", SVal.Str("other")),
+        todo_t_doc().set("generated_at", SVal.Int(-1)),
+        todo_t_doc().set("views", SVal.Arr([])),
+        todo_t_view("id", .Some(SVal.Str("later"))),
+        todo_t_view("label", .Some(SVal.Str(todo_t_repeat(65u64)))),
+        todo_t_view("open_count", .Some(SVal.Int(0))),
+        todo_t_view("overdue_count", .Some(SVal.Int(4))),
+        todo_t_edit(todo_t_view("open_count", .Some(SVal.Int(40))), "upcoming", .Some(SVal.Arr(too_many))),
+        todo_t_item("title", .Some(SVal.Str("task\ntext"))),
+        todo_t_item("title", .Some(SVal.Str("  "))),
+        todo_t_item("overdue", .Some(SVal.Int(1))),
+        todo_t_item("due_label", .Some(SVal.Str(todo_t_repeat(49u64)))),
+    ]
+    for doc in bad { assert todo_parse_doc(doc, "") is .None }
+    for key in ["open_count", "overdue_count", "id", "label", "upcoming"] {
+        assert todo_parse_doc(todo_t_view(key, .None), "") is .None
+    }
+}
+
+test "todo paths stay local and absolute" {
+    assert todo_json_path("C:\\Data\\synthetic.json")
+    assert todo_json_path("d:/data/SYNTHETIC.JSON")
+    for path in [
+        "\\\\example.invalid\\share\\synthetic.json",
+        "\\\\?\\C:\\synthetic.json",
+        "relative.json",
+        "C:\\..\\synthetic.json",
+        "C:\\a\\.\\synthetic.json",
+        "C:\\a\\\\synthetic.json",
+        "C:\\a.json:stream.json",
+        "C:\\other.txt",
+    ] {
+        assert !todo_json_path(path)
+    }
+}
+
+test "todo choices and grants carry identities only" {
+    let export = todo_parse_doc(todo_t_doc(), "f") ?? TodoSnapshot {}
+    let selection = todo_choices_from("C:\\a.json", export)
+    assert !sval_encode(selection).contains("Synthetic drawing")
+    assert todo_grant(selection, 2u64) is .None
+    let g = todo_grant(selection, 0u64) ?? SVal.Null
+    assert SVal.eq(g, todo_t_grant("today", false))
+}
+
+test "todo tile hides titles until allowed" {
+    let cases: [(bool, u64, u64); 3] = [(false, 5u64, 0u64), (true, 0u64, 0u64), (true, 2u64, 1u64)]
+    for c in cases {
+        let v = todo_t_show(todo_t_grant("today", c.0), c.1, TODO_T_NOW)
+        assert v.status == TileStatus.Active
+        assert todo_attention(v) == AttentionState.Count(3u32)
+        let shown = match v.payload {
+            .ToDo(s) => s.upcoming.len()
+            _ => 99u64
+        }
+        assert shown == c.2
+    }
+    assert todo_limit([TileSize.Small, TileSize.Wide]) == 2u64
+    assert todo_limit([TileSize.Large, TileSize.Wide]) == 5u64
+    assert todo_limit([TileSize.Medium]) == 0u64
+}
+
+test "todo tile zero, expiry and failure are distinct" {
+    let zero = todo_t_show(todo_t_grant("later", true), 5u64, TODO_T_NOW)
+    assert todo_attention(zero) == AttentionState.Clear
+
+    let last = todo_t_show(todo_t_grant("today", true), 5u64, TODO_T_NOW + 899u64)
+    assert last.expires_ns - last.checked_ns == 1000000000u64
+    assert last.source_time == .Some(TODO_T_NOW)
+
+    let stale = todo_t_show(todo_t_grant("today", true), 5u64, TODO_T_NOW + 900u64)
+    assert stale.status == TileStatus.Stale
+    assert todo_attention(stale) == AttentionState.Unknown
+    assert stale.actions.contains(TileAction.RefreshTile)
+    assert todo_t_show(todo_t_grant("today", true), 5u64, TODO_T_NOW - 60u64).status == TileStatus.Active
+    assert todo_t_show(todo_t_grant("today", true), 5u64, TODO_T_NOW - 61u64).status == TileStatus.Stale
+
+    // A picked view that is gone is an error. It never falls back to another view.
+    let absent = todo_t_show(todo_t_grant("absent", true), 5u64, TODO_T_NOW)
+    assert absent.status == TileStatus.Error { message: "Summary unavailable", retry_eligible: true }
+    assert absent.subject_id.is_none()
+    assert todo_t_show(SVal.Null, 5u64, TODO_T_NOW).views.is_empty()
+
+    // An automatic tile does fall back, and is only inactive without a source.
+    let auto = SVal.Obj([("provider", SVal.Str("ToDo")), ("view_id", SVal.Str("my_day")), ("show_titles", SVal.Bool(true))])
+    assert todo_t_show(auto, 5u64, TODO_T_NOW).subject_id == .Some("today")
+    let none = todo_show(AdapterBinding.ToDo("grant"), 1u64, auto, .None, 5u64, TODO_T_NOW, TODO_T_MS)
+    assert none.status == TileStatus.Inactive
+}
+
+test "todo badge follows the selected view" {
+    let feed = AttentionFeed.new()
+    let tile = AppTile.plain("0123456789abcdef", 0u64)
+    tile.adapter = AdapterBinding.ToDo("grant")
+    tile.badge_mode = BadgeMode.Count
+    let v = todo_t_show(todo_t_grant("today", true), 5u64, TODO_T_NOW)
+    todo_publish(v, .None, mut feed)
+    assert feed.mark(tile, TODO_T_MS) == .Some(Mark.Count(3u32))
+    let next = todo_t_show(todo_t_grant("later", true), 5u64, TODO_T_NOW)
+    todo_publish(next, v.subject_id, mut feed)
+    assert feed.mark(tile, TODO_T_MS).is_none()
+}
+
+test "todo refresh is due only after a change" {
+    let a = TodoSource { date: "2026-03-04", stamps: ["1:2"] }
+    let b = TodoSource { date: "2026-03-05", stamps: ["1:2"] }
+    assert !todo_due(false, true, .Some(a.clone()), .Some(a.clone()), .None, TODO_T_NOW)
+    assert todo_due(false, true, .Some(a.clone()), .Some(b), .None, TODO_T_NOW)
+    assert todo_due(false, true, .Some(a.clone()), .Some(a.clone()), .Some(TODO_T_NOW - 900u64), TODO_T_NOW)
+    assert todo_due(true, true, .Some(a.clone()), .Some(a.clone()), .None, TODO_T_NOW)
+    assert todo_due(false, false, .Some(a.clone()), .Some(a), .None, TODO_T_NOW)
+}
+
+priv const TODO_T_REPLICA: str = "CREATE TABLE snapshot(id INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL); CREATE TABLE events(seq INTEGER PRIMARY KEY, event TEXT NOT NULL); PRAGMA user_version = 2;"
+
+priv fn todo_t_event(mut db: bsqlite.Database, seq: i64, event: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO events VALUES(?1, ?2)", [bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.text(event)])?
+}
+
+test "todo replica replays the snapshot and its tail" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(TODO_T_REPLICA)?
+        let state = r#"{"collections":{"c":{"id":"c","name":"Design"}},"lists":{"desk":{"id":"desk","name":"Desk","collection":"c","position":"a"},"gone":{"id":"gone","name":"Gone","deleted":{},"position":"b"}},"tasks":{
+            "a":{"id":"a","list":"desk","title":"Late","due":"2026-03-01","position":"1"},
+            "b":{"id":"b","list":"desk","title":"Now","due":"2026-03-04","position":"2"},
+            "d":{"id":"d","list":"desk","title":"Loose","position":"3"},
+            "e":{"id":"e","list":"desk","title":"Done","completed_at":"2026-03-02","position":"4"},
+            "f":{"id":"f","list":"gone","title":"Hidden","position":"5"}}}"#
+        let _ = db.exec_params("INSERT INTO snapshot VALUES(1, ?1, ?2)", [bsqlite.OwnedVal.Int(506), bsqlite.OwnedVal.text(state)])?
+        todo_t_event(mut db, 507, r#"{"payload":{"op":"updated","target":{"kind":"task","id":"d"},"changes":[{"field":"my_day","new":"2026-03-04"},{"field":"unknown"}]}}"#)?
+        let v = todo_replica_read(mut db, "2026-03-04", "f", 9u64) ?? TodoSnapshot {}
+        assert todo_t_shape(v) == "my_day=3/1 planned=2/1 all=3/1 desk=3/1 "
+        let rows = v.views[0].summary.upcoming.clone()
+        assert rows[0].title == "Late" && rows[0].overdue && rows[0].due_label == .Some("2026-03-01")
+        assert rows[1].title == "Now" && !rows[1].overdue && rows[1].due_label == .Some("Today")
+        assert rows[2].title == "Loose" && rows[2].due_label.is_none()
+        // My Day belongs to one date. Tomorrow "Now" is late and "Loose" has left the view.
+        let next = todo_replica_read(mut db, "2026-03-05", "f", 9u64) ?? TodoSnapshot {}
+        assert todo_t_shape(next) == "my_day=2/2 planned=2/2 all=3/2 desk=3/2 "
+    }
+}
+
+test "todo replica without a snapshot, with gaps, and with another version" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(TODO_T_REPLICA)?
+        todo_t_event(mut db, 1, r#"{"payload":{"op":"created","entity":{"kind":"collection","data":{"id":"c","name":"Design"}}}}"#)?
+        todo_t_event(mut db, 2, r#"{"payload":{"op":"created","entity":{"kind":"list","data":{"id":"l","name":"Office","collection":"c"}}}}"#)?
+        todo_t_event(mut db, 3, r#"{"payload":{"op":"created","entity":{"kind":"task","data":{"id":"t","list":"l","title":"Sample","due":"2026-03-04"}}}}"#)?
+        let one = todo_replica_read(mut db, "2026-03-04", "", 9u64) ?? TodoSnapshot {}
+        assert todo_t_shape(one) == "my_day=1/0 planned=1/0 all=1/0 l=1/0 "
+        todo_t_event(mut db, 4, r#"{"payload":{"op":"deleted","target":{"kind":"collection","id":"c"},"tombstone":{}}}"#)?
+        let none = todo_replica_read(mut db, "2026-03-04", "", 9u64) ?? TodoSnapshot {}
+        assert todo_t_shape(none) == "my_day=0/0 planned=0/0 all=0/0 "
+        todo_t_event(mut db, 6, r#"{"payload":{"op":"restored","target":{"kind":"collection","id":"c"}}}"#)?
+        assert todo_replica_read(mut db, "2026-03-04", "", 9u64) is .None
+        let _ = db.exec("DELETE FROM events WHERE seq = 6")?
+        let _ = db.exec("PRAGMA user_version = 1")?
+        assert todo_replica_read(mut db, "2026-03-04", "", 9u64) is .None
+        let _ = db.exec("PRAGMA user_version = 2")?
+        assert todo_replica_read(mut db, "2026-03-04", "", 9u64) is .Some(_)
+    }
+}
+
+test "todo replica rejects events that do not fit" {
+    let r = TodoReplica {}
+    for raw in [
+        "{}",
+        r#"{"op":"created","entity":{"kind":"task","data":{}}}"#,
+        r#"{"op":"updated","target":{"kind":"task","id":"missing"},"changes":[]}"#,
+        r#"{"op":"moved","target":{"kind":"task","id":"missing"}}"#,
+    ] {
+        assert !r.replay(sval_parse_str(raw) ?? SVal.Null)
+    }
+    assert r.replay(sval_parse_str(r#"{"op":"created","entity":{"kind":"tag","data":{}}}"#) ?? SVal.Null)
+}
+
+test "Microsoft To Do lists, due dates, importance and completion" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE task_folders(local_id TEXT, name TEXT, position TEXT, deleted INTEGER, delete_after_sync INTEGER)")?
+        let _ = db.exec("CREATE TABLE tasks(local_id TEXT, subject TEXT, task_folder_local_id TEXT, status TEXT, importance INTEGER, due_date TEXT, committed_date TEXT, completed_datetime TEXT, position TEXT, deleted INTEGER, delete_after_sync INTEGER)")?
+        let _ = db.exec("INSERT INTO task_folders VALUES('l2','Errands','2026-01-02T00:00:00Z',0,0),('l1','Tasks',NULL,0,0),('l3','Old','2026-01-01T00:00:00Z',1,0)")?
+        let _ = db.exec("INSERT INTO tasks VALUES('t1','Pay','l1','NotStarted',100,'2026-03-03',NULL,NULL,'2026-01-01T00:00:00Z',0,0),('t2','Older','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-02T00:00:00Z',0,0),('t3','Newer','l2','NotStarted',0,NULL,'2026-03-04T00:00:00Z',NULL,'2026-01-03T00:00:00Z',0,0)")?
+        let _ = db.exec("INSERT INTO tasks VALUES('t4','Done','l1','Completed',0,NULL,NULL,'2026-03-01','2026-01-04T00:00:00Z',0,0),('t5','Deleted','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-05T00:00:00Z',1,0),('t6','Leaving','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-06T00:00:00Z',0,1),('t7','Orphan','l3','NotStarted',0,NULL,NULL,NULL,'2026-01-07T00:00:00Z',0,0)")?
+        let v = todo_microsoft_read(mut db, "2026-03-04", "f", 9u64) ?? TodoSnapshot {}
+        assert todo_t_shape(v) == "my_day=2/1 planned=1/1 all=3/1 important=1/1 l1=2/1 l2=1/0 "
+        assert v.views[4].summary.label == "Tasks"
+        let all = v.views[2].summary.upcoming.clone()
+        assert all[0].title == "Pay" && all[0].important && all[0].overdue
+        assert all[1].title == "Newer" && all[2].title == "Older"
+        // A schema this reader does not know is refused, not shown as an empty list.
+        let other = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move other)
+        assert todo_microsoft_read(mut other, "2026-03-04", "f", 9u64) is .None
+    }
+}
+
+test "todo source prefers fresh exports and needs a paired replica" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, win32.Kernel32 } {
+        let tmp = std.r#test.TempDir.with_prefix("windowsill-todo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let id = "0123456789abcdef0123456789abcdef"
+        let root = "$dir\\pairings\\$id"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$dir\\device-token.bin", std.bytes.of_str("synthetic"))?
+        std.sys.Fs.write("$root\\cache.sqlite", std.bytes.of_str("synthetic"))?
+        std.sys.Fs.write("$dir\\config.json", std.bytes.of_str("{\"pairing\":\"$id\"}"))?
+        let source = todo_source_at(dir, dir, "2026-03-04")
+        assert source.db == .Some("$root\\cache.sqlite")
+        assert source.read(TODO_T_NOW) is .None
+
+        std.sys.Fs.write("$root\\recovery.json", std.bytes.of_str("{}"))?
+        assert todo_source_at(dir, dir, "2026-03-04").db.is_none()
+        std.sys.Fs.remove("$root\\recovery.json")?
+        for bad in ["../escape", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef"] {
+            std.sys.Fs.write("$dir\\config.json", std.bytes.of_str("{\"pairing\":\"$bad\"}"))?
+            assert todo_source_at(dir, dir, "2026-03-04").db.is_none()
+        }
+
+        std.sys.Fs.write("$dir\\windowsill-summary.json", std.bytes.of_str(sval_encode(todo_t_doc())))?
+        let exported = todo_source_at(dir, dir, "2026-03-04")
+        assert exported != source
+        let found = exported.read(TODO_T_NOW) ?? TodoFound {}
+        assert !found.replica && found.export.views.len() == 2u64
+        assert exported.read(TODO_T_NOW + 900u64) is .None
+    }
+}
+
+test "Microsoft To Do database is the newest account" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("windowsill-mstodo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        assert todo_microsoft_db(dir).is_none()
+        let account = "$dir\\Packages\\$TODO_PACKAGE\\LocalState\\AccountsRoot\\one"
+        std.sys.Fs.make_dir_all(account)?
+        assert todo_microsoft_db(dir).is_none()
+        std.sys.Fs.write("$account\\todosqlite.db", std.bytes.of_str("synthetic"))?
+        assert todo_microsoft_db(dir) == .Some("$account\\todosqlite.db")
+    }
+}

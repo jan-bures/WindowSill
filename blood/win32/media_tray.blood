@@ -1,0 +1,2362 @@
+namespace win32
+
+// Pure Blood port of `native/jumplist.cpp`, `native/fold.cpp`, `native/index.inl`,
+// and the Win32 bindings/data structures from `native/systray.cpp`,
+// `native/media.cpp`, and `native/notifications.cpp`.
+
+pub const MT_JUMP_LIMIT: u64 = 16_777_216u64
+pub const MT_JUMP_LINK_LIMIT: u64 = 1_048_576u64
+
+priv const MT_FOLDERID_SYSTEM: Guid = Guid {
+    data1: 0x1AC14E77u32,
+    data2: 0x02E7u16,
+    data3: 0x4E5Du16,
+    data4: [0xB7u8, 0x44u8, 0x2Eu8, 0xB1u8, 0xAEu8, 0x51u8, 0x98u8, 0xB7u8],
+}
+
+priv const MT_FOLDERID_SYSTEM_X86: Guid = Guid {
+    data1: 0xD65231B0u32,
+    data2: 0xB2F1u16,
+    data3: 0x4857u16,
+    data4: [0xA4u8, 0xCEu8, 0xA8u8, 0xE7u8, 0xC6u8, 0xEAu8, 0x7Du8, 0x27u8],
+}
+
+priv const MT_FOLDERID_PROGRAM_FILES: Guid = Guid {
+    data1: 0x905E63B6u32,
+    data2: 0xC1BFu16,
+    data3: 0x494Eu16,
+    data4: [0xB2u8, 0x9Cu8, 0x65u8, 0xB7u8, 0x32u8, 0xD3u8, 0xD2u8, 0x1Au8],
+}
+
+priv const MT_FOLDERID_PROGRAM_FILES_X86: Guid = Guid {
+    data1: 0x7C5A40EFu32,
+    data2: 0xA0FBu16,
+    data3: 0x4BFCu16,
+    data4: [0x87u8, 0x4Au8, 0xC0u8, 0xF2u8, 0xE0u8, 0xB9u8, 0xFAu8, 0x8Eu8],
+}
+
+priv const MT_IID_IPERSIST_STREAM: Guid = Guid {
+    data1: 0x00000109u32,
+    data2: 0x0000u16,
+    data3: 0x0000u16,
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8],
+}
+
+priv const MT_PKEY_TITLE: PropertyKey = PropertyKey {
+    fmtid: Guid {
+        data1: 0xF29F85E0u32,
+        data2: 0x4FF9u16,
+        data3: 0x1068u16,
+        data4: [0xABu8, 0x91u8, 0x08u8, 0x00u8, 0x2Bu8, 0x27u8, 0xB3u8, 0xD9u8],
+    },
+    pid: 2u32,
+}
+
+priv const MT_ERROR_NO_MORE_ITEMS: u32 = 259u32
+priv const MT_FILE_ATTRIBUTE_SYSTEM: u32 = 0x4u32
+priv const MT_GENERIC_READ: u32 = 0x80000000u32
+priv const MT_CREATE_SHARE: u32 = 5u32
+priv const MT_OPEN_EXISTING: u32 = 3u32
+priv const MT_FILE_ATTRIBUTE_NORMAL: u32 = 0x80u32
+priv const MT_STGM_SHARE_EXCLUSIVE: u32 = 0x10u32
+priv const MT_STGM_SHARE_DENY_WRITE: u32 = 0x20u32
+priv const MT_ASSOCF_NONE: u32 = 0u32
+priv const MT_ASSOCSTR_EXECUTABLE: i32 = 2i32
+priv const MT_KEY_ENUMERATE_SUB_KEYS: u32 = 0x4u32
+priv const MT_SC_MANAGER_CONNECT: u32 = 0x1u32
+priv const MT_SERVICE_QUERY_STATUS: u32 = 0x4u32
+priv const MT_SERVICE_RUNNING: u32 = 4u32
+priv const MT_FILE_NOTIFY_CHANGE_SIZE: u32 = 0x8u32
+priv const MT_MAXDWORD: u32 = 0xFFFFFFFFu32
+
+pub shareable extern service MediaTrayApi {
+    fn create_file_w(
+        @ptr name: [u16],
+        access: u32,
+        share: u32,
+        attrs: u64,
+        creation: u32,
+        flags: u32,
+        template: u64,
+    ) -> u64 = "CreateFileW"
+    fn read_file(h: u64, @ptr mut buf: [u8], to_read: u32, mut read: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn get_file_attributes_ex_w(@ptr name: [u16], level: i32, mut info: Win32FileAttributeData) -> i32 = "GetFileAttributesExW"
+    fn sh_create_mem_stream(@ptr data: [u8], size: u32) -> u64 = "SHCreateMemStream"
+    fn stg_open_storage(
+        @ptr name: [u16],
+        priority: u64,
+        mode: u32,
+        snb: u64,
+        reserved: u32,
+        mut out: u64,
+    ) -> i32 = "StgOpenStorage"
+    fn string_from_guid2(guid: Guid, @ptr mut out: [u16], cch: i32) -> i32 = "StringFromGUID2"
+    fn assoc_query_string_w(
+        flags: u32,
+        query: i32,
+        @ptr assoc: [u16],
+        @ptr extra: [u16],
+        @ptr mut out: [u16],
+        mut out_len: u32,
+    ) -> i32 = "AssocQueryStringW"
+    fn get_environment_variable_w(@ptr name: [u16], @ptr mut out: [u16], size: u32) -> u32 = "GetEnvironmentVariableW"
+}
+
+pub shareable extern service MediaTrayComCall {
+    @indirect fn persist_stream_load(fp: u64, obj: u64, stream: u64) -> i32
+    @indirect fn link_get_path(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32, pfd: u64, flags: u32) -> i32
+    @indirect fn link_get_args(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32) -> i32
+    @indirect fn link_get_description(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32) -> i32
+    @indirect fn link_get_working_directory(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32) -> i32
+    @indirect fn link_get_icon(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32, mut index: i32) -> i32
+    @indirect fn prop_get_value(fp: u64, obj: u64, key: PropertyKey, mut pv: PropVariant) -> i32
+    @indirect fn storage_open_stream(
+        fp: u64,
+        obj: u64,
+        @ptr name: [u16],
+        reserved: u64,
+        mode: u32,
+        reserved2: u32,
+        mut out: u64,
+    ) -> i32
+    @indirect fn stream_read(fp: u64, obj: u64, @ptr mut buf: [u8], count: u32, mut read: u32) -> i32
+}
+
+pub shareable extern service MediaTrayAdvapi {
+    fn open_sc_manager_w(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW"
+    fn open_service_w(scm: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW"
+    fn query_service_status(service: u64, mut status: MServiceStatus) -> i32 = "QueryServiceStatus"
+    fn close_service_handle(handle: u64) -> i32 = "CloseServiceHandle"
+    fn reg_get_value_wstr(
+        root: u64,
+        @ptr subkey: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        type_out: u64,
+        @ptr mut data: [u16],
+        mut bytes: u32,
+    ) -> i32 = "RegGetValueW"
+    fn reg_get_value_dword(
+        root: u64,
+        @ptr subkey: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        type_out: u64,
+        mut data: u32,
+        mut bytes: u32,
+    ) -> i32 = "RegGetValueW"
+    fn clsid_from_string(@ptr text: [u16], mut guid: Guid) -> i32 = "CLSIDFromString"
+}
+
+pub shareable extern service MediaTrayBt {
+    fn bluetooth_find_first_device(search: BluetoothDeviceSearchParams, mut info: BluetoothDeviceInfo) -> u64 = "BluetoothFindFirstDevice"
+    fn bluetooth_find_next_device(find: u64, mut info: BluetoothDeviceInfo) -> i32 = "BluetoothFindNextDevice"
+    fn bluetooth_find_device_close(find: u64) -> i32 = "BluetoothFindDeviceClose"
+}
+
+/// Win32 WIN32_FILE_ATTRIBUTE_DATA (36 bytes).
+@repr(C) @derive(Copy)
+pub struct Win32FileAttributeData {
+    pub file_attributes: u32 = 0u32
+    pub creation_time: FileTime = FileTime {}
+    pub last_access_time: FileTime = FileTime {}
+    pub last_write_time: FileTime = FileTime {}
+    pub file_size_high: u32 = 0u32
+    pub file_size_low: u32 = 0u32
+}
+
+/// Win32 SERVICE_STATUS.
+@repr(C) @derive(Copy)
+pub struct MServiceStatus {
+    pub service_type: u32 = 0u32
+    pub current_state: u32 = 0u32
+    pub controls_accepted: u32 = 0u32
+    pub win32_exit_code: u32 = 0u32
+    pub service_specific_exit_code: u32 = 0u32
+    pub check_point: u32 = 0u32
+    pub wait_hint: u32 = 0u32
+}
+
+/// Win32 BLUETOOTH_DEVICE_SEARCH_PARAMS (40 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct BluetoothDeviceSearchParams {
+    pub dw_size: u32 = 40u32
+    pub f_return_authenticated: i32 = 0i32
+    pub f_return_remembered: i32 = 0i32
+    pub f_return_unknown: i32 = 0i32
+    pub f_return_connected: i32 = 0i32
+    pub f_issue_inquiry: i32 = 0i32
+    pub c_timeout_multiplier: u8 = 0u8
+    pub _pad0: u8 = 0u8
+    pub _pad1: u8 = 0u8
+    pub _pad2: u8 = 0u8
+    pub _pad3: u8 = 0u8
+    pub _pad4: u8 = 0u8
+    pub _pad5: u8 = 0u8
+    pub _pad6: u8 = 0u8
+    pub h_radio: u64 = 0u64
+}
+
+/// Win32 BLUETOOTH_DEVICE_INFO (560 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct BluetoothDeviceInfo {
+    pub dw_size: u32 = 560u32
+    pub _pad0: u32 = 0u32
+    pub address: u64 = 0u64
+    pub class_of_device: u32 = 0u32
+    pub connected: i32 = 0i32
+    pub remembered: i32 = 0i32
+    pub authenticated: i32 = 0i32
+    pub last_seen: SystemTime = SystemTime {}
+    pub last_used: SystemTime = SystemTime {}
+    pub name: [u16; 248] = [0u16; 248]
+}
+
+priv fn mt_fold_ci(s: str) -> str {
+    let t1 = std.text.lower(s)
+    let t2 = t1.replace("Á", "á")
+    let t3 = t2.replace("Č", "č")
+    let t4 = t3.replace("Ď", "ď")
+    let t5 = t4.replace("É", "é")
+    let t6 = t5.replace("Ě", "ě")
+    let t7 = t6.replace("Í", "í")
+    let t8 = t7.replace("Ň", "ň")
+    let t9 = t8.replace("Ó", "ó")
+    let t10 = t9.replace("Ř", "ř")
+    let t11 = t10.replace("Š", "š")
+    let t12 = t11.replace("Ť", "ť")
+    let t13 = t12.replace("Ú", "ú")
+    let t14 = t13.replace("Ů", "ů")
+    let t15 = t14.replace("Ý", "ý")
+    t15.replace("Ž", "ž")
+}
+
+// ---------------------------------------------------------------------------
+// Jump lists: binary MS-SHLLINK, DestList and customDestinations parsers.
+// ---------------------------------------------------------------------------
+
+@repr(C) @derive(Copy, Eq)
+pub struct JumpDestEntry {
+    pub id: u32 = 0u32
+    pub pin: u32 = 0u32
+    pub order: u32 = 0u32
+}
+
+pub struct JumpRecord {
+    pub category: str
+    pub link: Vec<u8>
+    pub task: bool
+}
+
+pub struct JumpLinkFields {
+    pub title: str
+    pub file: str
+    pub args: str
+    pub dir: str
+    pub icon: str
+    pub icon_index: i32
+}
+
+pub struct JumpItem {
+    pub group: str
+    pub title: str
+    pub file: str
+    pub args: str
+    pub dir: str
+    pub icon: str
+    pub icon_index: i32
+}
+
+priv fn mt_rd_u16(data: [u8], off: u64) -> Option<(u16, u64)> {
+    if off > data.len() {
+        return .None
+    }
+    if data.len() - off < 2u64 {
+        return .None
+    }
+    let v = data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+    return .Some((v, off + 2u64))
+}
+
+priv fn mt_rd_u32(data: [u8], off: u64) -> Option<(u32, u64)> {
+    if off > data.len() {
+        return .None
+    }
+    if data.len() - off < 4u64 {
+        return .None
+    }
+    let v = data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+    return .Some((v, off + 4u64))
+}
+
+priv fn mt_skip(data: [u8], off: u64, n: u64) -> Option<u64> {
+    if off > data.len() {
+        return .None
+    }
+    if n > data.len() - off {
+        return .None
+    }
+    return .Some(off + n)
+}
+
+priv fn mt_rd_guid(data: [u8], off: u64) -> Option<(Guid, u64)> {
+    let a = mt_rd_u32(data, off)?
+    let b = mt_rd_u16(data, a.1)?
+    let c = mt_rd_u16(data, b.1)?
+    let base = c.1
+    let end = mt_skip(data, base, 8u64)?
+    let g = Guid {
+        data1: a.0,
+        data2: b.0,
+        data3: c.0,
+        data4: [
+            data[base],
+            data[base + 1u64],
+            data[base + 2u64],
+            data[base + 3u64],
+            data[base + 4u64],
+            data[base + 5u64],
+            data[base + 6u64],
+            data[base + 7u64],
+        ],
+    }
+    return .Some((g, end))
+}
+
+/// Parse MS-SHLLINK DestList records and return them stably sorted by pin then order.
+pub fn parse_dest_list(bytes: [u8]) -> Option<Vec<JumpDestEntry>> {
+    let a = mt_rd_u32(bytes, 0u64)?
+    let version = a.0
+    let b = mt_rd_u32(bytes, a.1)?
+    let count = b.0
+    let mut_pos = b.1
+    if version < 1u32 || version > 4u32 || count > 8192u32 {
+        return .None
+    }
+    mut_pos = mt_skip(bytes, mut_pos, 24u64)?
+    let out: Vec<JumpDestEntry> = []
+    for i in 0..count.to_u64() {
+        mut_pos = mt_skip(bytes, mut_pos, 88u64)?
+        let idp = mt_rd_u32(bytes, mut_pos)?
+        let id = idp.0
+        mut_pos = idp.1
+        mut_pos = mt_skip(bytes, mut_pos, 16u64)?
+        let pinp = mt_rd_u32(bytes, mut_pos)?
+        let pin = pinp.0
+        mut_pos = pinp.1
+        if version > 1u32 {
+            mut_pos = mt_skip(bytes, mut_pos, 16u64)?
+        }
+        let slen = mt_rd_u16(bytes, mut_pos)?
+        mut_pos = slen.1
+        mut_pos = mt_skip(bytes, mut_pos, slen.0.to_u64() * 2u64)?
+        if version > 1u32 {
+            let tail = mt_rd_u32(bytes, mut_pos)?
+            mut_pos = tail.1
+            mut_pos = mt_skip(bytes, mut_pos, tail.0.to_u64())?
+        }
+        out.push(JumpDestEntry { id, pin, order: i.to_u32() })
+    }
+    out.sort_by { x, y =>
+        if x.pin < y.pin {
+            Ordering.Less
+        } else if x.pin > y.pin {
+            Ordering.Greater
+        } else if x.order < y.order {
+            Ordering.Less
+        } else if x.order > y.order {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    return .Some(out)
+}
+
+/// Validate one MS-SHLLINK section starting at `start`; return its absolute end offset.
+pub fn shell_link_end(bytes: [u8], start: u64) -> Option<u64> {
+    let w = mt_rd_u32(bytes, start)?
+    if w.0 != 76u32 {
+        return .None
+    }
+    let g = mt_rd_guid(bytes, w.1)?
+    if !(g.0 == CLSID_SHELL_LINK) {
+        return .None
+    }
+    let fp = mt_rd_u32(bytes, g.1)?
+    let flags = fp.0
+    let mut_pos = mt_skip(bytes, fp.1, 52u64)?
+    if (flags & 1u32) != 0u32 {
+        let n = mt_rd_u16(bytes, mut_pos)?
+        mut_pos = mt_skip(bytes, n.1, n.0.to_u64())?
+    }
+    if (flags & 2u32) != 0u32 {
+        let n = mt_rd_u32(bytes, mut_pos)?
+        if n.0 < 28u32 {
+            return .None
+        }
+        mut_pos = mt_skip(bytes, n.1, (n.0 - 4u32).to_u64())?
+    }
+    let bit = 4u32
+    let multiplier: u64 = if (flags & 128u32) != 0u32 { 2u64 } else { 1u64 }
+    loop () {
+        if bit > 64u32 {
+            break
+        }
+        if (flags & bit) != 0u32 {
+            let n = mt_rd_u16(bytes, mut_pos)?
+            mut_pos = mt_skip(bytes, n.1, n.0.to_u64() * multiplier)?
+        }
+        bit = bit << 1u32
+        continue()
+    }
+    let blocks = 0u32
+    loop () {
+        let n = mt_rd_u32(bytes, mut_pos)?
+        mut_pos = n.1
+        if n.0 == 0u32 {
+            break
+        }
+        if n.0 < 8u32 || blocks >= 256u32 {
+            return .None
+        }
+        mut_pos = mt_skip(bytes, mut_pos, (n.0 - 4u32).to_u64())?
+        blocks += 1u32
+        continue()
+    }
+    let size = mut_pos - start
+    if size > MT_JUMP_LINK_LIMIT {
+        return .None
+    }
+    return .Some(mut_pos)
+}
+
+pub fn shell_link_size(bytes: [u8]) -> Option<u64> {
+    shell_link_end(bytes, 0u64)
+}
+
+/// Parse a `.customDestinations-ms` file.
+pub fn parse_custom_destinations(bytes: [u8]) -> Option<Vec<JumpRecord>> {
+    let v = mt_rd_u32(bytes, 0u64)?
+    if v.0 != 2u32 {
+        return .None
+    }
+    let gp = mt_rd_u32(bytes, v.1)?
+    let groups = gp.0
+    if groups > 128u32 {
+        return .None
+    }
+    let mut_pos = mt_skip(bytes, gp.1, 4u64)?
+    let records: Vec<JumpRecord> = []
+    for _g in 0..groups.to_u64() {
+        let tp = mt_rd_u32(bytes, mut_pos)?
+        let group_type = tp.0
+        mut_pos = tp.1
+        let category = "Tasks"
+        if group_type == 0u32 {
+            let np = mt_rd_u16(bytes, mut_pos)?
+            let n = np.0
+            mut_pos = np.1
+            if n > 512u16 {
+                return .None
+            }
+            let byte_len = n.to_u64() * 2u64
+            let after = mt_skip(bytes, mut_pos, byte_len)?
+            let units: Vec<u16> = Vec.with_capacity(n.to_u64())
+            for j in 0..n.to_u64() {
+                let lo = bytes[mut_pos + 2u64 * j].to_u16()
+                let hi = bytes[mut_pos + 2u64 * j + 1u64].to_u16()
+                units.push(lo | (hi << 8u16))
+            }
+            category = from_utf16(units)
+            mut_pos = after
+        }
+        let cp = mt_rd_u32(bytes, mut_pos)?
+        let count = cp.0
+        mut_pos = cp.1
+        if group_type > 2u32 || count > 1024u32 {
+            return .None
+        }
+        if group_type != 1u32 {
+            for _r in 0..count.to_u64() {
+                if records.len() >= 1024u64 {
+                    return .None
+                }
+                let g = mt_rd_guid(bytes, mut_pos)?
+                if !(g.0 == CLSID_SHELL_LINK) {
+                    return .None
+                }
+                mut_pos = g.1
+                let link_start = mut_pos
+                let link_end = shell_link_end(bytes, mut_pos)?
+                let link_len = link_end - link_start
+                let link: Vec<u8> = Vec.with_capacity(link_len)
+                for k in 0..link_len {
+                    link.push(bytes[link_start + k])
+                }
+                let is_task = group_type == 2u32 || category == "Tasks" || category == "Úlohy"
+                records.push(JumpRecord {
+                    category: category.clone(),
+                    link,
+                    task: is_task,
+                })
+                mut_pos = link_end
+            }
+        }
+        let term = mt_rd_u32(bytes, mut_pos)?
+        if term.0 != 0xbabffbabu32 {
+            return .None
+        }
+        mut_pos = term.1
+    }
+    if mut_pos != bytes.len() {
+        return .None
+    }
+    return .Some(records)
+}
+
+/// `tb_jump_parse`: returns record count or -1 on malformed input.
+pub fn jump_parse_count(data: [u8], compound: bool) -> i32 {
+    if data.len() > MT_JUMP_LIMIT {
+        return -1i32
+    }
+    if compound {
+        if parse_dest_list(data) is .Some(entries) {
+            entries.len().to_i32()
+        } else {
+            -1i32
+        }
+    } else {
+        if parse_custom_destinations(data) is .Some(records) {
+            records.len().to_i32()
+        } else {
+            -1i32
+        }
+    }
+}
+
+priv fn mt_hex_byte(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn mt_hex_u64(value: u64, padded: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let started = padded
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((value >> shift) & 0xFu64).to_u8()
+        if !started && nib == 0u8 {
+            continue
+        }
+        started = true
+        out.push_byte(mt_hex_byte(nib))
+    }
+    if !started {
+        out.push_byte(48u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mt_last_path_component(path: str) -> str {
+    let last: i64 = -1i64
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            last = i.to_i64()
+        }
+    }
+    if last < 0i64 {
+        path.clone()
+    } else {
+        path[(last + 1i64).to_u64()..path.len()].clone()
+    }
+}
+
+/// Decode one in-memory MS-SHLLINK stream through Explorer's `IShellLinkW`.
+pub fn decode_shell_link_bytes(bytes: [u8]) -> Option<JumpLinkFields> needs {
+    Ole32, ComCall, MediaTrayApi, MediaTrayComCall, std.Unsafe
+} {
+    if bytes.is_empty() {
+        return .None
+    }
+    let stream = MediaTrayApi.sh_create_mem_stream(bytes, bytes.len().to_u32())
+    if stream == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(stream) }
+    let link: u64 = 0u64
+    if Ole32.co_create_instance(
+        CLSID_SHELL_LINK,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        IID_ISHELL_LINK_W,
+        mut link,
+    ) < 0i32 || link == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(link) }
+    let .Some(persist) = com_query_interface(link, MT_IID_IPERSIST_STREAM) else { return .None }
+    defer { let _ = com_release(persist) }
+    if MediaTrayComCall.persist_stream_load(vtable_slot(persist, 5u64), persist, stream) < 0i32 {
+        return .None
+    }
+    let file_buf = Vec.filled(4096u64, 0u16)
+    if MediaTrayComCall.link_get_path(vtable_slot(link, 3u64), link, mut file_buf, 4096i32, 0u64, SLGP_RAWPATH) < 0i32
+        || file_buf[0] == 0u16
+    {
+        return .None
+    }
+    let args_buf = Vec.filled(8192u64, 0u16)
+    let _ = MediaTrayComCall.link_get_args(vtable_slot(link, 10u64), link, mut args_buf, 8192i32)
+    let dir_buf = Vec.filled(4096u64, 0u16)
+    let _ = MediaTrayComCall.link_get_working_directory(vtable_slot(link, 8u64), link, mut dir_buf, 4096i32)
+    let icon_buf = Vec.filled(4096u64, 0u16)
+    let icon_index: i32 = 0i32
+    let _ = MediaTrayComCall.link_get_icon(vtable_slot(link, 16u64), link, mut icon_buf, 4096i32, mut icon_index)
+    let desc_buf = Vec.filled(512u64, 0u16)
+    let _ = MediaTrayComCall.link_get_description(vtable_slot(link, 6u64), link, mut desc_buf, 512i32)
+    let file = from_utf16(file_buf)
+    let args = from_utf16(args_buf)
+    let dir = from_utf16(dir_buf)
+    let icon = from_utf16(icon_buf)
+    let desc = from_utf16(desc_buf)
+    let title = ""
+    if com_query_interface(link, IID_IPROPERTY_STORE) is .Some(props) {
+        defer { let _ = com_release(props) }
+        let value = PropVariant {}
+        if MediaTrayComCall.prop_get_value(
+            vtable_slot(props, 5u64),
+            props,
+            MT_PKEY_TITLE,
+            mut value,
+        ) >= 0i32 && value.vt == VT_LPWSTR && value.val_lo != 0u64 {
+            title = read_pwstr(value.val_lo, 512u64)
+        }
+        let _ = Ole32.prop_variant_clear(mut value)
+    }
+    let final_title = if !title.is_empty() {
+        title
+    } else if !desc.is_empty() {
+        desc
+    } else {
+        mt_last_path_component(file)
+    }
+    if final_title.is_empty() {
+        return .None
+    }
+    return .Some(JumpLinkFields {
+        title: final_title,
+        file,
+        args,
+        dir,
+        icon,
+        icon_index,
+    })
+}
+
+priv fn mt_read_file_bytes(path: str, limit: u64) -> Option<Vec<u8>> needs {
+    Kernel32, MediaTrayApi
+} {
+    let w = to_utf16(path)
+    let attrs = Kernel32.get_file_attributes_w(w)
+    if attrs == INVALID_FILE_ATTRIBUTES
+        || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u32
+    {
+        return .None
+    }
+    let h = MediaTrayApi.create_file_w(
+        w,
+        MT_GENERIC_READ,
+        MT_CREATE_SHARE,
+        0u64,
+        MT_OPEN_EXISTING,
+        MT_FILE_ATTRIBUTE_NORMAL,
+        0u64,
+    )
+    if h == INVALID_HANDLE_VALUE {
+        return .None
+    }
+    defer { let _ = Kernel32.close_handle(h) }
+    let out: Vec<u8> = Vec.new()
+    loop () {
+        let chunk = Vec.filled(65536u64, 0u8)
+        let got: u32 = 0u32
+        if MediaTrayApi.read_file(h, mut chunk, 65536u32, mut got, 0u64) == 0i32 {
+            return .None
+        }
+        if got == 0u32 {
+            break
+        }
+        if out.len() + got.to_u64() > limit {
+            return .None
+        }
+        for i in 0..got.to_u64() {
+            out.push(chunk[i])
+        }
+        continue()
+    }
+    return .Some(out)
+}
+
+priv fn mt_read_storage_stream(storage: u64, name_w: [u16], limit: u64) -> Option<Vec<u8>> needs {
+    ComCall, MediaTrayComCall, std.Unsafe
+} {
+    let stream: u64 = 0u64
+    if MediaTrayComCall.storage_open_stream(
+        vtable_slot(storage, 4u64),
+        storage,
+        name_w,
+        0u64,
+        STGM_READ | MT_STGM_SHARE_EXCLUSIVE,
+        0u32,
+        mut stream,
+    ) < 0i32 || stream == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(stream) }
+    let out: Vec<u8> = Vec.new()
+    loop () {
+        let chunk = Vec.filled(65536u64, 0u8)
+        let got: u32 = 0u32
+        if MediaTrayComCall.stream_read(
+            vtable_slot(stream, 3u64),
+            stream,
+            mut chunk,
+            65536u32,
+            mut got,
+        ) < 0i32 {
+            return .None
+        }
+        if got == 0u32 {
+            break
+        }
+        if out.len() + got.to_u64() > limit {
+            return .None
+        }
+        for i in 0..got.to_u64() {
+            out.push(chunk[i])
+        }
+        continue()
+    }
+    return .Some(out)
+}
+
+priv fn mt_push_decoded(
+    group: str,
+    link_bytes: [u8],
+    task: bool,
+    mut out: Vec<JumpItem>,
+    mut recent: u32,
+    mut tasks: u32,
+) needs { Ole32, ComCall, MediaTrayApi, MediaTrayComCall, std.Unsafe } {
+    if task {
+        if tasks >= 5u32 {
+            return
+        }
+    } else if recent >= 8u32 {
+        return
+    }
+    let .Some(fields) = decode_shell_link_bytes(link_bytes) else { return }
+    out.push(JumpItem {
+        group: group.clone(),
+        title: fields.title,
+        file: fields.file,
+        args: fields.args,
+        dir: fields.dir,
+        icon: fields.icon,
+        icon_index: fields.icon_index,
+    })
+    if task {
+        tasks += 1u32
+    } else {
+        recent += 1u32
+    }
+}
+
+/// Read and decode Explorer Jump List entries for an application and executable.
+pub fn jump_list(app: str, exe: str) -> Vec<JumpItem> needs {
+    Shell32, Ole32, ComCall, MediaTrayApi, MediaTrayComCall, Kernel32, std.Unsafe
+} {
+    let out: Vec<JumpItem> = []
+    let base = known_folder(FOLDERID_RECENT)
+    if base.is_empty() {
+        return out
+    }
+    let keys: Vec<str> = [app.clone(), exe.clone()]
+    if !exe.is_empty() {
+        let folder_ids = [
+            MT_FOLDERID_SYSTEM,
+            MT_FOLDERID_SYSTEM_X86,
+            FOLDERID_WINDOWS,
+            MT_FOLDERID_PROGRAM_FILES,
+            MT_FOLDERID_PROGRAM_FILES_X86,
+            FOLDERID_LOCAL_APPDATA,
+            FOLDERID_ROAMING_APPDATA,
+            FOLDERID_PROFILE,
+        ]
+        for id in folder_ids {
+            let path = known_folder(id)
+            if !path.is_empty()
+                && exe.len() > path.len()
+                && exe.is_char_boundary(path.len())
+                && exe.byte(path.len()) == '\\'
+                && std.text.eq_ignore_ascii_case(exe[0..path.len()], path)
+            {
+                let guid_buf = Vec.filled(40u64, 0u16)
+                if MediaTrayApi.string_from_guid2(id, mut guid_buf, 40i32) != 0i32 {
+                        let guid_str = from_utf16(guid_buf)
+                    let tail = exe[path.len()..].clone()
+                    keys.push("${guid_str}${tail}")
+                }
+            }
+        }
+    }
+    let recent: u32 = 0u32
+    let tasks: u32 = 0u32
+    let automatic = false
+    let customized = false
+    for key in keys {
+        if key.is_empty() || key.len() > 32767u64 {
+            continue
+        }
+        let replaced = key.replace("/", "\\")
+        let upper = std.text.upper(replaced)
+        let hash = jumplist_app_hash(upper)
+        let names = [mt_hex_u64(hash, true), mt_hex_u64(hash, false)]
+        for name in names {
+            if !customized {
+                let custom_path = "$base\\CustomDestinations\\$name.customDestinations-ms"
+                if mt_read_file_bytes(custom_path, MT_JUMP_LIMIT) is .Some(bytes) {
+                    if parse_custom_destinations(bytes) is .Some(records) {
+                        for r in move records {
+                            mt_push_decoded(r.category, r.link, r.task, mut out, mut recent, mut tasks)
+                        }
+                        customized = true
+                    }
+                }
+            }
+            if !automatic {
+                let auto_path = "$base\\AutomaticDestinations\\$name.automaticDestinations-ms"
+                let auto_w = to_utf16(auto_path)
+                let storage: u64 = 0u64
+                if MediaTrayApi.stg_open_storage(
+                    auto_w,
+                    0u64,
+                    STGM_READ | MT_STGM_SHARE_DENY_WRITE,
+                    0u64,
+                    0u32,
+                    mut storage,
+                ) >= 0i32 && storage != 0u64 {
+                    defer { let _ = com_release(storage) }
+                    let dest_w = to_utf16("DestList")
+                    if mt_read_storage_stream(storage, dest_w, MT_JUMP_LIMIT) is .Some(dest_bytes) {
+                        if parse_dest_list(dest_bytes) is .Some(entries) {
+                            let attempts: u32 = 0u32
+                            for e in entries {
+                                if recent >= 8u32 || attempts >= 64u32 {
+                                    break
+                                }
+                                attempts += 1u32
+                                let key_name = mt_hex_u64(e.id.to_u64(), false)
+                                let stream_w = to_utf16(key_name)
+                                if mt_read_storage_stream(storage, stream_w, MT_JUMP_LINK_LIMIT) is .Some(link_bytes) {
+                                    if shell_link_size(link_bytes) is .Some(end) {
+                                        let link: Vec<u8> = Vec.with_capacity(end)
+                                        for k in 0..end {
+                                            link.push(link_bytes[k])
+                                        }
+                                        let group = if e.pin == MT_MAXDWORD { "Recent" } else { "Pinned" }
+                                        mt_push_decoded(group, link, false, mut out, mut recent, mut tasks)
+                                    }
+                                }
+                            }
+                            automatic = true
+                        }
+                    }
+                }
+            }
+            if automatic && customized {
+                return out
+            }
+            if hash >= 0x1000000000000000u64 {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn mt_alloc_utf16(s: str) -> u64 needs { Kernel32Mem, Kernel32Fs, std.Unsafe } {
+    let w = to_utf16(s)
+    let bytes = w.len() * 2u64
+    let mem = Kernel32Mem.local_alloc(0u32, bytes)
+    if mem != 0u64 {
+        Kernel32Fs.rtl_copy_u16(mem, w, bytes)
+    }
+    mem
+}
+
+/// `tb_jump_open`: launch a Jump List entry through `ShellExecuteExW`.
+pub fn jump_open(file: str, args: str, dir: str) -> bool needs {
+    Shell32, Kernel32Mem, Kernel32Fs, std.Unsafe
+} {
+    let file_ptr = mt_alloc_utf16(file)
+    let args_ptr = if args.is_empty() { 0u64 } else { mt_alloc_utf16(args) }
+    let dir_ptr = if dir.is_empty() { 0u64 } else { mt_alloc_utf16(dir) }
+    defer {
+        if file_ptr != 0u64 { let _ = Kernel32Mem.local_free(file_ptr) }
+        if args_ptr != 0u64 { let _ = Kernel32Mem.local_free(args_ptr) }
+        if dir_ptr != 0u64 { let _ = Kernel32Mem.local_free(dir_ptr) }
+    }
+    if file_ptr == 0u64 {
+        return false
+    }
+    let info = ShellExecuteInfoW {
+        cb_size: 112u32,
+        f_mask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: 0u64,
+        lp_verb: 0u64,
+        lp_file: file_ptr,
+        lp_parameters: args_ptr,
+        lp_directory: dir_ptr,
+        n_show: SW_SHOWNORMAL,
+    }
+    Shell32.shell_execute_ex_w(mut info) != 0i32
+}
+
+// ---------------------------------------------------------------------------
+// Fold7 mobile companion status.
+// ---------------------------------------------------------------------------
+
+/// `fold_model`: case-insensitive Fold7 / Fold 7 / SM-F966 name match.
+pub fn fold7_model_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let low = std.text.lower(name)
+    low.contains("fold7") || low.contains("fold 7") || low.contains("sm-f966")
+}
+
+/// Classic Bluetooth tri-state: -1 no Fold, 0 disconnected, 1 connected,
+/// -2 multiple authenticated Folds, -3 error.
+pub fn fold_bluetooth_state() -> i32 needs { Kernel32, MediaTrayBt } {
+    let opts = BluetoothDeviceSearchParams { f_return_authenticated: 1i32, f_issue_inquiry: 0i32 }
+    let info = BluetoothDeviceInfo {}
+    let find = MediaTrayBt.bluetooth_find_first_device(opts, mut info)
+    if find == 0u64 {
+        let err = Kernel32.get_last_error()
+        return if err == MT_ERROR_NO_MORE_ITEMS { -1i32 } else { -3i32 }
+    }
+    let state = -1i32
+    let more = true
+    loop () {
+        if !more {
+            break
+        }
+        if info.authenticated != 0i32 && fold7_model_name(from_utf16(info.name)) {
+            if state == -1i32 {
+                state = if info.connected != 0i32 { 1i32 } else { 0i32 }
+            } else {
+                state = -2i32
+            }
+        }
+        info = BluetoothDeviceInfo {}
+        more = MediaTrayBt.bluetooth_find_next_device(find, mut info) != 0i32
+        continue()
+    }
+    let err = Kernel32.get_last_error()
+    let _ = MediaTrayBt.bluetooth_find_device_close(find)
+    if err == MT_ERROR_NO_MORE_ITEMS || err == 0u32 { state } else { -3i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only local SystemIndex scope, passive filter, reveal/open, WSearch SCM.
+// ---------------------------------------------------------------------------
+
+priv fn mt_under_ci(path: str, root: str) -> bool {
+    if root.is_empty() || path.len() <= root.len() + 1u64 {
+        return false
+    }
+    if !path.is_char_boundary(root.len()) || path.byte(root.len()) != '\\' {
+        return false
+    }
+    mt_fold_ci(path[0..root.len()]) == mt_fold_ci(root)
+}
+
+priv fn mt_in_profile(path: str) -> bool needs { Shell32, Ole32, std.Unsafe } {
+    if mt_under_ci(path, known_folder(FOLDERID_PROFILE)) {
+        return true
+    }
+    if mt_under_ci(path, known_folder(FOLDERID_DOCUMENTS)) {
+        return true
+    }
+    if mt_under_ci(path, known_folder(FOLDERID_DESKTOP)) {
+        return true
+    }
+    mt_under_ci(path, known_folder(FOLDERID_DOWNLOADS))
+}
+
+/// Pure `PathFindExtensionW` equivalent: last `.` after the final separator.
+pub fn file_extension(path: str) -> str {
+    let i = path.len()
+    let dot: u64 = 0u64
+    let found = false
+    loop () {
+        if i == 0u64 {
+            break
+        }
+        i -= 1u64
+        let b = path.byte(i)
+        if b == '\\' || b == '/' {
+            break
+        }
+        if b == '.' {
+            dot = i
+            found = true
+            break
+        }
+        continue()
+    }
+    if found { path[dot..path.len()].clone() } else { "" }
+}
+
+/// `file_kind`: 0 rejected, 1 passive document, 2 normal directory.
+pub fn file_kind(path: str) -> i32 needs { Shell32, Ole32, Kernel32, std.Unsafe } {
+    if !mt_in_profile(path) {
+        return 0i32
+    }
+    let attrs = local_attrs(path)
+    if attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_HIDDEN | MT_FILE_ATTRIBUTE_SYSTEM)) != 0u32 {
+        return 0i32
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+        return 2i32
+    }
+    let ext = file_extension(path)
+    for allowed in [
+        ".txt",
+        ".pdf",
+        ".md",
+        ".rtf",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".csv",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".bmp",
+        ".gif",
+        ".tif",
+        ".tiff",
+        ".heic",
+        ".wav",
+        ".flac",
+        ".mp3",
+        ".m4a",
+        ".mp4",
+        ".mkv",
+        ".mov",
+        ".avi",
+        ".log",
+        ".json",
+        ".rs",
+        ".cs",
+        ".cpp",
+        ".c",
+        ".h",
+        ".hpp",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".tsv",
+        ".ini",
+        ".css",
+        ".glsl",
+        ".hlsl",
+        ".shader",
+        ".xml",
+        ".tex",
+        ".epub",
+        ".webm",
+    ] {
+        if std.text.eq_ignore_ascii_case(ext, allowed) {
+            return 1i32
+        }
+    }
+    0i32
+}
+
+/// Build the SystemIndex WHERE restriction from already-validated local roots.
+pub fn build_scope_clause(paths: [str]) -> str {
+    let roots: Vec<str> = []
+    for p in paths {
+        if p.is_empty() {
+            continue
+        }
+        let norm = p.replace("\\", "/")
+        let escaped = norm.replace("'", "''")
+        let root = "SCOPE='file:$escaped/'"
+        if !roots.contains(root) {
+            roots.push(root)
+        }
+    }
+    if roots.is_empty() {
+        return ""
+    }
+    roots.sort()
+    let restriction = " AND ("
+    for r in roots {
+        if !restriction.ends_with("(") {
+            restriction.push(" OR ")
+        }
+        restriction.push(r)
+    }
+    restriction.push(")")
+    restriction
+}
+
+/// `scope_clause`: Profile, Desktop, Documents and Downloads local roots only.
+pub fn scope_clause() -> str needs { Shell32, Ole32, Kernel32, std.Unsafe } {
+    let paths: Vec<str> = []
+    for id in [FOLDERID_PROFILE, FOLDERID_DESKTOP, FOLDERID_DOCUMENTS, FOLDERID_DOWNLOADS] {
+        let path = known_folder(id)
+        if path.is_empty() || local_attrs(path) == INVALID_FILE_ATTRIBUTES {
+            continue
+        }
+        paths.push(path)
+    }
+    build_scope_clause(paths)
+}
+
+/// Reveal a validated local file in Explorer with its parent folder selected.
+pub fn reveal_file(path: str) -> bool needs { Shell32, Ole32, Kernel32, std.Unsafe } {
+    let w = to_utf16(path)
+    let pidl: u64 = 0u64
+    if Shell32.sh_parse_display_name(w, 0u64, mut pidl, 0u32, 0u64) < 0i32 || pidl == 0u64 {
+        return false
+    }
+    defer { Ole32.co_task_mem_free(pidl) }
+    let leaf = Shell32.il_find_last_id(pidl)
+    let parent = Shell32.il_clone_full(pidl)
+    if parent == 0u64 {
+        return false
+    }
+    defer { Ole32.co_task_mem_free(parent) }
+    if Shell32.il_remove_last_id(parent) == 0i32 {
+        return false
+    }
+    let leaf_arg = leaf
+    Shell32.sh_open_folder_and_select_items(parent, 1u32, mut leaf_arg, 0u32) >= 0i32
+}
+
+/// Open a local file or folder from a shell parsing name (`execute(3, path)`).
+pub fn open_passive_file(path: str) -> bool needs {
+    Shell32, Ole32, ComCall, Kernel32Mem, Kernel32Fs, std.Unsafe
+} {
+    let w = to_utf16(path)
+    let item: u64 = 0u64
+    if Shell32.sh_create_item_from_parsing_name(w, 0u64, IID_ISHELL_ITEM, mut item) < 0i32 || item == 0u64 {
+        return false
+    }
+    defer { let _ = com_release(item) }
+    let pidl: u64 = 0u64
+    if Shell32.sh_get_id_list_from_object(item, mut pidl) < 0i32 || pidl == 0u64 {
+        return false
+    }
+    let verb_ptr = mt_alloc_utf16("open")
+    defer {
+        Ole32.co_task_mem_free(pidl)
+        if verb_ptr != 0u64 { let _ = Kernel32Mem.local_free(verb_ptr) }
+    }
+    let info = ShellExecuteInfoW {
+        cb_size: 112u32,
+        f_mask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: 0u64,
+        lp_verb: verb_ptr,
+        lp_file: 0u64,
+        lp_parameters: 0u64,
+        lp_directory: 0u64,
+        n_show: SW_SHOWNORMAL,
+        lp_id_list: pidl,
+    }
+    Shell32.shell_execute_ex_w(mut info) != 0i32
+}
+
+/// `fm_open`: mode 1 reveals a validated local item, mode 0 opens it,
+/// mode 2 resolves the open handler executable without launching a viewer.
+pub fn index_open(value: str, mode: i32) -> bool needs {
+    Ole32, ComCall, Shell32, Kernel32, Kernel32Mem, Kernel32Fs, MediaTrayApi, std.Unsafe
+} {
+    let hr = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    if hr < 0i32 {
+        return false
+    }
+    defer Ole32.co_uninitialize()
+    let path = value.clone()
+    let kind = file_kind(path)
+    if kind == 0i32 {
+        return false
+    }
+    if mode == 2i32 {
+        if kind != 1i32 {
+            return false
+        }
+        let ext_w = to_utf16(file_extension(path))
+        let extra_w = to_utf16("open")
+        let out = Vec.filled(32768u64, 0u16)
+        let out_len: u32 = 32768u32
+        let query_hr = MediaTrayApi.assoc_query_string_w(
+            MT_ASSOCF_NONE,
+            MT_ASSOCSTR_EXECUTABLE,
+            ext_w,
+            extra_w,
+            mut out,
+            mut out_len,
+        )
+        return query_hr >= 0i32 && out_len > 1u32
+    }
+    if mode == 1i32 {
+        let last: u64 = path.len()
+        for i in 0..path.len() {
+            if path.byte(i) == '\\' {
+                last = i
+            }
+        }
+        let parent = if last < path.len() { path[0..last].clone() } else { path.clone() }
+        return local_attrs(parent) != INVALID_FILE_ATTRIBUTES && reveal_file(path)
+    }
+    if mode == 0i32 {
+        return open_passive_file(path)
+    }
+    false
+}
+
+/// `search_running`: query-only SCM check for the WSearch service.
+pub fn search_service_running() -> bool needs { MediaTrayAdvapi } {
+    let scm = MediaTrayAdvapi.open_sc_manager_w(0u64, 0u64, MT_SC_MANAGER_CONNECT)
+    if scm == 0u64 {
+        return false
+    }
+    let name_w = to_utf16("WSearch")
+    let service = MediaTrayAdvapi.open_service_w(scm, name_w, MT_SERVICE_QUERY_STATUS)
+    let _ = MediaTrayAdvapi.close_service_handle(scm)
+    if service == 0u64 {
+        return false
+    }
+    let status = MServiceStatus {}
+    let up = MediaTrayAdvapi.query_service_status(service, mut status) != 0i32
+        && status.current_state == MT_SERVICE_RUNNING
+    let _ = MediaTrayAdvapi.close_service_handle(service)
+    up
+}
+
+/// Returns the SystemIndex restriction only when WSearch is already running.
+pub fn search_query_restrictions() -> Option<str> needs {
+    MediaTrayAdvapi, Shell32, Ole32, Kernel32, std.Unsafe
+} {
+    if !search_service_running() {
+        return .None
+    }
+    let restrictions = scope_clause()
+    if restrictions.is_empty() {
+        .None
+    } else {
+        .Some(restrictions)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System tray chrome classification and metadata.
+// ---------------------------------------------------------------------------
+
+pub struct TrayMetadata {
+    pub path: str
+    pub tip: str
+    pub promoted: bool
+}
+
+priv fn mt_eq_ci(a: str, b: str) -> bool {
+    mt_fold_ci(a) == mt_fold_ci(b)
+}
+
+priv fn mt_tray_matches(aid: str, cls: str, key: str) -> bool {
+    mt_eq_ci(aid, key) || mt_eq_ci(cls, key)
+}
+
+priv fn mt_tray_named(name: str, text: str) -> bool {
+    let start: u64 = 0u64
+    let n = name.len()
+    loop () {
+        if start >= n {
+            break
+        }
+        let b = name.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1u64
+            continue
+        }
+        break
+    }
+    let label_low = mt_fold_ci(name[start..n])
+    let text_low = mt_fold_ci(text)
+    if !label_low.starts_with(text_low) {
+        return false
+    }
+    let after = text_low.len()
+    if after >= label_low.len() {
+        return true
+    }
+    let b = label_low.byte(after)
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ':' || b == '('
+}
+
+/// `tb_chrome`: 1 overflow chevron, 2 input provider, 3 other shell chrome.
+pub fn tray_chrome_kind(aid: str, cls: str, name: str) -> i32 {
+    if mt_tray_matches(aid, cls, "SystemTray.ChevronIconView")
+        || mt_tray_matches(aid, cls, "SystemTray.ChevronButton")
+        || mt_tray_matches(aid, cls, "NotificationChevron")
+        || mt_tray_matches(aid, cls, "Notification Chevron")
+        || mt_tray_named(name, "Show hidden icons")
+        || mt_tray_named(name, "Notification Chevron")
+        || mt_tray_named(name, "Zobrazit skryté ikony")
+    {
+        return 1i32
+    }
+    if mt_tray_matches(aid, cls, "LanguageButton")
+        || mt_tray_matches(aid, cls, "InputIndicator")
+        || mt_tray_matches(aid, cls, "SystemTray.InputIndicator")
+        || mt_tray_matches(aid, cls, "SystemTray.LanguageTextBlock")
+        || mt_tray_matches(aid, cls, "TrayInputIndicator")
+        || mt_tray_named(name, "Input Switcher")
+        || mt_tray_named(name, "Indikátor vstupu")
+        || mt_tray_named(name, "Přepínač vstupu")
+        || mt_tray_named(name, "Indikátor zadávání")
+        || mt_tray_named(name, "Input Indicator")
+    {
+        return 2i32
+    }
+    for id in [
+        "SystemTray.OmniButton",
+        "SystemTray.ControlCenterButton",
+        "SystemTray.QuickSettingsButton",
+        "SystemTray.NotificationCenterButton",
+        "SystemTray.ClockButton",
+        "SystemTray.ShowDesktopButton",
+        "SystemTray.TouchKeyboardButton",
+        "SystemTray.PenWorkspaceButton",
+    ] {
+        if mt_tray_matches(aid, cls, id) {
+            return 3i32
+        }
+    }
+    for label in [
+        "Touch keyboard",
+        "Dotyková klávesnice",
+        "Windows Ink",
+        "Pen menu",
+        "Nabídka pera",
+        "Virtual touchpad",
+        "Virtuální touchpad",
+        "Quick settings",
+        "Notification Center",
+        "Show desktop",
+        "Rychlá nastavení",
+        "Centrum oznámení",
+        "Zobrazit plochu",
+    ] {
+        if mt_tray_named(name, label) {
+            return 3i32
+        }
+    }
+    0i32
+}
+
+/// `tb_tray_kind`: partial labels are accepted only on the main tray and only
+/// when no real application with that label is known.
+pub fn tray_kind(aid: str, cls: str, name: str, main: bool, has_exe: bool) -> i32 {
+    let kind = tray_chrome_kind(aid, cls, name)
+    if kind != 0i32 || !main || aid != "SystemTrayIcon" {
+        return kind
+    }
+    if name.len() == 3u64 {
+        let upper = true
+        for i in 0..3u64 {
+            let b = name.byte(i)
+            if b < 'A' || b > 'Z' {
+                upper = false
+                break
+            }
+        }
+        if upper {
+            return if has_exe { 0i32 } else { 2i32 }
+        }
+    }
+    let low = mt_fold_ci(name)
+    for word in ["zadávání", "indicator", "input", "přepínač vstupu"] {
+        if low.contains(word) {
+            return if has_exe { 0i32 } else { 2i32 }
+        }
+    }
+    0i32
+}
+
+/// Compare the foreground thread's keyboard-layout language code to `name`.
+pub fn tray_active_language(name: str) -> bool needs { User32Win, SystemControlsApi } {
+    let fg = User32Win.get_foreground_window()
+    let pid: u32 = 0u32
+    let tid = User32Win.get_window_thread_process_id(fg, mut pid)
+    let layout = SystemControlsApi.get_keyboard_layout(tid)
+    let lcid = (layout & 0xFFFFu64).to_u32()
+    for lctype in [3u32, 0x59u32, 0x67u32] {
+        let buf = Vec.filled(16u64, 0u16)
+        if SystemControlsApi.get_locale_info_w(lcid, lctype, mut buf, 16i32) != 0i32 {
+            let code = from_utf16(buf)
+            if name == std.text.upper(code) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Read Explorer's NotifyIconSettings registry metadata (query only).
+pub fn read_tray_metadata() -> Vec<TrayMetadata> needs {
+    Advapi32, MediaTrayAdvapi, Shell32, Ole32, Kernel32, std.Unsafe
+} {
+    let out: Vec<TrayMetadata> = []
+    let subkey = to_utf16("Control Panel\\NotifyIconSettings")
+    let root: u64 = 0u64
+    if Advapi32.reg_open_key_ex_w(HKEY_CURRENT_USER, subkey, 0u32, MT_KEY_ENUMERATE_SUB_KEYS, mut root) != ERROR_SUCCESS {
+        return out
+    }
+    defer { let _ = Advapi32.reg_close_key(root) }
+    let exe_name_w = to_utf16("ExecutablePath")
+    let tip_name_w = to_utf16("InitialTooltip")
+    let promoted_name_w = to_utf16("IsPromoted")
+    let path_flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ
+    let str_flags = RRF_RT_REG_SZ
+    for i in 0..4096u64 {
+        let key_buf = Vec.filled(256u64, 0u16)
+        let key_len: u32 = 256u32
+        let rc = Advapi32.reg_enum_key_ex_w(root, i.to_u32(), mut key_buf, mut key_len, 0u64, 0u64, 0u64, 0u64)
+        if rc != ERROR_SUCCESS {
+            break
+        }
+        let key = from_utf16(key_buf[0..key_len.to_u64()])
+        let sub_w = to_utf16(key)
+        let path_buf = Vec.filled(2048u64, 0u16)
+        let path_bytes: u32 = 4096u32
+        if MediaTrayAdvapi.reg_get_value_wstr(
+            root,
+            sub_w,
+            exe_name_w,
+            path_flags,
+            0u64,
+            mut path_buf,
+            mut path_bytes,
+        ) != ERROR_SUCCESS {
+            continue
+        }
+        let path = from_utf16(path_buf)
+        let tip_buf = Vec.filled(1024u64, 0u16)
+        let tip_bytes: u32 = 2048u32
+        let tip = if MediaTrayAdvapi.reg_get_value_wstr(
+            root,
+            sub_w,
+            tip_name_w,
+            str_flags,
+            0u64,
+            mut tip_buf,
+            mut tip_bytes,
+        ) == ERROR_SUCCESS {
+            from_utf16(tip_buf)
+        } else {
+            ""
+        }
+        let promoted_val: u32 = 0u32
+        let promoted_bytes: u32 = 4u32
+        let promoted = if MediaTrayAdvapi.reg_get_value_dword(
+            root,
+            sub_w,
+            promoted_name_w,
+            RRF_RT_REG_DWORD,
+            0u64,
+            mut promoted_val,
+            mut promoted_bytes,
+        ) == ERROR_SUCCESS {
+            promoted_val == 1u32
+        } else {
+            false
+        }
+        if path.len() >= 39u64 && path.byte(0) == '{' && path.byte(37) == '}' && path.byte(38) == '\\' {
+            let guid_buf = to_utf16(path[0..38])
+            let folder = Guid {
+                data1: 0u32,
+                data2: 0u16,
+                data3: 0u16,
+                data4: [0u8; 8],
+            }
+            if MediaTrayAdvapi.clsid_from_string(guid_buf, mut folder) >= 0i32 {
+                let base_ptr: u64 = 0u64
+                if Shell32.sh_get_known_folder_path(folder, KF_FLAG_DONT_VERIFY, 0u64, mut base_ptr) >= 0i32
+                    && base_ptr != 0u64
+                {
+                    let base = read_pwstr(base_ptr)
+                    Ole32.co_task_mem_free(base_ptr)
+                    if base.len() < 2048u64 {
+                        let tail = path[39..].clone()
+                        out.push(TrayMetadata {
+                            path: "$base\\$tail",
+                            tip,
+                            promoted,
+                        })
+                    }
+                }
+            }
+        } else {
+            out.push(TrayMetadata { path, tip, promoted })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Media pure classifiers and Win32 browser window helpers.
+// ---------------------------------------------------------------------------
+
+/// C++ `Reading` layout for GlobalSystemMediaTransportControls snapshots.
+@repr(C) @derive(Copy)
+pub struct MediaReading {
+    pub status: i32 = 0i32
+    pub flags: i32 = 0i32
+    pub source: i32 = 0i32
+    pub start: i64 = 0i64
+    pub position: i64 = 0i64
+    pub end: i64 = 0i64
+    pub art: i32 = 0i32
+    pub title: [u16; 256] = [0u16; 256]
+    pub artist: [u16; 256] = [0u16; 256]
+    pub album: [u16; 256] = [0u16; 256]
+    pub app_id: [u16; 256] = [0u16; 256]
+}
+
+pub struct RememberedMediaTab {
+    pub hwnd: u64
+    pub pid: u32
+    pub runtime_id: Vec<i32>
+}
+
+pub struct BrowserWindow {
+    pub hwnd: u64
+    pub pid: u32
+    pub title_low: str
+    pub is_foreground: bool
+}
+
+/// C++ `lower_str`: normalize smart quotes and lowercase.
+pub fn media_lower(s: str) -> str {
+    let n1 = s.replace("‘", "'")
+    let n2 = n1.replace("’", "'")
+    let n3 = n2.replace("“", "\"")
+    let n4 = n3.replace("”", "\"")
+    mt_fold_ci(n4)
+}
+
+/// C++ `trim_ws`: ASCII whitespace plus U+2060, U+FEFF, U+200B at the edges.
+pub fn media_trim_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    loop () {
+        if start >= end {
+            break
+        }
+        let b = s.byte(start)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Bu8 || b == 0x0Cu8 || b == 0x0Du8 {
+            start += 1u64
+            continue
+        }
+        if start + 3u64 <= end {
+            let b1 = s.byte(start + 1u64)
+            let b2 = s.byte(start + 2u64)
+            let special = (b == 0xE2u8 && b1 == 0x81u8 && b2 == 0xA0u8)
+                || (b == 0xEFu8 && b1 == 0xBBu8 && b2 == 0xBFu8)
+                || (b == 0xE2u8 && b1 == 0x80u8 && b2 == 0x8Bu8)
+            if special {
+                start += 3u64
+                continue
+            }
+        }
+        break
+    }
+    loop () {
+        if end <= start {
+            break
+        }
+        let b = s.byte(end - 1u64)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Bu8 || b == 0x0Cu8 || b == 0x0Du8 {
+            end -= 1u64
+            continue
+        }
+        if end >= start + 3u64 {
+            let b1 = s.byte(end - 2u64)
+            let b2 = s.byte(end - 3u64)
+            let special = (b2 == 0xE2u8 && b1 == 0x81u8 && b == 0xA0u8)
+                || (b2 == 0xEFu8 && b1 == 0xBBu8 && b == 0xBFu8)
+                || (b2 == 0xE2u8 && b1 == 0x80u8 && b == 0x8Bu8)
+            if special {
+                end -= 3u64
+                continue
+            }
+        }
+        break
+    }
+    s[start..end].clone()
+}
+
+pub fn media_clean_tab_title(low: str) -> str {
+    let wj = std.text.from_utf8_slice([0xE2u8, 0x81u8, 0xA0u8]) ?? ""
+    let joiner_pattern = "–$wj"
+    let cut = low.len()
+    let p1 = low.find(" –") catch { NotFound => low.len() }
+    if p1 < cut {
+        cut = p1
+    }
+    let p2 = low.find(joiner_pattern) catch { NotFound => low.len() }
+    if p2 < cut {
+        cut = p2
+    }
+    media_trim_ws(low[0..cut])
+}
+
+pub fn strip_notification_count(s: str) -> str {
+    let n = s.len()
+    if n >= 4u64 && s.byte(0) == 0x28u8 {
+        let i = 1u64
+        loop () {
+            if i >= n {
+                break
+            }
+            let b = s.byte(i)
+            if b >= 0x30u8 && b <= 0x39u8 {
+                i += 1u64
+                continue
+            }
+            break
+        }
+        if i > 1u64 && i < n && s.byte(i) == 0x29u8 {
+            return media_trim_ws(s[i + 1u64..n])
+        }
+    }
+    s.clone()
+}
+
+pub fn media_is_youtube_boundary(s: str, after: u64) -> bool {
+    if after >= s.len() {
+        return true
+    }
+    let b = s.byte(after)
+    if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x2Du8 || b == 0x7Cu8 {
+        return true
+    }
+    if after + 3u64 <= s.len() {
+        let b1 = s.byte(after + 1u64)
+        let b2 = s.byte(after + 2u64)
+        if (b == 0xE2u8 && b1 == 0x80u8 && b2 == 0x93u8)
+            || (b == 0xE2u8 && b1 == 0x80u8 && b2 == 0x8Bu8)
+            || (b == 0xE2u8 && b1 == 0x81u8 && b2 == 0xA0u8)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn media_is_ytm_title(low: str) -> bool {
+    std.text.lower(low).contains("youtube music")
+}
+
+pub fn media_is_plain_youtube_title(low: str) -> bool {
+    if media_is_ytm_title(low) {
+        return false
+    }
+    let clean = strip_notification_count(media_clean_tab_title(low))
+    if clean == "youtube" {
+        return true
+    }
+    for prefix in ["youtube - ", "youtube | ", "youtube – ", "youtube and ", "youtube a "] {
+        if clean.starts_with(prefix) {
+            return true
+        }
+    }
+    for marker in [" - youtube", " | youtube", "| youtube"] {
+        let from: u64 = 0u64
+        loop () {
+            let pos = low.find_from(marker, from) catch { NotFound => break }
+            if media_is_youtube_boundary(low, pos + marker.len()) {
+                return true
+            }
+            from = pos + marker.len()
+            continue()
+        }
+    }
+    false
+}
+
+pub fn media_is_other_music_site_title(low: str) -> bool {
+    let l = std.text.lower(low)
+    for site in [
+        "spotify",
+        "soundcloud",
+        "apple music",
+        "bandcamp",
+        "tidal",
+        "deezer",
+        "plex",
+        "pandora",
+        "twitch",
+        "vimeo",
+        "netflix",
+        "prime video",
+        "disney+",
+    ] {
+        if l.contains(site) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn media_is_spotify_aumid(low: str) -> bool {
+    let l = std.text.lower(low)
+    l == "spotifyab.spotifymusic_zpdnekdrzrea0!spotify"
+        || l.starts_with("spotifyab.spotifymusic_")
+        || l == "spotify.exe"
+        || l.ends_with("\\spotify.exe")
+}
+
+pub fn media_is_ytm_app_aumid(low: str) -> bool {
+    let l = std.text.lower(low)
+    l.contains("_crx_cinhimbnkkaeohfgghhklpknlkffjgod")
+        || l.contains("youtube-music")
+        || l.contains("youtubemusic")
+        || l.contains("ytmdesktop")
+        || l.contains("youtube music")
+        || l.contains("pear-desktop")
+}
+
+pub fn media_is_youtube_app_aumid(low: str) -> bool {
+    std.text.lower(low).contains("_crx_agimnkijcaahngcdmfeangaknmldooml")
+}
+
+pub fn media_is_browser_aumid(low: str) -> bool {
+    let l = std.text.lower(low)
+    l == "msedge"
+        || l.starts_with("msedge.")
+        || l == "microsoftedge"
+        || l.starts_with("microsoftedge.")
+        || l.starts_with("microsoft.microsoftedge")
+        || l == "chrome"
+        || l.starts_with("chrome.")
+        || l.starts_with("brave")
+        || l.starts_with("firefox")
+        || l.starts_with("opera")
+        || l.starts_with("vivaldi")
+        || l.starts_with("arc")
+}
+
+pub fn media_browser_exe_for_aumid(low: str) -> Option<str> {
+    let l = std.text.lower(low)
+    if l == "msedge"
+        || l.starts_with("msedge.")
+        || l == "microsoftedge"
+        || l.starts_with("microsoftedge.")
+        || l.starts_with("microsoft.microsoftedge")
+    {
+        return .Some("msedge.exe")
+    }
+    if l == "chrome" || l.starts_with("chrome.") {
+        return .Some("chrome.exe")
+    }
+    if l.starts_with("brave") {
+        return .Some("brave.exe")
+    }
+    if l.starts_with("firefox") {
+        return .Some("firefox.exe")
+    }
+    if l.starts_with("opera") {
+        return .Some("opera.exe")
+    }
+    if l.starts_with("vivaldi") {
+        return .Some("vivaldi.exe")
+    }
+    if l.starts_with("arc") {
+        return .Some("arc.exe")
+    }
+    .None
+}
+
+pub fn media_key(name: str) -> str {
+    let l = media_lower(name)
+    let last: i64 = -1i64
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        if b == '\\' || b == '/' {
+            last = i.to_i64()
+        }
+    }
+    let start = if last < 0i64 { 0u64 } else { (last + 1i64).to_u64() }
+    let trimmed = l[start..l.len()].clone()
+    let base = if trimmed.ends_with(".exe") {
+        trimmed[0..trimmed.len() - 4u64].clone()
+    } else {
+        trimmed
+    }
+    if base.starts_with("spotifyab.spotifymusic_") {
+        return "spotify"
+    }
+    if base.contains("_crx_cinhimbnkkaeohfgghhklpknlkffjgod")
+        || base.contains("youtube-music")
+        || base.contains("youtubemusic")
+        || base.contains("ytmdesktop")
+        || base.contains("youtube music")
+    {
+        return "youtube-music"
+    }
+    if base.starts_with("appleinc.applemusic_") {
+        return "applemusic"
+    }
+    if base.starts_with("microsoft.zunemusic_") {
+        return "microsoft.media.player"
+    }
+    if base == "microsoftedge" || base.starts_with("microsoftedge.") || base.starts_with("msedge.") {
+        return "msedge"
+    }
+    if base.starts_with("chrome.") {
+        return "chrome"
+    }
+    base
+}
+
+pub fn media_affinity(source: str, id: str, key: str) -> i32 {
+    if !id.is_empty() && std.text.eq_ignore_ascii_case(source, id) {
+        return 4i32
+    }
+    if !key.is_empty() && media_key(source) == key {
+        return 2i32
+    }
+    0i32
+}
+
+pub fn media_is_close_button(cls: str, aid: str, name: str) -> bool {
+    let cl = std.text.lower(cls)
+    let ai = std.text.lower(aid)
+    let nm = media_trim_ws(std.text.lower(name))
+    if cl.contains("close") || ai.contains("close") {
+        return true
+    }
+    for prefix in [
+        "close",
+        "zavřít",
+        "schließen",
+        "fermer",
+        "cerrar",
+        "chiudi",
+        "fechar",
+        "sluiten",
+        "zamknij",
+        "закрыть",
+        "閉じる",
+        "关闭",
+        "닫기",
+    ] {
+        if nm.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn media_tab_has_audio_text(low: str) -> bool {
+    let l = std.text.lower(low)
+    for hint in [
+        "audio playing",
+        "playing audio",
+        "přehrává se zvuk",
+        "reproduciendo audio",
+        "lecture audio",
+        "wird wiedergegeben",
+        "riproduzione audio",
+    ] {
+        if l.contains(hint) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn media_score_browser_tab(
+    name_low: str,
+    has_audio: bool,
+    source: i32,
+    playing: bool,
+    title_low: str,
+    artist_low: str,
+    album_low: str,
+) -> i32 {
+    let score = 0i32
+    let nm = std.text.lower(name_low)
+    let title = std.text.lower(title_low)
+    let artist = std.text.lower(artist_low)
+    let album = std.text.lower(album_low)
+    let clean = media_clean_tab_title(nm)
+    if source == 2i32 {
+        if media_is_ytm_title(nm) {
+            score += 140i32
+        } else if media_is_plain_youtube_title(nm) {
+            score -= 80i32
+        }
+    } else if source == 3i32 {
+        if media_is_plain_youtube_title(nm) {
+            score += 140i32
+        } else if media_is_ytm_title(nm) {
+            score -= 80i32
+        }
+    } else if source == 1i32 {
+        if nm.contains("spotify") {
+            score += 140i32
+        }
+    }
+    if !title.is_empty() {
+        if clean == title
+            || nm.starts_with("$title | ")
+            || nm.starts_with("$title - ")
+            || nm.starts_with("$title • ")
+            || nm.starts_with("$title · ")
+        {
+            score += 130i32
+        } else if title.len() >= 3u64 && nm.contains(title) {
+            score += 110i32
+        }
+    }
+    if artist.len() >= 3u64 && nm.contains(artist) {
+        score += 55i32
+    }
+    if album.len() >= 3u64 {
+        if clean == album {
+            score += 100i32
+        } else if album.len() >= 5u64 && nm.contains(album) {
+            score += 60i32
+        }
+    }
+    if has_audio {
+        score += if playing { 90i32 } else { 30i32 }
+    }
+    score
+}
+
+/// Fallback half of `classify_browser_media` when no UIA tab items are available.
+pub fn media_classify_fallback(
+    title_low: str,
+    has_album: bool,
+    prev_source: i32,
+    window_titles: [str],
+    foreground_title: str,
+) -> i32 {
+    let title = std.text.lower(title_low)
+    if title.len() >= 3u64 {
+        for w in window_titles {
+            let wl = std.text.lower(w)
+            if wl.contains(title) {
+                if media_is_ytm_title(wl) {
+                    return 2i32
+                }
+                if media_is_plain_youtube_title(wl) {
+                    return 3i32
+                }
+            }
+        }
+    }
+    if !foreground_title.is_empty() {
+        let fg = std.text.lower(foreground_title)
+        if media_is_ytm_title(fg) {
+            return 2i32
+        }
+        if media_is_plain_youtube_title(fg) {
+            return 3i32
+        }
+    }
+    if prev_source == 2i32 || prev_source == 3i32 {
+        return prev_source
+    }
+    let any_ytm = false
+    let any_yt = false
+    for w in window_titles {
+        let wl = std.text.lower(w)
+        if media_is_ytm_title(wl) {
+            any_ytm = true
+        } else if media_is_plain_youtube_title(wl) {
+            any_yt = true
+        }
+    }
+    if any_ytm && !any_yt {
+        return 2i32
+    }
+    if any_yt && !any_ytm {
+        return 3i32
+    }
+    if has_album {
+        return 2i32
+    }
+    4i32
+}
+
+/// Enumerate visible top-level windows owned by `target_exe` with lowercase titles.
+pub fn media_collect_browser_windows(target_exe: str) -> Vec<BrowserWindow> needs {
+    User32Win, Kernel32, Kernel32Sys
+} {
+    let out: Vec<BrowserWindow> = []
+    if target_exe.is_empty() {
+        return out
+    }
+    let fg = User32Win.get_foreground_window()
+    let first = User32Win.get_top_window(0u64)
+    let path_buf = Vec.filled(1024u64, 0u16)
+    let title_buf = Vec.filled(512u64, 0u16)
+    let h = first
+    let steps = 0u64
+    loop () {
+        if h == 0u64 || steps >= 4096u64 {
+            break
+        }
+        let next = User32Win.get_window(h, GW_HWNDNEXT)
+        if User32Win.is_window_visible(h) != 0i32 {
+            let pid: u32 = 0u32
+            if User32Win.get_window_thread_process_id(h, mut pid) != 0u32 && pid != 0u32 {
+                let proc = Kernel32Sys.open_process(0x1000u32, 0i32, pid)
+                if proc != 0u64 {
+                    let cap: u32 = 1024u32
+                    let ok = Kernel32Sys.query_full_process_image_name_w(proc, 0u32, mut path_buf, mut cap)
+                    let _ = Kernel32.close_handle(proc)
+                    if ok != 0i32 {
+                        let path = from_utf16(path_buf)
+                        let base = mt_last_path_component(path)
+                        if std.text.eq_ignore_ascii_case(base, target_exe) {
+                            let len = User32Win.get_window_text_w(h, mut title_buf, 512i32)
+                            let title_low = if len > 0i32 {
+                                media_lower(from_utf16(title_buf[0..len.to_u64()]))
+                            } else {
+                                ""
+                            }
+                            out.push(BrowserWindow {
+                                hwnd: h,
+                                pid,
+                                title_low,
+                                is_foreground: h == fg,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        h = next
+        steps += 1u64
+        continue()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Notifications: Win32 data structures, event/dir watcher bindings, text builder.
+// ---------------------------------------------------------------------------
+
+pub struct NotificationItem {
+    pub item_id: u32
+    pub epoch: i64
+    pub app: str
+    pub aumid: str
+    pub title: str
+    pub body: str
+}
+
+pub struct NotificationChange {
+    pub added: bool
+    pub item_id: u32
+}
+
+pub struct NotificationWatch {
+    pub signal: u64 = 0u64
+    pub dir_watch: u64 = INVALID_HANDLE_VALUE
+    pub subscribed: bool = false
+    pub pending: Vec<NotificationChange> = []
+    pub full_sync: bool = false
+}
+
+priv fn mt_truncate_chars(s: str, max_chars: u64) -> str {
+    if std.text.char_count(s) <= max_chars {
+        return s.clone()
+    }
+    let builder = std.text.Builder.new()
+    let count: u64 = 0u64
+    for ch in s.chars() {
+        if count >= max_chars {
+            break
+        }
+        builder.push_char(ch)
+        count += 1u64
+    }
+    std.text.Builder.finish(move builder)
+}
+
+/// `emit_one` text assembly: first line becomes the title (160 chars max),
+/// remaining lines join into the body (500 chars max, space separated).
+pub fn build_notification_texts(lines: [str]) -> (str, str) {
+    let title = ""
+    let body = ""
+    for line in lines {
+        if title.is_empty() {
+            title = mt_truncate_chars(line, 160u64)
+        } else {
+            let body_chars = std.text.char_count(body)
+            if body_chars < 500u64 {
+                if !body.is_empty() {
+                    body.push(" ")
+                }
+                let remaining = 500u64 - body_chars - (if body.is_empty() { 0u64 } else { 1u64 })
+                let part = mt_truncate_chars(line, remaining)
+                body.push(part)
+            }
+        }
+    }
+    (title, body)
+}
+
+pub fn notification_event_create() -> u64 needs { Kernel32 } {
+    Kernel32.create_event_w(0u64, 0i32, 0i32, 0u64)
+}
+
+pub fn notification_event_set(h: u64) needs { Kernel32 } {
+    if h != 0u64 {
+        let _ = Kernel32.set_event(h)
+    }
+}
+
+pub fn notification_event_wait(h: u64, timeout_ms: u32) -> bool needs { Kernel32 } {
+    h != 0u64 && Kernel32.wait_for_single_object(h, timeout_ms) == WAIT_OBJECT_0
+}
+
+pub fn notification_event_close(h: u64) needs { Kernel32 } {
+    if h != 0u64 {
+        let _ = Kernel32.close_handle(h)
+    }
+}
+
+/// Open the passive `%LOCALAPPDATA%\Microsoft\Windows\Notifications` dir watcher.
+pub fn notification_watch_open(signal: u64) -> NotificationWatch needs { Kernel32, MediaTrayApi } {
+    let watch = NotificationWatch { signal }
+    let env_name = to_utf16("LOCALAPPDATA")
+    let local = Vec.filled(260u64, 0u16)
+    let n = MediaTrayApi.get_environment_variable_w(env_name, mut local, 260u32)
+    if n > 0u32 && n < 260u32 {
+        let local_str = from_utf16(local[0..n.to_u64()])
+        let dir = "$local_str\\Microsoft\\Windows\\Notifications"
+        let dir_w = to_utf16(dir)
+        let filter = FILE_NOTIFY_CHANGE_LAST_WRITE | MT_FILE_NOTIFY_CHANGE_SIZE
+        let h = Kernel32.find_first_change_notification_w(dir_w, 0i32, filter)
+        if h != INVALID_HANDLE_VALUE && h != 0u64 {
+            watch.dir_watch = h
+        }
+    }
+    watch
+}
+
+/// Wait for notification signal (1), a directory change (2), or timeout (0).
+pub fn notification_watch_wait(mut watch: NotificationWatch, timeout_ms: u32) -> i32 needs { Kernel32 } {
+    if watch.signal == 0u64 {
+        return 0i32
+    }
+    let valid_dir = watch.dir_watch != INVALID_HANDLE_VALUE && watch.dir_watch != 0u64
+    let handles = if valid_dir {
+        [watch.signal, watch.dir_watch]
+    } else {
+        [watch.signal, 0u64]
+    }
+    let count: u32 = if valid_dir { 2u32 } else { 1u32 }
+    let result = Kernel32.wait_for_multiple_objects(count, handles, 0i32, timeout_ms)
+    if result == WAIT_OBJECT_0 {
+        return 1i32
+    }
+    if count == 2u32 && result == WAIT_OBJECT_0 + 1u32 {
+        if Kernel32.find_next_change_notification(watch.dir_watch) == 0i32 {
+            let _ = Kernel32.find_close_change_notification(watch.dir_watch)
+            watch.dir_watch = INVALID_HANDLE_VALUE
+        }
+        return 2i32
+    }
+    0i32
+}
+
+pub fn notification_watch_drain_dir(mut watch: NotificationWatch) needs { Kernel32 } {
+    if watch.dir_watch == INVALID_HANDLE_VALUE || watch.dir_watch == 0u64 {
+        return
+    }
+    for _i in 0..64u64 {
+        if Kernel32.wait_for_single_object(watch.dir_watch, 0u32) != WAIT_OBJECT_0 {
+            break
+        }
+        if Kernel32.find_next_change_notification(watch.dir_watch) == 0i32 {
+            let _ = Kernel32.find_close_change_notification(watch.dir_watch)
+            watch.dir_watch = INVALID_HANDLE_VALUE
+            break
+        }
+    }
+}
+
+pub fn notification_watch_close(mut watch: NotificationWatch) needs { Kernel32 } {
+    if watch.dir_watch != INVALID_HANDLE_VALUE && watch.dir_watch != 0u64 {
+        let _ = Kernel32.find_close_change_notification(watch.dir_watch)
+    }
+    watch.dir_watch = INVALID_HANDLE_VALUE
+}
+
+// ---------------------------------------------------------------------------
+// Tests: pure parsers/classifiers plus read-only live probes.
+// ---------------------------------------------------------------------------
+
+test "dest list parser sorts pinned entries and rejects malformed input" {
+    let bytes = Vec.filled(32u64 + 130u64 + 4u64, 0u8)
+    bytes[0u64] = 3u8
+    bytes[4u64] = 1u8
+    let total = bytes.len()
+    let entry = 32u64
+    bytes[entry + 88u64] = 0x1Au8
+    bytes[entry] = 0x1Au8
+    let parsed = parse_dest_list(bytes)
+    assert parsed.is_some()
+    let .Some(list) = parsed else { return }
+    assert list.len() == 1u64
+    assert list[0].id == 0x1Au32
+    assert parse_dest_list(b"abc").is_none()
+    assert jump_parse_count(bytes, true) == 1i32
+    assert jump_parse_count(b"bad", false) == -1i32
+}
+
+test "shell link structural parser accepts minimal header and rejects junk" {
+    let header = Vec.filled(4u64 + 16u64 + 4u64 + 52u64 + 4u64, 0u8)
+    header[0u64] = 76u8
+    header[4u64] = 0x01u8
+    header[5u64] = 0x14u8
+    header[6u64] = 0x02u8
+    header[7u64] = 0x00u8
+    header[12u64] = 0xC0u8
+    header[19u64] = 0x46u8
+    let size = shell_link_size(header)
+    assert size == .Some(80u64)
+    assert shell_link_size(b"not a link").is_none()
+}
+
+test "custom destinations parser handles one task record" {
+    let link = Vec.filled(80u64, 0u8)
+    link[0u64] = 76u8
+    link[4u64] = 0x01u8
+    link[5u64] = 0x14u8
+    link[6u64] = 0x02u8
+    link[7u64] = 0x00u8
+    link[12u64] = 0xC0u8
+    link[19u64] = 0x46u8
+    let data: Vec<u8> = []
+    mt_push_u32_le(mut data, 2u32)
+    mt_push_u32_le(mut data, 1u32)
+    mt_push_u32_le(mut data, 0u32)
+    mt_push_u32_le(mut data, 2u32)
+    mt_push_u32_le(mut data, 1u32)
+    for b in [0x01u8, 0x14u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] {
+        data.push(b)
+    }
+    for b in link {
+        data.push(b)
+    }
+    mt_push_u32_le(mut data, 0xbabffbabu32)
+    let parsed = parse_custom_destinations(data)
+    assert parsed.is_some()
+    let .Some(records) = parsed else { return }
+    assert records.len() == 1u64
+    assert records[0].task
+    assert records[0].category == "Tasks"
+    assert records[0].link.len() == 80u64
+}
+
+priv fn mt_push_u32_le(mut data: Vec<u8>, v: u32) {
+    data.push((v & 0xFFu32).to_u8())
+    data.push(((v >> 8u32) & 0xFFu32).to_u8())
+    data.push(((v >> 16u32) & 0xFFu32).to_u8())
+    data.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+test "fold7 model name and hex naming" {
+    assert fold7_model_name("Galaxy Z Fold7")
+    assert fold7_model_name("SM-F966N")
+    assert fold7_model_name("my fold 7")
+    assert !fold7_model_name("Galaxy S24")
+    assert mt_hex_u64(0x1Au64, false) == "1a"
+    assert mt_hex_u64(0x1Au64, true) == "000000000000001a"
+    assert mt_hex_u64(0u64, false) == "0"
+}
+
+test "index extension, scope clause and media/tray classifiers" {
+    assert file_extension(r"C:\Users\me\notes.TXT") == ".TXT"
+    assert file_extension("noext") == ""
+    let scope = build_scope_clause(["C:\\Users\\me\\Docs", "C:\\Users\\me\\O'Neil", "C:\\Users\\me\\Docs"])
+    assert scope == " AND (SCOPE='file:C:/Users/me/Docs/' OR SCOPE='file:C:/Users/me/O''Neil/')"
+    let empty_paths: Vec<str> = []
+    assert build_scope_clause(empty_paths) == ""
+    assert media_is_spotify_aumid("spotifyab.spotifymusic_zpdnekdrzrea0!spotify")
+    assert !media_is_spotify_aumid("chrome")
+    assert media_is_browser_aumid("msedge.exe")
+    assert media_browser_exe_for_aumid("chrome.app").is_some()
+    assert media_key(r"C:\Program Files\Spotify\Spotify.exe") == "spotify"
+    assert media_key("youtube-music-desktop") == "youtube-music"
+    assert media_clean_tab_title(media_lower("My Song – YouTube")) == "my song"
+    assert media_is_plain_youtube_title("youtube - video")
+    assert !media_is_plain_youtube_title("youtube music - song")
+    assert strip_notification_count("(12) Hello") == "Hello"
+    assert media_score_browser_tab("My Song - YouTube", true, 1i32, true, "my song", "", "") > 200i32
+    assert media_is_close_button("Button", "CloseButton", "Close")
+    assert media_affinity("Spotify.exe", "spotify.exe", "spotify") == 4i32
+    assert media_affinity("spotify.exe", "other", "spotify") == 2i32
+    assert tray_chrome_kind("SystemTray.ChevronIconView", "", "") == 1i32
+    assert tray_chrome_kind("", "", "  Zobrazit skryté ikony\r\n") == 1i32
+    assert tray_chrome_kind("", "", "Indikátor zadávání") == 2i32
+    assert tray_kind("SystemTrayIcon", "", "CES", true, false) == 2i32
+    assert tray_kind("SystemTrayIcon", "", "CES", false, false) == 0i32
+    assert tray_kind("SystemTrayIcon", "", "Jazyk ZADÁVÁNÍ", true, false) == 2i32
+    assert tray_kind("SystemTrayIcon", "", "Audio Input Monitor", true, true) == 0i32
+    let (t, b) = build_notification_texts(["Title", "line one", "line two"])
+    assert t == "Title" && b == "line one line two"
+}
+
+test "live read-only jump/fold/tray/index probes" {
+    provide { std.Unsafe } {
+        provide {
+            Shell32, Ole32, ComCall, MediaTrayApi, MediaTrayComCall, MediaTrayAdvapi,
+            MediaTrayBt, Kernel32, Kernel32Sys, Advapi32, User32Win
+        } {
+            let _ = search_service_running()
+            let _ = fold_bluetooth_state()
+            let _ = read_tray_metadata()
+            let _ = media_collect_browser_windows("explorer.exe")
+            let _ = jump_list("", "")
+            let w = notification_watch_open(0u64)
+            assert w.signal == 0u64
+            notification_watch_close(mut w)
+            let _ = scope_clause()
+        }
+    }
+}

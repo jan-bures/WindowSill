@@ -1,0 +1,512 @@
+namespace core
+
+// Logical coordinates are always canonical on disk. A grid is a disposable view.
+// Direct 1:1 Blood port of `src/board.rs`.
+
+pub const UNIT: f32 = 52.0
+pub const GAP: f32 = 6.0
+pub const STEP: f32 = 58.0
+pub const MIN_MEDIUM: u16 = 3u16
+pub const DEFAULT_MEDIUM: u16 = 6u16
+pub const MIN_HEIGHT: f32 = 440.0
+pub const DEFAULT_HEIGHT: f32 = 760.0
+pub const FRAME_MARGIN: f32 = 32.0
+pub const LAUNCHER_PAD: f32 = 52.0
+pub const PHONE_PANEL_W: f32 = 258.0
+pub const PHONE_GAP: f32 = 12.0
+pub const PHONE_DELTA: f32 = 270.0
+
+pub const DEFAULT_FOLDERS: [bool; 9] = [true, false, true, true, false, true, true, false, true]
+
+pub fn span_px(n: u16) -> f32 {
+    STEP * n.to_f32() - GAP
+}
+
+pub fn launcher_client_width(medium_cols: u16) -> f32 {
+    let clamped = std.num.min(medium_cols, 32767u16)
+    span_px(clamped * 2u16) + FRAME_MARGIN + LAUNCHER_PAD
+}
+
+pub fn window_client_width(medium_cols: u16, show_phone: bool) -> f32 {
+    launcher_client_width(medium_cols) + if show_phone { PHONE_DELTA } else { 0.0 }
+}
+
+pub fn nearest_medium(width: f32, phone: bool) -> u16 {
+    let raw = ((width - window_client_width(0u16, phone)) / (2.0 * STEP) + 0.5).to_i32()
+    let clamped = std.num.clamp(raw, MIN_MEDIUM.to_i32(), 32767i32)
+    clamped.to_u16()
+}
+
+pub fn columns(width: f32) -> u16 {
+    let raw = ((width + GAP) / (2.0 * STEP)).to_i32()
+    let clamped = std.num.clamp(raw, 2i32, 32767i32)
+    clamped.to_u16() * 2u16
+}
+
+pub fn inset(width: f32) -> f32 {
+    let v = (width - span_px(columns(width))) / 2.0
+    if v < 0.0 { 0.0 } else { (v + 0.5).to_i32().to_f32() }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TileSize {
+    Small
+    Medium
+    Wide
+    Large
+}
+
+pub fn TileSize.units(s: TileSize) -> (u16, u16) {
+    match s {
+        .Small => (1u16, 1u16)
+        .Medium => (2u16, 2u16)
+        .Wide => (4u16, 2u16)
+        .Large => (4u16, 4u16)
+    }
+}
+
+pub fn TileSize.pixels(s: TileSize) -> (f32, f32) {
+    let (w, h) = s.units()
+    (span_px(w), span_px(h))
+}
+
+pub fn TileSize.name(s: TileSize) -> str {
+    match s {
+        .Small => "Small"
+        .Medium => "Medium"
+        .Wide => "Wide"
+        .Large => "Large"
+    }
+}
+
+pub fn TileSize.parse(s: str) -> Option<TileSize> {
+    match s {
+        "Small" => .Some(.Small)
+        "Medium" => .Some(.Medium)
+        "Wide" => .Some(.Wide)
+        "Large" => .Some(.Large)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AppView {
+    Category
+    Grid
+    List
+}
+
+pub fn AppView.name(v: AppView) -> str {
+    match v {
+        .Category => "Category"
+        .Grid => "Grid"
+        .List => "List"
+    }
+}
+
+pub fn AppView.parse(s: str) -> Option<AppView> {
+    match s {
+        "Category" => .Some(.Category)
+        "Grid" => .Some(.Grid)
+        "List" => .Some(.List)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TileStyle {
+    IconColor
+    Accent
+    Transparent
+    BackgroundImage
+}
+
+pub fn TileStyle.name(v: TileStyle) -> str {
+    match v {
+        .IconColor => "IconColor"
+        .Accent => "Accent"
+        .Transparent => "Transparent"
+        .BackgroundImage => "BackgroundImage"
+    }
+}
+
+pub fn TileStyle.parse(s: str) -> Option<TileStyle> {
+    match s {
+        "IconColor" => .Some(.IconColor)
+        "Accent" => .Some(.Accent)
+        "Transparent" => .Some(.Transparent)
+        "BackgroundImage" => .Some(.BackgroundImage)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TileSurface {
+    Accent
+    Light
+}
+
+pub fn TileSurface.name(v: TileSurface) -> str {
+    match v {
+        .Accent => "Accent"
+        .Light => "Light"
+    }
+}
+
+pub fn TileSurface.parse(s: str) -> Option<TileSurface> {
+    match s {
+        "Accent" => .Some(.Accent)
+        "Light" => .Some(.Light)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FolderColor {
+    Default
+    Slate
+    Blue
+    Teal
+    Green
+    Amber
+    Red
+    Purple
+    Magenta
+    Charcoal
+    Light
+}
+
+pub fn FolderColor.rgb(c: FolderColor) -> Option<u32> {
+    match c {
+        .Default => .None
+        .Slate => .Some(0x475569u32)
+        .Blue => .Some(0x1d63b8u32)
+        .Teal => .Some(0x0f766eu32)
+        .Green => .Some(0x15803du32)
+        .Amber => .Some(0xb45309u32)
+        .Red => .Some(0xb91c1cu32)
+        .Purple => .Some(0x6d28d9u32)
+        .Magenta => .Some(0xbe185du32)
+        .Charcoal => .Some(0x27272au32)
+        .Light => .Some(0xfafcffu32)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BadgeMode {
+    Dot
+    Count
+    Hidden
+}
+
+@derive(Eq, Hash)
+pub enum AdapterBinding {
+    None
+    Spotify(str)
+    YouTubeMusic(str)
+    NowPlaying(str)
+    Photos(str)
+    Weather(str)
+    Mail(str)
+    Calendar(str)
+    ToDo(str)
+}
+
+pub fn AdapterBinding.parts(b: AdapterBinding) -> Option<(str, str)> {
+    match b {
+        .None => .None
+        .Spotify(id) => .Some(("Spotify", id.clone()))
+        .YouTubeMusic(id) => .Some(("YouTubeMusic", id.clone()))
+        .NowPlaying(id) => .Some(("NowPlaying", id.clone()))
+        .Photos(id) => .Some(("Photos", id.clone()))
+        .Weather(id) => .Some(("Weather", id.clone()))
+        .Mail(id) => .Some(("Mail", id.clone()))
+        .Calendar(id) => .Some(("Calendar", id.clone()))
+        .ToDo(id) => .Some(("ToDo", id.clone()))
+    }
+}
+
+@derive(Eq)
+pub struct Placement {
+    pub instance_id: str
+    pub anchor_x: u16 = 0u16
+    pub anchor_y: u16 = 0u16
+    pub order: u64 = 0u64
+    pub size: TileSize = TileSize.Medium
+}
+
+@derive(Eq)
+pub struct AppTile {
+    pub layout: Placement
+    pub key: str
+    pub surface: TileSurface = TileSurface.Accent
+    pub badge_mode: BadgeMode = BadgeMode.Dot
+    pub adapter: AdapterBinding = AdapterBinding.None
+    pub live_disabled: bool = false
+}
+
+@derive(Eq)
+pub struct FolderTile {
+    pub color: FolderColor = FolderColor.Default
+    pub layout: Placement
+    pub label: str = ""
+    pub children: Vec<AppTile> = []
+    pub last_focused_child: Option<str> = .None
+}
+
+@derive(Eq)
+pub enum BoardItem {
+    App(AppTile)
+    Folder(FolderTile)
+}
+
+@derive(Eq)
+pub struct RecoveryEntry {
+    pub item: BoardItem
+    pub parent: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct TileGroup {
+    pub id: str
+    pub label: str = ""
+    pub items: Vec<BoardItem> = []
+}
+
+@derive(Eq)
+pub struct RecentApp {
+    pub key: str
+    pub timestamp: u64
+}
+
+@derive(Eq)
+pub struct BoardState {
+    pub version: u16 = 2u16
+    pub columns: u16 = 12u16
+    pub groups: Vec<TileGroup> = []
+    pub recovery: Vec<RecoveryEntry> = []
+    pub recent: Vec<RecentApp> = []
+    pub dark: bool = false
+    pub show_phone: bool = true
+    pub app_view: AppView = AppView.Grid
+    pub bottom_folders: [bool; 9] = DEFAULT_FOLDERS
+}
+
+pub fn opaque_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_catalog_key(key: str) -> bool {
+    if key.len() != 16u64 { return false }
+    for i in 0..16u64 {
+        let b = key.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+pub fn Placement.overlaps(a: Placement, b: Placement) -> bool {
+    let (w, h) = a.size.units()
+    let (bw, bh) = b.size.units()
+    let ax_end = a.anchor_x.to_u32() + w.to_u32()
+    let bx_end = b.anchor_x.to_u32() + bw.to_u32()
+    let ay_end = a.anchor_y.to_u32() + h.to_u32()
+    let by_end = b.anchor_y.to_u32() + bh.to_u32()
+    a.anchor_x.to_u32() < bx_end
+        && b.anchor_x.to_u32() < ax_end
+        && a.anchor_y.to_u32() < by_end
+        && b.anchor_y.to_u32() < ay_end
+}
+
+pub fn Placement.is_valid(p: Placement, cols: u16) -> bool {
+    let (w, h) = p.size.units()
+    cols >= w
+        && p.anchor_x <= cols - w
+        && p.anchor_y <= std.u16.MAX - h
+        && opaque_id(p.instance_id)
+}
+
+pub fn Placement.fit(mut p: Placement, cols: u16, occupied: [Placement]) -> bool {
+    let (w, h) = p.size.units()
+    if cols < w { return false }
+    if p.anchor_x > cols - w { p.anchor_x = cols - w }
+    let max_y = std.u16.MAX - h
+    loop () {
+        if p.anchor_y > max_y { return false }
+        let hit_end: u32 = 0u32
+        let collided = false
+        for o in occupied {
+            if p.overlaps(o) {
+                hit_end = o.anchor_x.to_u32() + o.size.units().0.to_u32()
+                collided = true
+                break
+            }
+        }
+        if !collided { return true }
+        if hit_end > (cols - w).to_u32() {
+            p.anchor_x = 0u16
+            p.anchor_y += 1u16
+        } else {
+            p.anchor_x = hit_end.to_u16()
+        }
+        continue()
+    }
+}
+
+pub fn AppTile.plain(key: str, index: u64) -> AppTile {
+    AppTile {
+        layout: Placement {
+            instance_id: "a-$key",
+            anchor_x: ((index % 6u64) * 2u64).to_u16(),
+            anchor_y: ((index / 6u64) * 2u64).to_u16(),
+            order: index,
+            size: TileSize.Medium,
+        },
+        key: key.clone(),
+        surface: TileSurface.Accent,
+        badge_mode: BadgeMode.Dot,
+        adapter: AdapterBinding.None,
+        live_disabled: false,
+    }
+}
+
+pub fn BoardItem.layout_ref(item: BoardItem) -> view Placement {
+    match item {
+        .App(a) => a.layout
+        .Folder(f) => f.layout
+    }
+}
+
+pub fn BoardItem.instance_id(item: BoardItem) -> str {
+    match item {
+        .App(a) => a.layout.instance_id.clone()
+        .Folder(f) => f.layout.instance_id.clone()
+    }
+}
+
+/// Flow placements into `cols` columns while preserving anchors that fit.
+pub fn project_grid(items: [Placement], cols: u16) -> Vec<Placement> {
+    let result: Vec<Placement> = []
+    let all_fit = true
+    for p in items {
+        if p.anchor_x.to_u32() + p.size.units().0.to_u32() > cols.to_u32() {
+            all_fit = false
+        }
+        result.push(p.clone())
+    }
+    if all_fit {
+        return result
+    }
+    let used: Vec<Placement> = []
+    for p in result {
+        if p.anchor_x.to_u32() + p.size.units().0.to_u32() <= cols.to_u32() {
+            used.push(p.clone())
+        }
+    }
+    for i in 0..result.len() {
+        if result[i].anchor_x.to_u32() + result[i].size.units().0.to_u32() > cols.to_u32() {
+            result[i].anchor_x = 0u16
+            if !result[i].fit(cols, used.view_of()) {
+                result[i].anchor_x = 0u16
+                result[i].anchor_y = 0u16
+                let _ = result[i].fit(cols, used.view_of())
+            }
+            used.push(result[i].clone())
+        }
+    }
+    compact_placements(mut result)
+    result
+}
+
+/// Sweep occupied vertical intervals and collapse empty rows without altering horizontal gaps.
+pub fn compact_placements(mut items: Vec<Placement>) {
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        items[a].anchor_y.cmp(items[b].anchor_y)
+    }
+    let bottom: u16 = 0u16
+    let skipped: u16 = 0u16
+    for idx in order {
+        let y = items[idx].anchor_y
+        if y > bottom {
+            skipped += y - bottom
+        }
+        let end = y + items[idx].size.units().1
+        if end > bottom { bottom = end }
+        items[idx].anchor_y -= skipped
+    }
+}
+
+pub fn BoardState.pin(mut b: BoardState, key: str) -> Option<str> {
+    // Reject duplicate plain pins for the same catalog key.
+    for g in b.groups {
+        for item in g.items {
+            match item {
+                .App(a) => if a.key == key && a.adapter == AdapterBinding.None { return .None }
+                .Folder(f) => for a in f.children {
+                    if a.key == key && a.adapter == AdapterBinding.None { return .None }
+                }
+            }
+        }
+    }
+    if b.groups.is_empty() {
+        b.groups.push(TileGroup { id: "group-1", label: "", items: [] })
+    }
+    let tile = AppTile.plain(key.clone(), b.groups[0].items.len())
+    let occupied: Vec<Placement> = []
+    for it in b.groups[0].items {
+        occupied.push(it.layout_ref().to_owned())
+    }
+    if !tile.layout.fit(b.columns, occupied.view_of()) {
+        return .None
+    }
+    let id = tile.layout.instance_id.clone()
+    b.groups[0].items.push(BoardItem.App(tile))
+    .Some(id)
+}
+
+pub fn BoardState.opened(mut b: BoardState, key: str, now_secs: u64) {
+    let next: Vec<RecentApp> = [RecentApp { key: key.clone(), timestamp: now_secs }]
+    for r in b.recent {
+        if r.key != key && next.len() < 6u64 {
+            next.push(r.clone())
+        }
+    }
+    b.recent = next
+}
+
+test "board geometry, placement fit, and pin deduplication" {
+    assert window_client_width(DEFAULT_MEDIUM, true) == 1044.0
+    assert nearest_medium(1044.0, true) == DEFAULT_MEDIUM
+    let b = BoardState {}
+    let k1 = "0123456789abcdef"
+    let k2 = "fedcba9876543210"
+    assert is_catalog_key(k1)
+    assert !is_catalog_key("short")
+    let id1 = b.pin(k1)
+    assert id1 == .Some("a-0123456789abcdef")
+    assert b.pin(k1).is_none()
+    let id2 = b.pin(k2)
+    assert id2 == .Some("a-fedcba9876543210")
+    assert b.groups.len() == 1u64
+    assert b.groups[0].items.len() == 2u64
+    b.opened(k1, 100u64)
+    b.opened(k2, 200u64)
+    b.opened(k1, 300u64)
+    assert b.recent.len() == 2u64
+    assert b.recent[0].key == k1
+}

@@ -1,0 +1,762 @@
+namespace core
+
+@derive(Copy, Eq)
+pub enum SettingActionKind {
+    Uri
+    SystemTool
+}
+
+pub struct SettingEntry {
+    pub title: str
+    pub category: str
+    pub keywords: Vec<str>
+    pub czech: Vec<str>
+    pub glyph: u32
+    pub kind: SettingActionKind
+    pub target: str
+    pub args: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct SettingHit {
+    pub index: u64
+    pub score: MatchScore
+}
+
+@derive(Eq)
+pub struct CommandEntry {
+    pub app_id: Option<str> = .None
+    pub name: str = ""
+    pub stem: str = ""
+    pub folded_name: str = ""
+    pub path: str = ""
+    pub dir: str = ""
+    pub priority: u8 = 0u8
+}
+
+@derive(Eq)
+pub struct CommandHit {
+    pub name: str
+    pub path: str
+    pub dir: str
+    pub args: Option<str>
+    pub score: MatchScore
+}
+
+@derive(Eq)
+pub enum QuickHit {
+    Calc {
+        expr: str
+        value: str
+        formatted: str
+    }
+    Path {
+        display: str
+        path: str
+        folder: bool
+    }
+    Run {
+        command: str
+        display: str
+        subtitle: str
+        resolved_path: Option<str>
+        resolved_args: Option<str>
+        promoted: bool
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SearchSection {
+    Promoted
+    Apps
+    Settings
+    Commands
+    FallbackRun
+}
+
+pub struct SearchOutcome {
+    pub matches: Vec<u64> = []
+    pub settings: Vec<SettingHit> = []
+    pub commands: Vec<CommandHit> = []
+    pub quick: Vec<QuickHit> = []
+    pub promoted_len: u64 = 0u64
+    pub sections: Vec<SearchSection> = []
+}
+
+/// Diacritic-folding lowercase for bilingual (English + Czech/Latin) settings search.
+pub fn fold_search_text(text: str) -> str {
+    let low = lower_unicode(text)
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    for ch in low.chars() {
+        let cp = ch.to_u64().to_u32()
+        // Skip combining diacritical marks U+0300..=U+030F
+        if cp >= 0x0300u32 && cp <= 0x030Fu32 {
+            continue
+        }
+        let mapped: u32 = match cp {
+            0xE1u32 | 0xE0u32 | 0xE4u32 | 0xE2u32 | 0xE3u32 | 0xE5u32 => 'a'
+            0x10Du32 | 0xE7u32 => 'c'
+            0x10Fu32 => 'd'
+            0xE9u32 | 0x11Bu32 | 0xE8u32 | 0xEAu32 | 0xEBu32 => 'e'
+            0xEDu32 | 0xECu32 | 0xEEu32 | 0xEFu32 => 'i'
+            0x148u32 | 0xF1u32 => 'n'
+            0xF3u32 | 0xF6u32 | 0xF4u32 | 0xF2u32 | 0xF5u32 => 'o'
+            0x159u32 => 'r'
+            0x161u32 => 's'
+            0x165u32 => 't'
+            0xFAu32 | 0x16Fu32 | 0xFCu32 | 0xF9u32 | 0xFBu32 => 'u'
+            0xFDu32 | 0xFFu32 => 'y'
+            0x17Eu32 => 'z'
+            _ => cp
+        }
+        push_utf8_cp(mut out, mapped)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn uri_setting(
+    title: str,
+    category: str,
+    glyph: u32,
+    target: str,
+    move keywords: Vec<str>,
+    move czech: Vec<str>,
+) -> SettingEntry {
+    SettingEntry {
+        title: title.clone(),
+        category: category.clone(),
+        keywords,
+        czech,
+        glyph,
+        kind: SettingActionKind.Uri,
+        target: target.clone(),
+        args: "",
+    }
+}
+
+priv fn tool_setting(
+    title: str,
+    category: str,
+    glyph: u32,
+    exe: str,
+    args: str,
+    move keywords: Vec<str>,
+    move czech: Vec<str>,
+) -> SettingEntry {
+    SettingEntry {
+        title: title.clone(),
+        category: category.clone(),
+        keywords,
+        czech,
+        glyph,
+        kind: SettingActionKind.SystemTool,
+        target: exe.clone(),
+        args: args.clone(),
+    }
+}
+
+/// Complete Windows 11 Settings & Control Panel / System Tool catalog (1:1 with `src/search.rs`).
+pub fn build_settings_catalog() -> Vec<SettingEntry> {
+    [
+        uri_setting("Display settings", "System · Settings", 0xE7F4u32, "ms-settings:display",
+            ["display", "monitor", "monitors", "screen", "resolution", "refresh rate", "hz", "scale", "scaling", "dpi", "hdr", "brightness", "orientation", "dual monitor"],
+            ["obrazovka", "displej", "rozliseni", "jas", "monitor", "nastaveni obrazovky", "nastaveni monitoru"]),
+        uri_setting("Night light", "System · Settings", 0xE708u32, "ms-settings:nightlight",
+            ["night light", "blue light", "warm", "color temperature"],
+            ["nocni osvetleni"]),
+        uri_setting("Graphics settings", "System · Settings", 0xE7F4u32, "ms-settings:display-advancedgraphics",
+            ["graphics", "gpu", "hardware acceleration", "vrr", "directx"], []),
+        uri_setting("Sound settings", "System · Settings", 0xE767u32, "ms-settings:sound",
+            ["sound", "audio", "volume", "speakers", "headphones", "microphone", "mic", "output", "input", "mixer"],
+            ["zvuk", "hlasitost", "nastaveni zvuku"]),
+        uri_setting("Volume mixer", "System · Settings", 0xE9E9u32, "ms-settings:apps-volume",
+            ["volume mixer", "app volume", "audio mixer"],
+            ["smesovac hlasitosti"]),
+        uri_setting("Notifications", "System · Settings", 0xEA8Fu32, "ms-settings:notifications",
+            ["notifications", "do not disturb", "dnd", "alerts", "banners", "toast"], []),
+        uri_setting("Focus", "System · Settings", 0xE708u32, "ms-settings:quiethours",
+            ["focus", "focus assist", "quiet hours", "pomodoro"], []),
+        uri_setting("Power & battery", "System · Settings", 0xE83Fu32, "ms-settings:powersleep",
+            ["power", "battery", "sleep", "screen timeout", "energy", "hibernate", "lid"],
+            ["napajeni", "baterie", "rezim spanku"]),
+        uri_setting("Storage", "System · Settings", 0xEDA2u32, "ms-settings:storagesense",
+            ["storage", "disk space", "storage sense", "temporary files", "cleanup", "drive", "free space"], []),
+        uri_setting("Nearby sharing", "System · Settings", 0xE72Du32, "ms-settings:crossdevice",
+            ["nearby sharing", "share", "airdrop"], []),
+        uri_setting("Multitasking", "System · Settings", 0xE7C4u32, "ms-settings:multitasking",
+            ["multitasking", "snap windows", "snap layouts", "alt tab", "virtual desktops"], []),
+        uri_setting("Clipboard", "System · Settings", 0xE77Fu32, "ms-settings:clipboard",
+            ["clipboard", "clipboard history", "copy paste"], []),
+        uri_setting("Remote Desktop", "System · Settings", 0xE8AFu32, "ms-settings:remotedesktop",
+            ["remote desktop", "rdp", "remote"], []),
+        uri_setting("Activation", "System · Settings", 0xE8D7u32, "ms-settings:activation",
+            ["activation", "product key", "license", "windows key"], []),
+        uri_setting("Troubleshoot", "System · Settings", 0xE90Fu32, "ms-settings:troubleshoot",
+            ["troubleshoot", "troubleshooter", "fix problems"], []),
+        uri_setting("Recovery", "System · Settings", 0xE777u32, "ms-settings:recovery",
+            ["recovery", "reset this pc", "advanced startup", "bios", "uefi", "reinstall"], []),
+        uri_setting("About", "System · Settings", 0xE946u32, "ms-settings:about",
+            ["about", "system info", "specs", "specifications", "ram", "cpu", "device name", "rename pc", "windows version"], []),
+        uri_setting("Bluetooth & devices", "Bluetooth & devices · Settings", 0xE702u32, "ms-settings:bluetooth",
+            ["bluetooth", "devices", "pair", "wireless headphones", "controller", "add device"], []),
+        uri_setting("Printers & scanners", "Bluetooth & devices · Settings", 0xE749u32, "ms-settings:printers",
+            ["printers", "printer", "scanners", "scanner", "print"], []),
+        uri_setting("Mobile devices", "Bluetooth & devices · Settings", 0xE8EAu32, "ms-settings:mobile-devices",
+            ["mobile devices", "phone link", "android", "iphone", "phone"], []),
+        uri_setting("Cameras", "Bluetooth & devices · Settings", 0xE722u32, "ms-settings:camera",
+            ["cameras", "webcam"], []),
+        uri_setting("Mouse", "Bluetooth & devices · Settings", 0xE962u32, "ms-settings:mousetouchpad",
+            ["mouse", "pointer speed", "scroll", "cursor speed", "dpi"],
+            ["mys", "nastaveni mysi"]),
+        uri_setting("Touchpad", "Bluetooth & devices · Settings", 0xEFA5u32, "ms-settings:devices-touchpad",
+            ["touchpad", "trackpad", "gestures"], []),
+        uri_setting("Pen & Windows Ink", "Bluetooth & devices · Settings", 0xEE56u32, "ms-settings:pen",
+            ["pen", "stylus", "windows ink"], []),
+        uri_setting("AutoPlay", "Bluetooth & devices · Settings", 0xE768u32, "ms-settings:autoplay",
+            ["autoplay", "removable drive"], []),
+        uri_setting("USB", "Bluetooth & devices · Settings", 0xE88Eu32, "ms-settings:usb",
+            ["usb", "usb4"], []),
+        uri_setting("Network & internet", "Network & internet · Settings", 0xE774u32, "ms-settings:network-status",
+            ["network", "internet", "connection", "ip address", "dns"],
+            ["sit", "sit a internet", "pripojeni k internetu"]),
+        uri_setting("Wi-Fi", "Network & internet · Settings", 0xE701u32, "ms-settings:network-wifi",
+            ["wifi", "wi-fi", "wireless", "wlan", "ssid"], []),
+        uri_setting("Ethernet", "Network & internet · Settings", 0xE839u32, "ms-settings:network-ethernet",
+            ["ethernet", "lan", "wired network"], []),
+        uri_setting("VPN", "Network & internet · Settings", 0xE705u32, "ms-settings:network-vpn",
+            ["vpn", "virtual private network"], []),
+        uri_setting("Mobile hotspot", "Network & internet · Settings", 0xE701u32, "ms-settings:network-mobilehotspot",
+            ["hotspot", "mobile hotspot", "tethering"], []),
+        uri_setting("Airplane mode", "Network & internet · Settings", 0xE709u32, "ms-settings:network-airplanemode",
+            ["airplane mode", "flight mode"], []),
+        uri_setting("Proxy", "Network & internet · Settings", 0xE774u32, "ms-settings:network-proxy",
+            ["proxy", "http proxy", "pac"], []),
+        uri_setting("Personalization", "Personalization · Settings", 0xE771u32, "ms-settings:personalization",
+            ["personalization", "appearance", "customize"],
+            ["prizpusobeni"]),
+        uri_setting("Background", "Personalization · Settings", 0xEB9Fu32, "ms-settings:personalization-background",
+            ["background", "wallpaper", "desktop background", "spotlight"], []),
+        uri_setting("Colors", "Personalization · Settings", 0xE790u32, "ms-settings:colors",
+            ["colors", "colour", "dark mode", "light mode", "accent color", "transparency"], []),
+        uri_setting("Themes", "Personalization · Settings", 0xE771u32, "ms-settings:themes",
+            ["themes", "theme", "desktop icons", "sounds"], []),
+        uri_setting("Lock screen", "Personalization · Settings", 0xEE3Fu32, "ms-settings:lockscreen",
+            ["lock screen", "screen saver"], []),
+        uri_setting("Start settings", "Personalization · Settings", 0xE713u32, "ms-settings:personalization-start",
+            ["start menu settings", "start settings"], []),
+        uri_setting("Taskbar settings", "Personalization · Settings", 0xE713u32, "ms-settings:taskbar",
+            ["taskbar", "taskbar settings", "system tray", "auto hide"],
+            ["hlavni panel"]),
+        uri_setting("Fonts", "Personalization · Settings", 0xE8D2u32, "ms-settings:fonts",
+            ["fonts", "font", "typeface"], []),
+        uri_setting("Installed apps", "Apps · Settings", 0xE71Du32, "ms-settings:appsfeatures",
+            ["installed apps", "apps & features", "uninstall", "remove program", "add or remove programs"],
+            ["aplikace", "odinstalovat program"]),
+        uri_setting("Default apps", "Apps · Settings", 0xE71Du32, "ms-settings:defaultapps",
+            ["default apps", "default browser", "file associations", "open with"], []),
+        uri_setting("Startup apps", "Apps · Settings", 0xE7E8u32, "ms-settings:startupapps",
+            ["startup", "startup apps", "autostart", "boot apps"], []),
+        uri_setting("Optional features", "Apps · Settings", 0xE71Du32, "ms-settings:optionalfeatures",
+            ["optional features", "openssh", "rsat"], []),
+        uri_setting("Accounts", "Accounts · Settings", 0xE77Bu32, "ms-settings:yourinfo",
+            ["accounts", "your info", "user profile", "microsoft account"], []),
+        uri_setting("Sign-in options", "Accounts · Settings", 0xE8D7u32, "ms-settings:signinoptions",
+            ["sign-in options", "pin", "password", "windows hello", "fingerprint", "passkey", "security key"], []),
+        uri_setting("Email & accounts", "Accounts · Settings", 0xE715u32, "ms-settings:emailandaccounts",
+            ["email and accounts", "microsoft accounts"], []),
+        uri_setting("Other users", "Accounts · Settings", 0xE716u32, "ms-settings:otherusers",
+            ["other users", "add user", "local account", "family"], []),
+        uri_setting("Access work or school", "Accounts · Settings", 0xE821u32, "ms-settings:workplace",
+            ["work or school", "azure ad", "entra", "domain join"], []),
+        uri_setting("Windows backup", "Accounts · Settings", 0xE753u32, "ms-settings:backup",
+            ["backup", "windows backup", "sync settings"], []),
+        uri_setting("Date & time", "Time & language · Settings", 0xE823u32, "ms-settings:dateandtime",
+            ["date", "time", "clock", "timezone", "time zone", "ntp"], []),
+        uri_setting("Language & region", "Time & language · Settings", 0xF2B7u32, "ms-settings:regionlanguage",
+            ["language", "region", "keyboard layout", "input language", "locale"],
+            ["jazyk", "oblast", "jazyk a oblast"]),
+        uri_setting("Typing", "Time & language · Settings", 0xE765u32, "ms-settings:typing",
+            ["typing", "keyboard", "autocorrect", "spell check", "touch keyboard"],
+            ["klavesnice", "psani"]),
+        uri_setting("Game Mode", "Gaming · Settings", 0xE7FCu32, "ms-settings:gaming-gamemode",
+            ["game mode", "gaming"], []),
+        uri_setting("Game Bar", "Gaming · Settings", 0xE7FCu32, "ms-settings:gaming-gamebar",
+            ["game bar", "xbox game bar"], []),
+        uri_setting("Captures", "Gaming · Settings", 0xE722u32, "ms-settings:gaming-gamedvr",
+            ["captures", "game dvr", "screen recording"], []),
+        uri_setting("Accessibility", "Accessibility · Settings", 0xE776u32, "ms-settings:easeofaccess-display",
+            ["accessibility", "ease of access", "text size", "visual effects"], []),
+        uri_setting("Mouse pointer & touch", "Accessibility · Settings", 0xE8B0u32, "ms-settings:easeofaccess-mousepointer",
+            ["mouse pointer", "cursor size", "cursor color"], []),
+        uri_setting("Magnifier", "Accessibility · Settings", 0xE71Eu32, "ms-settings:easeofaccess-magnifier",
+            ["magnifier", "zoom"], []),
+        uri_setting("Color filters", "Accessibility · Settings", 0xE790u32, "ms-settings:easeofaccess-colorfilter",
+            ["color filters", "colorblind", "grayscale"], []),
+        uri_setting("Contrast themes", "Accessibility · Settings", 0xE793u32, "ms-settings:easeofaccess-highcontrast",
+            ["contrast themes", "high contrast"], []),
+        uri_setting("Narrator", "Accessibility · Settings", 0xE7F3u32, "ms-settings:easeofaccess-narrator",
+            ["narrator", "screen reader"], []),
+        uri_setting("Windows Security", "Privacy & security · Settings", 0xE83Du32, "ms-settings:windowsdefender",
+            ["windows security", "defender", "windows defender", "antivirus", "virus", "malware", "threat protection"], []),
+        uri_setting("For developers", "Privacy & security · Settings", 0xE943u32, "ms-settings:developers",
+            ["for developers", "developer mode", "dev mode", "sudo", "end task", "symlinks"], []),
+        uri_setting("Privacy & security", "Privacy & security · Settings", 0xE72Eu32, "ms-settings:privacy",
+            ["privacy", "permissions", "telemetry"],
+            ["soukromi", "zabezpeceni"]),
+        uri_setting("Location privacy", "Privacy & security · Settings", 0xE707u32, "ms-settings:privacy-location",
+            ["location", "gps", "location services"], []),
+        uri_setting("Microphone privacy", "Privacy & security · Settings", 0xE720u32, "ms-settings:privacy-microphone",
+            ["microphone privacy", "mic permissions"], []),
+        uri_setting("Camera privacy", "Privacy & security · Settings", 0xE722u32, "ms-settings:privacy-webcam",
+            ["camera privacy", "webcam permissions"], []),
+        uri_setting("Windows Update", "Windows Update · Settings", 0xE895u32, "ms-settings:windowsupdate",
+            ["windows update", "update", "updates", "check for updates", "patch"],
+            ["aktualizace"]),
+        uri_setting("Update history", "Windows Update · Settings", 0xE81Cu32, "ms-settings:windowsupdate-history",
+            ["update history", "uninstall updates"], []),
+        // Classic Control Panel & System Tools
+        tool_setting("Control Panel", "Windows tool", 0xE713u32, "control.exe", "",
+            ["control panel", "control"], ["ovladaci panely"]),
+        tool_setting("Edit environment variables", "System · Control Panel", 0xE943u32, "rundll32.exe", "sysdm.cpl,EditEnvironmentVariables",
+            ["environment variables", "env", "path", "edit path", "system variables", "user variables"],
+            ["promenne prostredi"]),
+        tool_setting("System Properties", "Control Panel", 0xE946u32, "sysdm.cpl", "",
+            ["system properties", "sysdm", "advanced system settings", "virtual memory", "pagefile"],
+            ["vlastnosti systemu"]),
+        tool_setting("Device Manager", "Windows tool", 0xE950u32, "devmgmt.msc", "",
+            ["device manager", "devmgmt", "drivers", "hardware"],
+            ["spravce zarizeni"]),
+        tool_setting("Disk Management", "Windows tool", 0xEDA2u32, "diskmgmt.msc", "",
+            ["disk management", "diskmgmt", "partitions", "format drive", "volumes"],
+            ["sprava disku"]),
+        tool_setting("Services", "Windows tool", 0xE713u32, "services.msc", "",
+            ["services", "windows services", "daemon"], ["sluzby"]),
+        tool_setting("Event Viewer", "Windows tool", 0xE9D5u32, "eventvwr.msc", "",
+            ["event viewer", "eventvwr", "event logs", "crash logs"], ["prohlizec udalosti"]),
+        tool_setting("Task Scheduler", "Windows tool", 0xE823u32, "taskschd.msc", "",
+            ["task scheduler", "taskschd", "scheduled tasks", "cron"], ["planovac uloh"]),
+        tool_setting("Computer Management", "Windows tool", 0xE7F4u32, "compmgmt.msc", "",
+            ["computer management", "compmgmt"], ["sprava pocitace"]),
+        tool_setting("Registry Editor", "Windows tool", 0xE943u32, "regedit.exe", "",
+            ["registry editor", "regedit", "registry"], ["editor registru"]),
+        tool_setting("Task Manager", "Windows tool", 0xE9D9u32, "taskmgr.exe", "",
+            ["task manager", "taskmgr", "processes", "cpu usage"], ["spravce uloh"]),
+        tool_setting("Resource Monitor", "Windows tool", 0xE9D9u32, "resmon.exe", "",
+            ["resource monitor", "resmon", "network monitor", "disk io"], ["monitor prostredku"]),
+        tool_setting("Performance Monitor", "Windows tool", 0xE9D9u32, "perfmon.exe", "",
+            ["performance monitor", "perfmon"], ["sledovani vykonu"]),
+        tool_setting("System Information", "Windows tool", 0xE946u32, "msinfo32.exe", "",
+            ["system information", "msinfo32", "bios version"], ["systemove informace"]),
+        tool_setting("System Configuration", "Windows tool", 0xE713u32, "msconfig.exe", "",
+            ["system configuration", "msconfig", "safe mode", "boot"], ["konfigurace systemu"]),
+        tool_setting("DirectX Diagnostic Tool", "Windows tool", 0xE7FCu32, "dxdiag.exe", "",
+            ["dxdiag", "directx"], ["diagnosticky nastroj directx"]),
+        tool_setting("About Windows", "Windows tool", 0xE946u32, "winver.exe", "",
+            ["winver", "windows build", "about windows"], ["verze windows"]),
+        tool_setting("Disk Cleanup", "Windows tool", 0xE74Du32, "cleanmgr.exe", "",
+            ["disk cleanup", "cleanmgr"], ["vycisteni disku"]),
+        tool_setting("Remote Desktop Connection", "Windows tool", 0xE8AFu32, "mstsc.exe", "",
+            ["mstsc", "rdp client", "remote desktop connection"], ["pripojeni ke vzdalene plose"]),
+        tool_setting("Character Map", "Windows tool", 0xE8D2u32, "charmap.exe", "",
+            ["character map", "charmap", "symbols", "unicode"], ["mapa znaku"]),
+        tool_setting("Turn Windows features on or off", "Control Panel", 0xE71Du32, "optionalfeatures.exe", "",
+            ["windows features", "turn windows features on or off", "wsl", "hyper-v", "sandbox"],
+            ["funkce systemu windows"]),
+        tool_setting("Network Connections", "Control Panel", 0xE839u32, "ncpa.cpl", "",
+            ["network connections", "ncpa", "network adapters", "change adapter options"],
+            ["sitova pripojeni"]),
+        tool_setting("Classic Sound (Playback & Recording)", "Control Panel", 0xE767u32, "mmsys.cpl", "",
+            ["mmsys", "sound control panel", "playback devices"], ["zvuky"]),
+        tool_setting("Programs and Features", "Control Panel", 0xE71Du32, "appwiz.cpl", "",
+            ["programs and features", "appwiz", "uninstall classic"], ["programy a funkce"]),
+        tool_setting("Power Options", "Control Panel", 0xE83Fu32, "powercfg.cpl", "",
+            ["power options", "power plan", "powercfg", "high performance"], ["moznosti napajeni"]),
+        tool_setting("Windows Defender Firewall", "Control Panel", 0xE83Du32, "firewall.cpl", "",
+            ["firewall", "windows firewall", "ports", "inbound rules"], ["brana firewall"]),
+        tool_setting("Credential Manager", "Control Panel", 0xE8D7u32, "control.exe", "/name Microsoft.CredentialManager",
+            ["credential manager", "saved passwords", "credentials"], ["spravce povereni"]),
+        tool_setting("Group Policy Editor", "Windows tool", 0xE713u32, "gpedit.msc", "",
+            ["group policy", "gpedit", "local group policy"], ["editor mistnich zasad skupiny"]),
+        tool_setting("Mouse Properties", "Control Panel", 0xE962u32, "main.cpl", "",
+            ["mouse properties", "main.cpl", "enhance pointer precision", "mouse acceleration"],
+            ["vlastnosti mysi"]),
+        tool_setting("Region Settings", "Control Panel", 0xF2B7u32, "intl.cpl", "",
+            ["region settings", "intl", "date format", "decimal symbol"], ["oblast a jazyk"]),
+    ]
+}
+
+priv fn match_setting_text(text: str, needle: str) -> Option<MatchScore> {
+    if text == needle {
+        return .Some(MatchScore { tier: 0u8, sub: 0u64 })
+    }
+    if text.starts_with(needle) {
+        return .Some(MatchScore { tier: 1u8, sub: text.len() })
+    }
+    let at = text.find(needle) catch { NotFound => text.len() + 1u64 }
+    if at <= text.len() {
+        if ends_with_non_alnum(text[0..at]) {
+            return .Some(MatchScore { tier: 2u8, sub: at })
+        }
+        if std.text.char_count(needle) >= 2u64 {
+            return .Some(MatchScore { tier: 3u8, sub: at })
+        }
+    }
+    let words = split_ws(needle)
+    if words.len() > 1u64 {
+        let target_words = split_alnum_words(text)
+        let ok = true
+        for w in words {
+            let hit = false
+            for tw in target_words {
+                if tw.starts_with(w) {
+                    hit = true
+                    break
+                }
+            }
+            if !hit { ok = false; break }
+        }
+        if ok {
+            return .Some(MatchScore { tier: 2u8, sub: 40u64 + text.len() })
+        }
+    }
+    .None
+}
+
+pub fn rank_settings(catalog: [SettingEntry], q: str) -> Vec<SettingHit> {
+    let needle = fold_search_text(q.trim())
+    if needle.is_empty() {
+        return []
+    }
+    let hits: Vec<SettingHit> = []
+    for i in 0..catalog.len() {
+        let title = lower_unicode(catalog[i].title)
+        let best = match_setting_text(title, needle)
+        for cz in catalog[i].czech {
+            if match_setting_text(cz, needle) is .Some(sc) {
+                best = min_score(best, sc)
+            }
+        }
+        for kw in catalog[i].keywords {
+            if match_setting_text(kw, needle) is .Some(sc) {
+                let adj = match sc.tier {
+                    0u8 => MatchScore { tier: 0u8, sub: 2u64 + title.len() }
+                    1u8 => MatchScore { tier: 1u8, sub: 100u64 + sc.sub }
+                    2u8 => MatchScore { tier: 2u8, sub: 100u64 + sc.sub }
+                    _ => MatchScore { tier: 3u8, sub: 100u64 + sc.sub }
+                }
+                best = min_score(best, adj)
+            }
+        }
+        if best is .Some(score) {
+            hits.push(SettingHit { index: i, score })
+        }
+    }
+    hits.sort_by { (a: SettingHit, b: SettingHit) -> Ordering =>
+        let c = a.score.cmp(b.score)
+        if c == Ordering.Equal { a.index.cmp(b.index) } else { c }
+    }
+    if hits.len() > 6u64 { hits.truncate(6u64) }
+    hits
+}
+
+// --- Inline recursive-descent calculator (1:1 with `src/search.rs`) ---
+
+@derive(Copy, Eq)
+priv enum CalcTok {
+    Num(f64)
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Caret
+    LParen
+    RParen
+}
+
+priv fn tokenize_calc(input: str) -> Option<(Vec<CalcTok>, bool)> {
+    let toks: Vec<CalcTok> = []
+    let has_op = false
+    let n = input.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break .Some((toks, has_op)) }
+        let b = input.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue(i + 1u64)
+        }
+        if b == '+' {
+            toks.push(.Plus); has_op = true; continue(i + 1u64)
+        } else if b == '-' {
+            toks.push(.Minus); has_op = true; continue(i + 1u64)
+        } else if b == '*' {
+            toks.push(.Star); has_op = true; continue(i + 1u64)
+        } else if b == '/' {
+            toks.push(.Slash); has_op = true; continue(i + 1u64)
+        } else if b == '%' {
+            toks.push(.Percent); has_op = true; continue(i + 1u64)
+        } else if b == '^' {
+            toks.push(.Caret); has_op = true; continue(i + 1u64)
+        } else if b == '(' {
+            toks.push(.LParen); continue(i + 1u64)
+        } else if b == ')' {
+            toks.push(.RParen); continue(i + 1u64)
+        } else if b == '0' && i + 1 < n && (input.byte(i + 1) == 'x' || input.byte(i + 1) == 'X' || input.byte(i + 1) == 'b' || input.byte(i + 1) == 'B') {
+            let base: u64 = if input.byte(i + 1) == 'x' || input.byte(i + 1) == 'X' { 16u64 } else { 2u64 }
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            let next_i = loop (j: u64 = i + 2u64) {
+                if j >= n { break j }
+                let ch = input.byte(j)
+                if ch == '_' { continue(j + 1u64) }
+                let d: i32 = if ch >= '0' && ch <= '9' {
+                    (ch - '0').to_i32()
+                } else if ch >= 'a' && ch <= 'f' {
+                    (ch - 'a' + 10u8).to_i32()
+                } else if ch >= 'A' && ch <= 'F' {
+                    (ch - 'A' + 10u8).to_i32()
+                } else {
+                    -1i32
+                }
+                if d < 0i32 || d.to_u64() >= base { break j }
+                val = val * base + d.to_u64()
+                digits += 1u64
+                continue(j + 1u64)
+            }
+            if digits == 0u64 { return .None }
+            toks.push(.Num(val.to_f64()))
+            has_op = true
+            continue(next_i)
+        } else if (b >= '0' && b <= '9') || b == '.' {
+            let num_bytes = std.bytes.Bytes.new()
+            let saw_dot = false
+            let next_i = loop (j: u64 = i) {
+                if j >= n { break j }
+                let ch = input.byte(j)
+                if ch == '.' {
+                    if saw_dot { return .None }
+                    saw_dot = true
+                    num_bytes.push_byte('.')
+                    continue(j + 1u64)
+                } else if ch >= '0' && ch <= '9' {
+                    num_bytes.push_byte(ch)
+                    continue(j + 1u64)
+                } else if ch == '_' || ch == ',' {
+                    continue(j + 1u64)
+                } else {
+                    break j
+                }
+            }
+            let num_str = num_bytes.to_str() ?? ""
+            let val = std.num.parse_f64(num_str) catch { _ => return .None }
+            toks.push(.Num(val))
+            continue(next_i)
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            let next_i = loop (j: u64 = i) {
+                if j >= n { break j }
+                let ch = input.byte(j)
+                if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+                    continue(j + 1u64)
+                } else {
+                    break j
+                }
+            }
+            let word = ascii_lower_str(input[i..next_i])
+            if word == "pi" {
+                toks.push(.Num(3.141592653589793))
+                has_op = true
+            } else if word == "e" {
+                toks.push(.Num(2.718281828459045))
+                has_op = true
+            } else {
+                return .None
+            }
+            continue(next_i)
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn calc_expr(toks: [CalcTok], mut pos: u64) -> Option<f64> {
+    let .Some(lhs) = calc_term(toks, mut pos) else { return .None }
+    loop (acc: f64 = lhs) {
+        if pos >= toks.len() { break .Some(acc) }
+        match toks[pos] {
+            .Plus => {
+                pos += 1u64
+                let .Some(rhs) = calc_term(toks, mut pos) else { return .None }
+                continue(acc + rhs)
+            }
+            .Minus => {
+                pos += 1u64
+                let .Some(rhs) = calc_term(toks, mut pos) else { return .None }
+                continue(acc - rhs)
+            }
+            _ => break .Some(acc)
+        }
+    }
+}
+
+priv fn calc_term(toks: [CalcTok], mut pos: u64) -> Option<f64> {
+    let .Some(lhs) = calc_power(toks, mut pos) else { return .None }
+    loop (acc: f64 = lhs) {
+        if pos >= toks.len() { break .Some(acc) }
+        match toks[pos] {
+            .Star => {
+                pos += 1u64
+                let .Some(rhs) = calc_power(toks, mut pos) else { return .None }
+                continue(acc * rhs)
+            }
+            .Slash => {
+                pos += 1u64
+                let .Some(rhs) = calc_power(toks, mut pos) else { return .None }
+                if rhs == 0.0 { return .None }
+                continue(acc / rhs)
+            }
+            .Percent => {
+                pos += 1u64
+                let .Some(rhs) = calc_power(toks, mut pos) else { return .None }
+                if rhs == 0.0 { return .None }
+                continue(acc % rhs)
+            }
+            _ => break .Some(acc)
+        }
+    }
+}
+
+priv fn calc_power(toks: [CalcTok], mut pos: u64) -> Option<f64> {
+    let .Some(base) = calc_unary(toks, mut pos) else { return .None }
+    if pos < toks.len() && toks[pos] == CalcTok.Caret {
+        pos += 1u64
+        let .Some(exp) = calc_power(toks, mut pos) else { return .None }
+        return .Some(std.f64.pow(base, exp))
+    }
+    .Some(base)
+}
+
+priv fn calc_unary(toks: [CalcTok], mut pos: u64) -> Option<f64> {
+    if pos >= toks.len() { return .None }
+    match toks[pos] {
+        .Plus => { pos += 1u64; calc_unary(toks, mut pos) }
+        .Minus => {
+            pos += 1u64
+            let .Some(v) = calc_unary(toks, mut pos) else { return .None }
+            .Some(-v)
+        }
+        _ => calc_primary(toks, mut pos)
+    }
+}
+
+priv fn calc_primary(toks: [CalcTok], mut pos: u64) -> Option<f64> {
+    if pos >= toks.len() { return .None }
+    match toks[pos] {
+        .Num(v) => { pos += 1u64; .Some(v) }
+        .LParen => {
+            pos += 1u64
+            let .Some(v) = calc_expr(toks, mut pos) else { return .None }
+            if pos >= toks.len() || toks[pos] != CalcTok.RParen { return .None }
+            pos += 1u64
+            .Some(v)
+        }
+        _ => .None
+    }
+}
+
+priv fn format_calc_number(val: f64) -> (str, str) {
+    let v = if val == 0.0 { 0.0 } else { val }
+    let rounded = v.to_i64()
+    if rounded.to_f64() == v && v > -1.0e15 && v < 1.0e15 {
+        let raw_b = std.bytes.Bytes.new()
+        raw_b.push_i64(rounded)
+        let raw = raw_b.to_str() ?? "0"
+        let neg = rounded < 0i64
+        let digits = if neg { raw[1..raw.len()] } else { raw }
+        let pretty_b = std.bytes.Bytes.new()
+        if neg { pretty_b.push_byte('-') }
+        for idx in 0..digits.len() {
+            if idx > 0u64 && (digits.len() - idx) % 3u64 == 0u64 {
+                pretty_b.push_byte(',')
+            }
+            pretty_b.push_byte(digits.byte(idx))
+        }
+        return (raw, pretty_b.to_str() ?? "0")
+    }
+    let s = std.text.show(v)
+    (s.clone(), s)
+}
+
+pub fn eval_calc(q: str) -> Option<QuickHit> {
+    let trimmed = q.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        return .None
+    }
+    let .Some((toks, has_op)) = tokenize_calc(trimmed) else { return .None }
+    if !has_op || toks.is_empty() {
+        return .None
+    }
+    if toks.len() == 1u64 && (toks[0] is .Num(_))
+        && !trimmed.starts_with("0x") && !trimmed.starts_with("0X")
+        && !trimmed.starts_with("0b") && !trimmed.starts_with("0B")
+    {
+        return .None
+    }
+    if toks.len() == 2u64 && (toks[0] is .Minus | .Plus) && (toks[1] is .Num(_)) {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let .Some(val) = calc_expr(toks.view_of(), mut pos) else { return .None }
+    if pos != toks.len() || val.is_nan() || val.is_infinite() {
+        return .None
+    }
+    let (value, formatted) = format_calc_number(val)
+    .Some(QuickHit.Calc {
+        expr: trimmed.clone(),
+        value,
+        formatted,
+    })
+}
+
+priv fn is_explicit_run_uri(q: str) -> Option<(str, str)> {
+    let trimmed = q.trim()
+    if trimmed.is_empty() || trimmed.contains(" ") || trimmed.contains("\t") {
+        return .None
+    }
+    let low = ascii_lower_str(trimmed)
+    if low.starts_with("ms-settings:") && trimmed.len() > 12u64 {
+        return .Some(("Windows Settings URI", trimmed.clone()))
+    }
+    if low.starts_with("shell:") && trimmed.len() > 6u64 {
+        return .Some(("Windows Shell folder", trimmed.clone()))
+    }
+    if (low.starts_with("https://") && trimmed.len() > 10u64)
+        || (low.starts_with("http://") && trimmed.len() > 9u64)
+    {
+        return .Some(("Open URL in browser", trimmed.clone()))
+    }
+    .None
+}
+
+test "search settings bilingual and inline calculator" {
+    let settings = build_settings_catalog()
+    let disp = rank_settings(settings.view_of(), "resolution")
+    assert !disp.is_empty()
+    assert settings[disp[0].index].title == "Display settings"
+
+    let cz = rank_settings(settings.view_of(), "hlavní panel")
+    assert !cz.is_empty()
+    assert settings[cz[0].index].target == "ms-settings:taskbar"
+
+    let cz_dev = rank_settings(settings.view_of(), "správce zařízení")
+    assert !cz_dev.is_empty()
+    assert settings[cz_dev[0].index].target == "devmgmt.msc"
+
+    assert eval_calc("2026").is_none()
+    assert eval_calc("-5").is_none()
+    assert eval_calc("1/0").is_none()
+    let c1 = eval_calc("1920 * 1080")
+    assert c1 is .Some(.Calc { value: "2073600", formatted: "2,073,600", .. })
+    let c2 = eval_calc("(2 + 3) * 4 - 2^3")
+    assert c2 is .Some(.Calc { value: "12", .. })
+    let c3 = eval_calc("0xff")
+    assert c3 is .Some(.Calc { value: "255", .. })
+}

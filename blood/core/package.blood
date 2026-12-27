@@ -1,0 +1,9 @@
+Package {
+    name: "core"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "win32", allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

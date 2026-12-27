@@ -1,0 +1,2373 @@
+namespace windowsill
+
+// Session-only editing, navigation, menus, drag previews and undo/redo.
+// Pure-Blood 1:1 port of `src/editor.rs` and `src/editor/setup.rs`.
+
+pub const HEADER: f32 = 34.0
+pub const CONTENT: f32 = HEADER + core.GAP
+pub const GROUP_HEADER: f32 = 26.0
+pub const GROUP_CONTENT: f32 = GROUP_HEADER + 4.0
+pub const GROUP_GAP: f32 = 12.0
+pub const HYSTERESIS: f32 = 10.0
+pub const SCROLL_STEP: f32 = 14.0
+
+pub const FOLDER_NAMES: [str; 9] = [
+    "Settings",
+    "File Explorer",
+    "Documents",
+    "Downloads",
+    "Music",
+    "Pictures",
+    "Videos",
+    "Network",
+    "Personal folder",
+]
+
+pub const ALL_SIZES: [core.TileSize; 4] = [
+    core.TileSize.Small,
+    core.TileSize.Medium,
+    core.TileSize.Wide,
+    core.TileSize.Large,
+]
+
+// Commands operate on a candidate board. Only a validated change enters history.
+@derive(Eq)
+pub enum EditorCmd {
+    Launch(str)
+    LaunchAdmin(str)
+    Reveal(str)
+    Pin(str)
+    Unpin(str)
+    Resize(str, core.TileSize)
+    SetTileStyle(core.TileStyle)
+    SetFolderColor(str, core.FolderColor)
+    CreateFolder(str, str)
+    RenameFolder(str, str)
+    UngroupFolder(str)
+    NewGroup(str)
+    RenameGroup(str, str)
+    MoveToGroup(str, str)
+    MergeAbove(str)
+    ToggleLive(str)
+    ToggleBadgeMode(str, core.BadgeMode)
+    SetAppView(core.AppView)
+    ImportStart
+    Undo
+    Redo
+    Open(str)
+    Rename(str)
+    EditLayout
+    DoneEditing
+    Front(str)
+    Out(str)
+    AddToFolder(str, str)
+    IntoFolder(str, str)
+    SetSurface(str, core.TileSurface)
+    Organize(str)
+    PickBackground
+    ResetBackground
+    MoveGroupUp(str)
+    MoveGroupDown(str)
+    NewGroupBelow(str)
+    GroupSelection
+    UnpinSelection
+    ToggleFolder(str)
+    Cancel
+}
+
+pub fn EditorCmd.cascades(cmd: EditorCmd) -> bool {
+    match cmd {
+        .Resize(_, _) => true
+        .SetTileStyle(_) => true
+        .SetFolderColor(_, _) => true
+        .Organize(_) => true
+        .ToggleLive(_) => false
+        _ => false
+    }
+}
+
+@derive(Eq, Copy)
+pub enum SetupStep {
+    Begin
+    SignIn
+    Views
+    View
+    Automatic
+    Forecast
+    Submit
+    Pick
+    PickSummary
+    SelectView
+    Badge
+    Web
+    CheckWeb
+    Toggle
+    NoSave
+    Cancel
+}
+
+pub fn SetupStep.label(step: SetupStep) -> str {
+    match step {
+        .Begin => "Set up"
+        .SignIn => "Sign in"
+        .Views => "Pick views"
+        .View => "Choose a view"
+        .Automatic => "Automatic"
+        .Forecast => "Open forecast"
+        .Submit => "Submit"
+        .Pick => "Choose"
+        .PickSummary => "Summary"
+        .SelectView => "Select view"
+        .Badge => "Badge"
+        .Web => "Open sign-in page"
+        .CheckWeb => "Checking sign-in"
+        .Toggle => "Toggle option"
+        .NoSave => "Don't save"
+        .Cancel => "Cancel"
+    }
+}
+
+pub struct MenuChoice {
+    pub label: str
+    pub cmd: EditorCmd
+    pub cascade: bool = false
+}
+
+pub fn MenuChoice.new(label: str, cmd: EditorCmd) -> MenuChoice {
+    MenuChoice { label: label.clone(), cmd: cmd.clone(), cascade: false }
+}
+
+pub fn MenuChoice.cascade(label: str, cmd: EditorCmd) -> MenuChoice {
+    MenuChoice { label: label.clone(), cmd: cmd.clone(), cascade: true }
+}
+
+pub struct ContextMenu {
+    pub title: str = ""
+    pub anchor_x: f32 = 0.0
+    pub anchor_y: f32 = 0.0
+    pub above: bool = false
+    pub choices: Vec<MenuChoice> = []
+    pub submenu: Vec<ContextMenu> = []
+    pub panel_id: Option<str> = .None
+}
+
+pub fn ContextMenu.new(title: str, x: f32, y: f32) -> ContextMenu {
+    ContextMenu {
+        title: title.clone(),
+        anchor_x: x,
+        anchor_y: y,
+        above: false,
+        choices: [],
+        submenu: [],
+        panel_id: .None,
+    }
+}
+
+pub fn ContextMenu.with_above(move m: ContextMenu, above: bool) -> ContextMenu {
+    m.above = above
+    m
+}
+
+pub fn ContextMenu.with_id(move m: ContextMenu, id: str) -> ContextMenu {
+    m.panel_id = .Some(id.clone())
+    m
+}
+
+pub fn ContextMenu.push(mut m: ContextMenu, choice: MenuChoice) {
+    m.choices.push(choice.clone())
+}
+
+pub fn ContextMenu.has_choice(m: ContextMenu, label: str) -> bool {
+    for i in 0..m.choices.len() {
+        if m.choices[i].label == label { return true }
+    }
+    false
+}
+
+pub fn ContextMenu.choice_index(m: ContextMenu, label: str) -> Option<u64> {
+    for i in 0..m.choices.len() {
+        if m.choices[i].label == label { return .Some(i) }
+    }
+    .None
+}
+
+// Pointer drag state for a tile or folder tile.
+pub struct TileDrag {
+    pub id: str = ""
+    pub parent: Option<str> = .None
+    pub group: u64 = 0u64
+    pub point_x: u16 = 0u16
+    pub point_y: u16 = 0u16
+    pub origin_x: u16 = 0u16
+    pub origin_y: u16 = 0u16
+    pub cursor_x: f32 = 0.0
+    pub cursor_y: f32 = 0.0
+    pub grab_x: f32 = 0.0
+    pub grab_y: f32 = 0.0
+    pub insert: Option<u64> = .None
+    pub valid: bool = false
+    pub preview: Option<core.BoardState> = .None
+    pub hover: Option<str> = .None
+    pub hover_since: f64 = 0.0
+    pub dragging: bool = false
+}
+
+pub fn TileDrag.new(id: str, dragging: bool) -> TileDrag {
+    TileDrag {
+        id: id.clone(),
+        parent: .None,
+        group: 0u64,
+        point_x: 0u16,
+        point_y: 0u16,
+        origin_x: 0u16,
+        origin_y: 0u16,
+        cursor_x: 0.0,
+        cursor_y: 0.0,
+        grab_x: 0.0,
+        grab_y: 0.0,
+        insert: .None,
+        valid: false,
+        preview: .None,
+        hover: .None,
+        hover_since: 0.0,
+        dragging: dragging,
+    }
+}
+
+pub fn TileDrag.contains(d: TileDrag, id: str) -> bool {
+    d.id == id
+}
+
+pub fn TileDrag.set_hover(mut d: TileDrag, target: Option<str>, now: f64) -> bool {
+    let previous = d.hover.clone()
+    let changed = match previous {
+        .Some(old) => match target {
+            .Some(next) => old != next
+            .None => true
+        }
+        .None => target.is_some()
+    }
+    d.hover = target.clone()
+    if changed { d.hover_since = now }
+    changed
+}
+
+pub struct GroupDrag {
+    pub group: u64 = 0u64
+    pub slot: u64 = 0u64
+    pub dragging: bool = true
+}
+
+pub fn GroupDrag.new(group: u64, slot: u64) -> GroupDrag {
+    GroupDrag { group: group, slot: slot, dragging: true }
+}
+
+// Board-local section geometry (port of `editor::Section`).
+@derive(Eq)
+pub struct EditorSection {
+    pub index: u64
+    pub header: f32
+    pub top: f32
+    pub grid: Vec<core.Placement>
+    pub cut: Option<u16>
+    pub tray: f32
+    pub bottom: f32
+}
+
+pub fn EditorSection.y(sec: EditorSection, row: u16) -> f32 {
+    let base = sec.top + core.STEP * row.to_f32()
+    match sec.cut {
+        .Some(cut) => if row >= cut { base + sec.tray + core.GAP } else { base }
+        .None => base
+    }
+}
+
+pub fn EditorSection.local_y(sec: EditorSection, y: f32) -> f32 {
+    let local = y - sec.top
+    match sec.cut {
+        .Some(cut) => if local >= core.STEP * cut.to_f32() + sec.tray {
+            local - sec.tray - core.GAP
+        } else {
+            local
+        }
+        .None => local
+    }
+}
+
+@derive(Eq)
+pub struct EditorFocusRect {
+    pub id: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn EditorFocusRect.center(r: EditorFocusRect) -> (f32, f32) {
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+pub fn EditorFocusRect.new(p: core.Placement, y: f32) -> EditorFocusRect {
+    let (w, h) = p.size.pixels()
+    EditorFocusRect {
+        id: p.instance_id.clone(),
+        x: p.anchor_x.to_f32() * core.STEP,
+        y: y,
+        w: w,
+        h: h,
+    }
+}
+
+// History snapshot for undo/redo.
+pub struct LayoutSnapshot {
+    pub board: core.BoardState = core.BoardState {}
+    pub active: Option<str> = .None
+    pub open: Option<str> = .None
+}
+
+pub fn LayoutSnapshot.new(board: core.BoardState, active: Option<str>, open: Option<str>) -> LayoutSnapshot {
+    LayoutSnapshot { board: board.clone(), active: active.clone(), open: open.clone() }
+}
+
+pub struct EditorJump {
+    pub from: str = "#"
+    pub letters: Vec<(str, bool)> = []
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+}
+
+// Complete editor state (port of `editor::Editor` + flyout state).
+pub struct EditorState {
+    pub editing: bool = false
+    pub selected_tiles: Vec<str> = []
+    pub open: Option<str> = .None
+    pub renaming: bool = false
+    pub editing_group: Option<str> = .None
+    pub rename_text: str = ""
+    pub active: Option<str> = .None
+    pub keyboard_focus: bool = false
+    pub sticky_x: Option<f32> = .None
+    pub sticky_y: Option<f32> = .None
+    pub drag: Option<TileDrag> = .None
+    pub group_drag: Option<GroupDrag> = .None
+    pub history: Vec<LayoutSnapshot> = []
+    pub redo_stack: Vec<LayoutSnapshot> = []
+    pub app_view: core.AppView = core.AppView.Grid
+    pub category: Option<str> = .None
+    pub jump: Option<EditorJump> = .None
+    pub notice: str = ""
+    pub tile_style: core.TileStyle = core.TileStyle.IconColor
+    pub tile_accent: Option<u32> = .None
+    pub active_group: Option<str> = .None
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    pub closed_scroll_x: f32 = 0.0
+    pub closed_scroll_y: f32 = 0.0
+    pub setup: Option<SetupStep> = .None
+    pub menu: Option<ContextMenu> = .None
+    pub action: u64 = 0u64
+    pub submenu: Option<ContextMenu> = .None
+    pub collapsed: bool = false
+    pub hot_tile: Option<str> = .None
+    pub hot_group: Option<str> = .None
+    pub marquee_group: Option<u64> = .None
+    pub focus_dirty: bool = false
+}
+
+// UI -> editor messages. Wired by `main.blood` without conflicting with `Msg`.
+pub enum EditorMsg {
+    Cmd(EditorCmd)
+    ToggleEdit
+    SelectTile(str)
+    OpenFolder(str)
+    CloseFolder
+    BeginRename(str)
+    RenameChanged(str)
+    CommitRename
+    OpenMenu(ContextMenu)
+    DismissMenu
+    Cascade(u64)
+    Perform(u64)
+    DragStart(str)
+    DragMove(f32, f32)
+    DragEnd
+    GroupDragStart(str)
+    GroupDragMove(f32)
+    GroupDragEnd
+    KeyNav(i32, i32)
+    OpenCategory(str)
+    CloseCategory
+    OpenJump(str)
+    CloseJump(Option<str>)
+}
+
+pub fn opt_str(value: Option<str>, fallback: str) -> str {
+    match value {
+        .Some(s) => s.clone()
+        .None => fallback.clone()
+    }
+}
+
+pub fn opt_str_eq(value: Option<str>, needle: str) -> bool {
+    match value {
+        .Some(s) => s.clone() == needle
+        .None => false
+    }
+}
+
+pub fn opt_str_some(value: Option<str>) -> Option<str> {
+    value.clone()
+}
+
+pub fn folder_color_name(c: core.FolderColor) -> str {
+    match c {
+        .Default => "Default"
+        .Slate => "Slate"
+        .Blue => "Blue"
+        .Teal => "Teal"
+        .Green => "Green"
+        .Amber => "Amber"
+        .Red => "Red"
+        .Purple => "Purple"
+        .Magenta => "Magenta"
+        .Charcoal => "Charcoal"
+        .Light => "Light"
+    }
+}
+
+pub fn all_folder_colors() -> [core.FolderColor; 11] {
+    [
+        core.FolderColor.Default,
+        core.FolderColor.Slate,
+        core.FolderColor.Blue,
+        core.FolderColor.Teal,
+        core.FolderColor.Green,
+        core.FolderColor.Amber,
+        core.FolderColor.Red,
+        core.FolderColor.Purple,
+        core.FolderColor.Magenta,
+        core.FolderColor.Charcoal,
+        core.FolderColor.Light,
+    ]
+}
+
+pub fn size_caption(size: core.TileSize) -> str {
+    let (w, h) = size.units()
+    "${size.name()} (${w}×${h})"
+}
+
+pub fn checked_label(yes: bool, text: str) -> str {
+    if yes { "✓  ${text}" } else { "     ${text}" }
+}
+
+pub fn editor_app_index(apps: [core.App], key: str) -> Option<u64> {
+    for i in 0..apps.len() {
+        if apps[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn app_supports_live(name: str) -> bool {
+    match name {
+        "Spotify" => true
+        "Weather" => true
+        "Mail" => true
+        "Calendar" => true
+        "Microsoft To Do" => true
+        "Photos" => true
+        "Media Player" => true
+        "Groove Music" => true
+        "YouTube Music" => true
+        _ => false
+    }
+}
+
+pub fn can_expand_tile(board: core.BoardState, apps: [core.App], id: str) -> bool {
+    if folder_of(board, id) is .Some(_) { return true }
+    if app_tile_of(board, id) is .Some(a) {
+        let bound = match a.adapter { .None => false, _ => true }
+        if bound { return true }
+        if editor_app_index(apps, a.key) is .Some(idx) {
+            return app_supports_live(apps[idx].source.name)
+        }
+    }
+    false
+}
+
+// --- Board lookups (pure reads) ---
+
+pub fn folder_of(board: core.BoardState, id: str) -> Option<core.FolderTile> {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => if f.layout.instance_id == id { return .Some(f) }
+                .App(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+pub fn app_tile_of(board: core.BoardState, id: str) -> Option<core.AppTile> {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .App(a) => if a.layout.instance_id == id { return .Some(a) }
+                .Folder(f) => {
+                    for ci in 0..f.children.len() {
+                        if f.children[ci].layout.instance_id == id {
+                            return .Some(f.children[ci].clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn tile_size_of(board: core.BoardState, id: str) -> Option<core.TileSize> {
+    if folder_of(board, id) is .Some(f) { return .Some(f.layout.size) }
+    if app_tile_of(board, id) is .Some(a) { return .Some(a.layout.size) }
+    .None
+}
+
+pub fn folder_color_of(board: core.BoardState, id: str) -> core.FolderColor {
+    if folder_of(board, id) is .Some(f) { return f.color }
+    core.FolderColor.Default
+}
+
+pub fn parent_of(board: core.BoardState, id: str) -> Option<str> {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => {
+                    for ci in 0..f.children.len() {
+                        if f.children[ci].layout.instance_id == id {
+                            return .Some(f.layout.instance_id.clone())
+                        }
+                    }
+                }
+                .App(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+pub fn group_index_of(board: core.BoardState, gid: str) -> Option<u64> {
+    for gi in 0..board.groups.len() {
+        if board.groups[gi].id == gid { return .Some(gi) }
+    }
+    .None
+}
+
+pub fn group_of_tile(board: core.BoardState, id: str) -> Option<u64> {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            if item_id(board.groups[gi].items[ii].clone()) == id { return .Some(gi) }
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => {
+                    for ci in 0..f.children.len() {
+                        if f.children[ci].layout.instance_id == id { return .Some(gi) }
+                    }
+                }
+                .App(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+pub fn item_id(item: core.BoardItem) -> str {
+    match item {
+        .App(a) => a.layout.instance_id.clone()
+        .Folder(f) => f.layout.instance_id.clone()
+    }
+}
+
+pub fn root_ids(board: core.BoardState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            ids.push(item_id(board.groups[gi].items[ii].clone()))
+        }
+    }
+    ids
+}
+
+pub fn editor_title(board: core.BoardState, apps: [core.App], id: str) -> str {
+    if folder_of(board, id) is .Some(f) {
+        if f.label.is_empty() { return "Folder" }
+        return f.label
+    }
+    if app_tile_of(board, id) is .Some(a) {
+        if editor_app_index(apps, a.key) is .Some(idx) {
+            return apps[idx].source.name.clone()
+        }
+    }
+    ""
+}
+
+// --- Board mutations (candidate board passed by value / mut ref) ---
+
+priv fn mutate_resize(mut board: core.BoardState, id: str, size: core.TileSize) -> bool {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .App(a) => {
+                    if a.layout.instance_id == id {
+                        let next = a.clone()
+                        next.layout.size = size
+                        board.groups[gi].items[ii] = core.BoardItem.App(next)
+                        return true
+                    }
+                }
+                .Folder(f) => {
+                    if f.layout.instance_id == id {
+                        let next = f.clone()
+                        next.layout.size = size
+                        board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                        return true
+                    }
+                    for ci in 0..f.children.len() {
+                        if f.children[ci].layout.instance_id == id {
+                            let next = f.clone()
+                            next.children[ci].layout.size = size
+                            board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn mutate_folder_color(mut board: core.BoardState, id: str, color: core.FolderColor) -> bool {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => {
+                    if f.layout.instance_id == id {
+                        let next = f.clone()
+                        next.color = color
+                        board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                        return true
+                    }
+                }
+                .App(_) => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn mutate_folder_label(mut board: core.BoardState, id: str, label: str) -> bool {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => {
+                    if f.layout.instance_id == id {
+                        let next = f.clone()
+                        next.label = label.clone()
+                        board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                        return true
+                    }
+                }
+                .App(_) => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn mutate_group_label(mut board: core.BoardState, gid: str, label: str) -> bool {
+    for gi in 0..board.groups.len() {
+        if board.groups[gi].id == gid {
+            board.groups[gi].label = label.clone()
+            return true
+        }
+    }
+    false
+}
+
+priv fn mutate_app_tile(mut board: core.BoardState, id: str, which: u8, size: core.TileSize, mode: core.BadgeMode, surface: core.TileSurface) -> bool {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .App(a) => {
+                    if a.layout.instance_id == id {
+                        let next = a.clone()
+                        if which == 0u8 { next.live_disabled = !next.live_disabled }
+                        if which == 1u8 { next.badge_mode = mode }
+                        if which == 2u8 { next.surface = surface }
+                        if which == 3u8 { next.layout.size = size }
+                        board.groups[gi].items[ii] = core.BoardItem.App(next)
+                        return true
+                    }
+                }
+                .Folder(f) => {
+                    for ci in 0..f.children.len() {
+                        if f.children[ci].layout.instance_id == id {
+                            let next = f.clone()
+                            if which == 0u8 { next.children[ci].live_disabled = !next.children[ci].live_disabled }
+                            if which == 1u8 { next.children[ci].badge_mode = mode }
+                            if which == 2u8 { next.children[ci].surface = surface }
+                            if which == 3u8 { next.children[ci].layout.size = size }
+                            board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn without_item(items: Vec<core.BoardItem>, remove_index: u64) -> Vec<core.BoardItem> {
+    let out: Vec<core.BoardItem> = []
+    for i in 0..items.len() {
+        if i != remove_index { out.push(items[i].clone()) }
+    }
+    out
+}
+
+pub fn remove_tile(mut board: core.BoardState, id: str) -> bool {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            if item_id(board.groups[gi].items[ii].clone()) == id {
+                board.groups[gi].items = without_item(board.groups[gi].items.clone(), ii)
+                return true
+            }
+        }
+    }
+    // Check folder children.
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => {
+                    for ci in 0..f.children.len() {
+                        if f.children[ci].layout.instance_id == id {
+                            let next = f.clone()
+                            let kids: Vec<core.AppTile> = []
+                            for j in 0..next.children.len() {
+                                if j != ci { kids.push(next.children[j].clone()) }
+                            }
+                            next.children = kids
+                            board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                            return true
+                        }
+                    }
+                }
+                .App(_) => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn find_root_item(board: core.BoardState, id: str) -> Option<(u64, u64)> {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            if item_id(board.groups[gi].items[ii].clone()) == id { return .Some((gi, ii)) }
+        }
+    }
+    .None
+}
+
+priv fn take_root_item(mut board: core.BoardState, id: str) -> Option<core.BoardItem> {
+    let loc = find_root_item(board, id)
+    if loc is .Some(pair) {
+        let (gi, ii) = pair
+        let item = board.groups[gi].items[ii].clone()
+        board.groups[gi].items = without_item(board.groups[gi].items.clone(), ii)
+        return .Some(item)
+    }
+    .None
+}
+
+pub fn create_folder_pair(mut board: core.BoardState, first_id: str, second_id: str) -> Option<str> {
+    let first = app_tile_of(board, first_id)
+    let second = app_tile_of(board, second_id)
+    if first is .None || second is .None { return .None }
+    let .Some(a) = first else { return .None }
+    let .Some(b) = second else { return .None }
+    let placement = a.layout.clone()
+    let fid = "f-${placement.instance_id}"
+    let children: Vec<core.AppTile> = []
+    children.push(a.clone())
+    children.push(b.clone())
+    let folder = core.FolderTile {
+        color: core.FolderColor.Default,
+        layout: core.Placement {
+            instance_id: fid.clone(),
+            anchor_x: placement.anchor_x,
+            anchor_y: placement.anchor_y,
+            order: placement.order,
+            size: placement.size,
+        },
+        label: "",
+        children: children,
+        last_focused_child: .None,
+    }
+    let _ = remove_tile(mut board, second_id)
+    let loc = find_root_item(board, first_id)
+    if loc is .Some(pair) {
+        let (gi, ii) = pair
+        board.groups[gi].items[ii] = core.BoardItem.Folder(folder)
+        return .Some(fid)
+    }
+    .None
+}
+
+priv fn add_tile_to_folder(mut board: core.BoardState, app_id: str, folder_id: str) -> bool {
+    // Check both ends first: a tile taken off the board must have a folder to land in.
+    if app_tile_of(board, app_id).is_none() || folder_of(board, folder_id).is_none() { return false }
+    let taken = take_root_item(mut board, app_id)
+    if taken is .None { return false }
+    let .Some(item) = taken else { return false }
+    match item {
+        .App(a) => {
+            for gi in 0..board.groups.len() {
+                for ii in 0..board.groups[gi].items.len() {
+                    match board.groups[gi].items[ii].clone() {
+                        .Folder(f) => {
+                            if f.layout.instance_id == folder_id {
+                                let next = f.clone()
+                                next.children.push(a.clone())
+                                board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                                return true
+                            }
+                        }
+                        .App(_) => {}
+                    }
+                }
+            }
+        }
+        .Folder(_) => {}
+    }
+    false
+}
+
+priv fn move_out_of_folder(mut board: core.BoardState, id: str) -> bool {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => {
+                    for ci in 0..f.children.len() {
+                        if f.children[ci].layout.instance_id == id {
+                            let next = f.clone()
+                            let child = next.children[ci].clone()
+                            let kids: Vec<core.AppTile> = []
+                            for j in 0..next.children.len() {
+                                if j != ci { kids.push(next.children[j].clone()) }
+                            }
+                            next.children = kids
+                            board.groups[gi].items[ii] = core.BoardItem.Folder(next)
+                            let tile = child.clone()
+                            tile.layout.anchor_x = 0u16
+                            tile.layout.anchor_y = 0u16
+                            if board.groups.is_empty() {
+                                board.groups.push(core.TileGroup { id: "group-1", label: "", items: [] })
+                            }
+                            board.groups[0].items.push(core.BoardItem.App(tile))
+                            return true
+                        }
+                    }
+                }
+                .App(_) => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn ungroup_folder_into(mut board: core.BoardState, id: str) -> Option<str> {
+    for gi in 0..board.groups.len() {
+        for ii in 0..board.groups[gi].items.len() {
+            match board.groups[gi].items[ii].clone() {
+                .Folder(f) => {
+                    if f.layout.instance_id != id { continue }
+                    let out: Vec<core.BoardItem> = []
+                    let first = ""
+                    for j in 0..board.groups[gi].items.len() {
+                        let item = board.groups[gi].items[j].clone()
+                        let is_target = false
+                        match item.clone() {
+                            .Folder(ff) => if ff.layout.instance_id == id { is_target = true }
+                            .App(_) => {}
+                        }
+                        if is_target {
+                            let base = f.layout.clone()
+                            for ci in 0..f.children.len() {
+                                let child = f.children[ci].clone()
+                                child.layout.anchor_x = base.anchor_x
+                                child.layout.anchor_y = base.anchor_y + ci.to_u16() * 2u16
+                                if first.is_empty() { first = child.layout.instance_id.clone() }
+                                out.push(core.BoardItem.App(child))
+                            }
+                        } else {
+                            out.push(item)
+                        }
+                    }
+                    board.groups[gi].items = out
+                    if first.is_empty() { return .None }
+                    return .Some(first)
+                }
+                .App(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn next_group_id(board: core.BoardState) -> str {
+    let n = board.groups.len() + 1u64
+    let id = "group-${n}"
+    let taken = group_index_of(board, id).is_some()
+    if taken { return "group-${n + 1u64}" }
+    id
+}
+
+priv fn make_group_from(mut board: core.BoardState, id: str) -> Option<str> {
+    let taken = take_root_item(mut board, id)
+    if taken is .None { return .None }
+    let .Some(item) = taken else { return .None }
+    let gid = next_group_id(board)
+    let items: Vec<core.BoardItem> = []
+    items.push(item)
+    board.groups.push(core.TileGroup { id: gid.clone(), label: "", items: items })
+    .Some(gid)
+}
+
+priv fn move_tile_to_group(mut board: core.BoardState, id: str, gid: str) -> bool {
+    if group_index_of(board, gid) is .None { return false }
+    let taken = take_root_item(mut board, id)
+    if taken is .None { return false }
+    let .Some(item) = taken else { return false }
+    if group_index_of(board, gid) is .Some(gi) {
+        board.groups[gi].items.push(item)
+        return true
+    }
+    false
+}
+
+priv fn merge_group_above(mut board: core.BoardState, gid: str) -> Option<str> {
+    let idx = group_index_of(board, gid)
+    if idx is .None { return .None }
+    let .Some(gi) = idx else { return .None }
+    if gi == 0u64 { return .None }
+    let prev_id = board.groups[gi - 1u64].id.clone()
+    let items = board.groups[gi].items.clone()
+    for j in 0..items.len() {
+        board.groups[gi - 1u64].items.push(items[j].clone())
+    }
+    let out: Vec<core.TileGroup> = []
+    for j in 0..board.groups.len() {
+        if j != gi { out.push(board.groups[j].clone()) }
+    }
+    board.groups = out
+    .Some(prev_id)
+}
+
+priv fn reorder_group_to(mut board: core.BoardState, gid: str, to: u64) -> bool {
+    let idx = group_index_of(board, gid)
+    if idx is .None { return false }
+    let .Some(gi) = idx else { return false }
+    if to >= board.groups.len() || gi == to { return false }
+    let moved = board.groups[gi].clone()
+    let out: Vec<core.TileGroup> = []
+    for j in 0..board.groups.len() {
+        if j == gi { continue }
+        if out.len() == to { out.push(moved.clone()) }
+        out.push(board.groups[j].clone())
+    }
+    if out.len() < board.groups.len() { out.push(moved) }
+    board.groups = out
+    true
+}
+
+priv fn project_group(mut board: core.BoardState, gi: u64) -> bool {
+    let placements: Vec<core.Placement> = []
+    for j in 0..board.groups[gi].items.len() {
+        placements.push(board.groups[gi].items[j].layout_ref().to_owned())
+    }
+    let projected = core.project_grid(placements.view_of(), board.columns)
+    for j in 0..board.groups[gi].items.len() {
+        if j >= projected.len() { continue }
+        match board.groups[gi].items[j].clone() {
+            .App(a) => {
+                let next = a.clone()
+                next.layout.anchor_x = projected[j].anchor_x
+                next.layout.anchor_y = projected[j].anchor_y
+                board.groups[gi].items[j] = core.BoardItem.App(next)
+            }
+            .Folder(f) => {
+                let next = f.clone()
+                next.layout.anchor_x = projected[j].anchor_x
+                next.layout.anchor_y = projected[j].anchor_y
+                board.groups[gi].items[j] = core.BoardItem.Folder(next)
+            }
+        }
+    }
+    true
+}
+
+// --- Editor state operations ---
+
+pub fn EditorState.set_editing(mut e: EditorState, on: bool) {
+    e.editing = on
+    let empty: Vec<str> = []
+    e.selected_tiles = empty
+    e.drag = .None
+    e.marquee_group = .None
+    if on { e.collapsed = false }
+}
+
+pub fn EditorState.pointer_press(mut e: EditorState) {
+    e.keyboard_focus = false
+    e.active = .None
+    let clear = match e.drag.clone() {
+        .Some(d) => !d.dragging
+        .None => false
+    }
+    if clear { e.drag = .None }
+}
+
+pub fn EditorState.selected_contains(e: EditorState, id: str) -> bool {
+    for i in 0..e.selected_tiles.len() {
+        if e.selected_tiles[i] == id { return true }
+    }
+    false
+}
+
+pub fn EditorState.toggle_tile(mut e: EditorState, id: str) {
+    let out: Vec<str> = []
+    let existed = false
+    for i in 0..e.selected_tiles.len() {
+        if e.selected_tiles[i] == id {
+            existed = true
+        } else {
+            out.push(e.selected_tiles[i].clone())
+        }
+    }
+    if !existed { out.push(id.clone()) }
+    e.selected_tiles = out
+    e.active = .Some(id.clone())
+}
+
+pub fn EditorState.remember(mut e: EditorState, id: str, board: core.BoardState) {
+    if !opt_str_eq(e.active, id) {
+        let parent = parent_of(board, id)
+        let rects = focus_rects(e, board, parent)
+        for i in 0..rects.len() {
+            if rects[i].id == id {
+                let (cx, cy) = EditorFocusRect.center(rects[i])
+                e.sticky_x = .Some(cx)
+                e.sticky_y = .Some(cy)
+            }
+        }
+    }
+    e.active = .Some(id.clone())
+}
+
+pub fn EditorState.dimmed(e: EditorState, board: core.BoardState, id: str) -> bool {
+    match e.open.clone() {
+        .Some(open_id) => open_id != id && find_root_item(board, id) is .Some(_)
+        .None => false
+    }
+}
+
+pub fn EditorState.close_folder(mut e: EditorState, board: core.BoardState) {
+    e.renaming = false
+    e.editing_group = .None
+    match e.open.clone() {
+        .Some(id) => {
+            e.open = .None
+            e.active = .Some(id)
+            e.scroll_x = e.closed_scroll_x
+            e.scroll_y = e.closed_scroll_y
+        }
+        .None => {}
+    }
+}
+
+pub fn EditorState.open_folder(mut e: EditorState, board: core.BoardState, id: str) {
+    let folder = folder_of(board, id)
+    if folder is .None { return }
+    let .Some(f) = folder else { return }
+    if e.open is .None {
+        e.closed_scroll_x = e.scroll_x
+        e.closed_scroll_y = e.scroll_y
+    }
+    e.open = .Some(id.clone())
+    e.renaming = false
+    e.editing_group = .None
+    match f.last_focused_child {
+        .Some(child) => e.active = .Some(child)
+        .None => if f.children.len() > 0u64 { e.active = .Some(f.children[0].layout.instance_id.clone()) }
+    }
+}
+
+pub fn EditorState.toggle_folder(mut e: EditorState, board: core.BoardState, id: str) {
+    if opt_str_eq(e.open, id) {
+        e.close_folder(board)
+    } else {
+        e.open_folder(board, id)
+    }
+}
+
+pub fn EditorState.begin_rename(mut e: EditorState, board: core.BoardState, id: str) {
+    if !opt_str_eq(e.open, id) {
+        e.open_folder(board, id)
+    }
+    if folder_of(board, id) is .Some(f) {
+        e.renaming = true
+        e.editing_group = .None
+        e.open = .Some(id.clone())
+        e.rename_text = f.label
+    }
+}
+
+pub fn EditorState.begin_rename_group(mut e: EditorState, board: core.BoardState, gid: str) {
+    if group_index_of(board, gid) is .Some(gi) {
+        e.renaming = true
+        e.editing_group = .Some(gid.clone())
+        e.rename_text = board.groups[gi].label.clone()
+    }
+}
+
+pub fn EditorState.finish_rename(mut e: EditorState) {
+    if !e.renaming { return }
+    e.renaming = false
+    e.rename_text = ""
+    e.editing_group = .None
+}
+
+pub fn EditorState.cancel_rename(mut e: EditorState) {
+    e.renaming = false
+    e.rename_text = ""
+    e.editing_group = .None
+}
+
+pub fn EditorState.open_category(mut e: EditorState, name: str) {
+    e.category = .Some(name.clone())
+}
+
+pub fn EditorState.close_category(mut e: EditorState) {
+    e.category = .None
+}
+
+pub fn EditorState.open_jump(mut e: EditorState, apps: [core.App], from: str) {
+    e.jump = .Some(EditorJump {
+        from: from.clone(),
+        letters: jump_letters(apps),
+        scroll_x: e.scroll_x,
+        scroll_y: e.scroll_y,
+    })
+}
+
+pub fn EditorState.close_jump(mut e: EditorState, target: Option<str>) {
+    match e.jump.clone() {
+        .Some(j) => {
+            if target is .Some(t) {
+                let active = false
+                for i in 0..j.letters.len() {
+                    if j.letters[i].0 == t && j.letters[i].1 { active = true }
+                }
+                if !active { return }
+            }
+            if target is .None {
+                e.scroll_x = j.scroll_x
+                e.scroll_y = j.scroll_y
+            }
+            e.jump = .None
+        }
+        .None => {}
+    }
+}
+
+// --- History and commands ---
+
+pub fn EditorState.record(mut e: EditorState, old: core.BoardState) {
+    let snap = LayoutSnapshot.new(old.clone(), e.active.clone(), e.open.clone())
+    e.history.push(snap)
+    let empty: Vec<LayoutSnapshot> = []
+    e.redo_stack = empty
+}
+
+pub fn EditorState.undo(mut e: EditorState, board: core.BoardState) -> core.BoardState {
+    if e.history.is_empty() {
+        e.notice = "Nothing to undo"
+        return board.clone()
+    }
+    let last = e.history.len() - 1u64
+    let snap = e.history[last].clone()
+    let kept: Vec<LayoutSnapshot> = []
+    for i in 0..last { kept.push(e.history[i].clone()) }
+    e.history = kept
+    e.redo_stack.push(LayoutSnapshot.new(board.clone(), e.active.clone(), e.open.clone()))
+    e.active = snap.active
+    e.open = snap.open
+    e.editing_group = .None
+    let empty: Vec<str> = []
+    e.selected_tiles = empty
+    e.drag = .None
+    e.renaming = false
+    e.notice = "Change undone"
+    snap.board.clone()
+}
+
+pub fn EditorState.redo(mut e: EditorState, board: core.BoardState) -> core.BoardState {
+    if e.redo_stack.is_empty() {
+        e.notice = "Nothing to redo"
+        return board.clone()
+    }
+    let last = e.redo_stack.len() - 1u64
+    let snap = e.redo_stack[last].clone()
+    let kept: Vec<LayoutSnapshot> = []
+    for i in 0..last { kept.push(e.redo_stack[i].clone()) }
+    e.redo_stack = kept
+    e.history.push(LayoutSnapshot.new(board.clone(), e.active.clone(), e.open.clone()))
+    e.active = snap.active
+    e.open = snap.open
+    e.editing_group = .None
+    let empty: Vec<str> = []
+    e.selected_tiles = empty
+    e.drag = .None
+    e.renaming = false
+    e.notice = "Change redone"
+    snap.board.clone()
+}
+
+pub fn EditorState.execute(mut e: EditorState, mut board: core.BoardState, apps: [core.App], cmd: EditorCmd) -> core.BoardState {
+    let before = board.clone()
+    match cmd {
+        .Undo => return e.undo(board.clone())
+        .Redo => return e.redo(board.clone())
+        .SetAppView(view) => {
+            e.app_view = view
+            e.notice = "View changed"
+            return board.clone()
+        }
+        .ImportStart => {
+            e.notice = "Imported pins from Windows Start"
+            return board.clone()
+        }
+        .Launch(id) => {
+            e.active = .Some(id.clone())
+            e.notice = "Opened"
+            return board.clone()
+        }
+        .LaunchAdmin(id) => {
+            e.active = .Some(id.clone())
+            e.notice = "Opened as administrator"
+            return board.clone()
+        }
+        .Reveal(_) => {
+            e.notice = "Opened file location"
+            return board.clone()
+        }
+        .EditLayout => {
+            e.set_editing(true)
+            return board.clone()
+        }
+        .DoneEditing => {
+            e.set_editing(false)
+            e.notice = "Done editing"
+            return board.clone()
+        }
+        .Open(id) => {
+            if folder_of(board, id) is .Some(_) {
+                e.open_folder(board, id)
+            } else {
+                e.active = .Some(id.clone())
+                e.notice = "Opened"
+            }
+            return board.clone()
+        }
+        .Rename(id) => {
+            if folder_of(board, id) is .Some(_) {
+                e.begin_rename(board, id)
+            } else if folder_of(board, id) is .None {
+                e.begin_rename_group(board, id)
+            }
+            return board.clone()
+        }
+        .PickBackground => {
+            e.tile_style = core.TileStyle.BackgroundImage
+            e.notice = "Background image selected"
+            return board.clone()
+        }
+        .ResetBackground => {
+            e.tile_style = core.TileStyle.BackgroundImage
+            e.notice = "Background reset"
+            return board.clone()
+        }
+        .Organize(_) => {
+            return board.clone()
+        }
+        .Cancel => {
+            e.setup = .None
+            e.notice = "Cancelled"
+            return board.clone()
+        }
+        .Pin(key) => {
+            if board.pin(key) is .Some(id) {
+                e.record(before)
+                e.active = .Some(id)
+                e.notice = "Pinned"
+            }
+            return board.clone()
+        }
+        .Unpin(id) => {
+            if remove_tile(mut board, id) {
+                e.record(before)
+                if opt_str_eq(e.active, id) { e.active = .None }
+                if opt_str_eq(e.open, id) { e.open = .None }
+                e.notice = "Unpinned"
+            }
+            return board.clone()
+        }
+        .UnpinSelection => {
+            let ids = e.selected_tiles.clone()
+            let changed = false
+            for i in 0..ids.len() {
+                if remove_tile(mut board, ids[i]) { changed = true }
+            }
+            if changed {
+                e.record(before)
+                let empty: Vec<str> = []
+                e.selected_tiles = empty
+                e.notice = "Unpinned selected"
+            }
+            return board.clone()
+        }
+        .ToggleFolder(name) => {
+            for i in 0..FOLDER_NAMES.len() {
+                if FOLDER_NAMES[i] == name {
+                    board.bottom_folders[i] = !board.bottom_folders[i]
+                }
+            }
+            return board.clone()
+        }
+        .Resize(id, size) => {
+            if mutate_resize(mut board, id, size) {
+                e.record(before)
+                e.notice = "Resized to ${size.name()}"
+            }
+            return board.clone()
+        }
+        .SetTileStyle(style) => {
+            e.tile_style = style
+            e.notice = "Tile style changed"
+            return board.clone()
+        }
+        .SetFolderColor(id, color) => {
+            if mutate_folder_color(mut board, id, color) {
+                e.record(before)
+                e.notice = "Folder color changed"
+            }
+            return board.clone()
+        }
+        .CreateFolder(a, b) => {
+            if create_folder_pair(mut board, a, b) is .Some(fid) {
+                e.record(before)
+                e.active = .Some(fid)
+                e.notice = "Folder created"
+            }
+            return board.clone()
+        }
+        .RenameFolder(id, label) => {
+            if mutate_folder_label(mut board, id, label) {
+                e.record(before)
+                e.notice = "Folder renamed"
+            }
+            return board.clone()
+        }
+        .UngroupFolder(id) => {
+            if ungroup_folder_into(mut board, id) is .Some(first) {
+                e.record(before)
+                e.active = .Some(first)
+                e.notice = "Folder ungrouped"
+            }
+            return board.clone()
+        }
+        .NewGroup(id) => {
+            if make_group_from(mut board, id) is .Some(gid) {
+                e.record(before)
+                e.active_group = .Some(gid)
+                e.notice = "Group created"
+            }
+            return board.clone()
+        }
+        .RenameGroup(gid, label) => {
+            if mutate_group_label(mut board, gid, label) {
+                e.record(before)
+                e.notice = "Group renamed"
+            }
+            return board.clone()
+        }
+        .MoveToGroup(id, gid) => {
+            if move_tile_to_group(mut board, id, gid) {
+                e.record(before)
+                e.notice = "Moved to group"
+            }
+            return board.clone()
+        }
+        .MergeAbove(gid) => {
+            if merge_group_above(mut board, gid) is .Some(prev) {
+                e.record(before)
+                e.active_group = .Some(prev)
+                e.notice = "Groups merged"
+            }
+            return board.clone()
+        }
+        .ToggleLive(id) => {
+            if mutate_app_tile(mut board, id, 0u8, core.TileSize.Medium, core.BadgeMode.Dot, core.TileSurface.Accent) {
+                e.record(before)
+                e.notice = "Live tile updated"
+            }
+            return board.clone()
+        }
+        .ToggleBadgeMode(id, mode) => {
+            if mutate_app_tile(mut board, id, 1u8, core.TileSize.Medium, mode, core.TileSurface.Accent) {
+                e.record(before)
+                e.notice = "Badge updated"
+            }
+            return board.clone()
+        }
+        .SetSurface(id, surf) => {
+            if mutate_app_tile(mut board, id, 2u8, core.TileSize.Medium, core.BadgeMode.Dot, surf) {
+                e.record(before)
+                e.notice = "Surface changed"
+            }
+            return board.clone()
+        }
+        .Front(id) => {
+            if group_of_tile(board, id) is .Some(gi) {
+                let loc = find_root_item(board, id)
+                if loc is .Some(pair) {
+                    let (g, j) = pair
+                    match board.groups[g].items[j].clone() {
+                        .App(a) => {
+                            let n = a.clone()
+                            n.layout.anchor_x = 0u16
+                            n.layout.anchor_y = 0u16
+                            board.groups[g].items[j] = core.BoardItem.App(n)
+                        }
+                        .Folder(f) => {
+                            let n = f.clone()
+                            n.layout.anchor_x = 0u16
+                            n.layout.anchor_y = 0u16
+                            board.groups[g].items[j] = core.BoardItem.Folder(n)
+                        }
+                    }
+                    let _ = project_group(mut board, g)
+                    e.record(before)
+                    e.active = .Some(id.clone())
+                    e.notice = "Moved to front"
+                }
+            }
+            return board.clone()
+        }
+        .Out(id) => {
+            if move_out_of_folder(mut board, id) {
+                e.record(before)
+                e.active = .Some(id.clone())
+                e.notice = "Moved to board"
+            }
+            return board.clone()
+        }
+        .AddToFolder(app_id, folder_id) => {
+            if add_tile_to_folder(mut board, app_id, folder_id) {
+                e.record(before)
+                e.notice = "Added to folder"
+            }
+            return board.clone()
+        }
+        .IntoFolder(app_id, folder_id) => {
+            if add_tile_to_folder(mut board, app_id, folder_id) {
+                e.record(before)
+                e.notice = "Moved to folder"
+            }
+            return board.clone()
+        }
+        .GroupSelection => {
+            let ids = e.selected_tiles.clone()
+            if ids.len() >= 2u64 {
+                if create_folder_pair(mut board, ids[0], ids[1]) is .Some(fid) {
+                    for k in 2..ids.len() {
+                        let _ = add_tile_to_folder(mut board, ids[k], fid)
+                    }
+                    e.record(before)
+                    e.active = .Some(fid)
+                    e.notice = "Folder created"
+                }
+            }
+            return board.clone()
+        }
+        .MoveGroupUp(gid) => {
+            if group_index_of(board, gid) is .Some(gi) {
+                if gi > 0u64 {
+                    if reorder_group_to(mut board, gid, gi - 1u64) {
+                        e.record(before)
+                        e.active_group = .Some(gid.clone())
+                        e.notice = "Group moved"
+                    }
+                }
+            }
+            return board.clone()
+        }
+        .MoveGroupDown(gid) => {
+            if group_index_of(board, gid) is .Some(gi) {
+                if gi + 1u64 < board.groups.len() {
+                    if reorder_group_to(mut board, gid, gi + 1u64) {
+                        e.record(before)
+                        e.active_group = .Some(gid.clone())
+                        e.notice = "Group moved"
+                    }
+                }
+            }
+            return board.clone()
+        }
+        .NewGroupBelow(gid) => {
+            if group_index_of(board, gid) is .Some(gi) {
+                let g = core.TileGroup { id: next_group_id(board), label: "", items: [] }
+                let nid = g.id.clone()
+                let out: Vec<core.TileGroup> = []
+                for j in 0..board.groups.len() {
+                    out.push(board.groups[j].clone())
+                    if j == gi { out.push(g.clone()) }
+                }
+                board.groups = out
+                e.record(before)
+                e.active_group = .Some(nid)
+                e.notice = "Group created"
+            }
+            return board.clone()
+        }
+    }
+    board.clone()
+}
+
+// --- Geometry / keyboard navigation helpers ---
+
+pub fn abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+pub fn section_rows(grid: [core.Placement]) -> u16 {
+    let top: u16 = 0u16
+    for i in 0..grid.len() {
+        let end = grid[i].anchor_y + grid[i].size.units().1
+        if end > top { top = end }
+    }
+    top
+}
+
+pub fn placements_of_group(group: core.TileGroup, cols: u16) -> Vec<core.Placement> {
+    let raw: Vec<core.Placement> = []
+    for i in 0..group.items.len() {
+        raw.push(group.items[i].layout_ref().to_owned())
+    }
+    core.project_grid(raw.view_of(), cols)
+}
+
+pub fn placements_of_folder(folder: core.FolderTile, cols: u16) -> Vec<core.Placement> {
+    let raw: Vec<core.Placement> = []
+    for i in 0..folder.children.len() {
+        raw.push(folder.children[i].layout.clone())
+    }
+    core.project_grid(raw.view_of(), cols)
+}
+
+pub fn show_group_header(e: EditorState, group: core.TileGroup) -> bool {
+    !group.label.trim().is_empty()
+        || e.editing
+        || opt_str_eq(e.editing_group, group.id)
+        || e.group_drag.is_some()
+        || e.drag.is_some()
+}
+
+/// The first row below an open folder's tray, or `.None` when `folder` is not in `grid`. Tiles
+/// that straddle that row move below the tray; complete earlier rows keep their places.
+pub fn tray_row(mut grid: Vec<core.Placement>, folder: str, cols: u16) -> Option<u16> {
+    let cut: u16 = 0u16
+    let found = false
+    for i in 0..grid.len() {
+        if grid[i].instance_id == folder {
+            cut = grid[i].anchor_y + grid[i].size.units().1
+            found = true
+        }
+    }
+    if !found { return .None }
+    let used: Vec<core.Placement> = []
+    let crossing: Vec<u64> = []
+    for i in 0..grid.len() {
+        if grid[i].anchor_y < cut && grid[i].anchor_y + grid[i].size.units().1 > cut {
+            crossing.push(i)
+        } else {
+            used.push(grid[i].clone())
+        }
+    }
+    for k in 0..crossing.len() {
+        let p = grid[crossing[k]].clone()
+        p.anchor_y = cut
+        if !p.fit(cols, used.view_of()) { return .None }
+        used.push(p.clone())
+        grid[crossing[k]] = p
+    }
+    .Some(cut)
+}
+
+pub fn EditorState.sections(e: EditorState, board: core.BoardState) -> Vec<EditorSection> {
+    let out: Vec<EditorSection> = []
+    let header: f32 = 0.0
+    let cols = board.columns
+    for gi in 0..board.groups.len() {
+        let g = board.groups[gi].clone()
+        let top = header + if show_group_header(e, g.clone()) { GROUP_CONTENT } else { 0.0 }
+        let grid = placements_of_group(g.clone(), cols)
+        let cut: Option<u16> = .None
+        let tray: f32 = 0.0
+        if e.open.clone() is .Some(open_id) {
+            cut = tray_row(mut grid, open_id, cols)
+            if cut.is_some() && folder_of(board, open_id) is .Some(f) {
+                let kids = placements_of_folder(f, cols)
+                tray = CONTENT + core.span_px(std.num.max(section_rows(kids.view_of()), 1u16))
+            }
+        }
+        let used_rows = section_rows(grid.view_of())
+        match cut {
+            .Some(c) => if c > used_rows { used_rows = c }
+            .None => {}
+        }
+        let bottom = top + std.f32.max(core.span_px(used_rows), 0.0)
+        if cut is .Some(_) { bottom += tray + core.GAP }
+        out.push(EditorSection {
+            index: gi,
+            header: header,
+            top: top,
+            grid: grid,
+            cut: cut,
+            tray: tray,
+            bottom: bottom,
+        })
+        header = bottom + GROUP_GAP
+    }
+    out
+}
+
+pub fn focus_rects(e: EditorState, board: core.BoardState, parent: Option<str>) -> Vec<EditorFocusRect> {
+    let rects: Vec<EditorFocusRect> = []
+    let cols = board.columns
+    match parent {
+        .Some(pid) => {
+            if folder_of(board, pid) is .Some(f) {
+                let grid = placements_of_folder(f, cols)
+                let top = CONTENT
+                for i in 0..grid.len() {
+                    let p = grid[i].clone()
+                    let rect = EditorFocusRect {
+                        id: p.instance_id.clone(),
+                        x: p.anchor_x.to_f32() * core.STEP,
+                        y: top + p.anchor_y.to_f32() * core.STEP,
+                        w: p.size.pixels().0,
+                        h: p.size.pixels().1,
+                    }
+                    rects.push(rect)
+                }
+            }
+        }
+        .None => {
+            let secs = e.sections(board)
+            for si in 0..secs.len() {
+                let sec = secs[si].clone()
+                for i in 0..sec.grid.len() {
+                    let p = sec.grid[i].clone()
+                    rects.push(EditorFocusRect.new(p, sec.y(p.anchor_y)))
+                }
+            }
+        }
+    }
+    rects
+}
+
+pub fn neighbor_rect(rects: [EditorFocusRect], from_id: str, dx: i32, dy: i32, sticky_x: f32, sticky_y: f32) -> Option<EditorFocusRect> {
+    let found = false
+    let fx: f32 = 0.0
+    let fy: f32 = 0.0
+    for i in 0..rects.len() {
+        if rects[i].id == from_id {
+            let (cx, cy) = EditorFocusRect.center(rects[i])
+            fx = cx
+            fy = cy
+            found = true
+        }
+    }
+    if !found { return .None }
+    let best: Option<EditorFocusRect> = .None
+    let best_score: f32 = 1000000000.0
+    for i in 0..rects.len() {
+        let r = rects[i].clone()
+        if r.id == from_id { continue }
+        let (cx, cy) = EditorFocusRect.center(r)
+        let ox = cx - fx
+        let oy = cy - fy
+        let ok = true
+        let primary: f32 = 0.0
+        let secondary: f32 = 0.0
+        if dx > 0 {
+            ok = ox > 1.0
+            primary = ox
+            secondary = oy.abs()
+        } else if dx < 0 {
+            ok = ox < -1.0
+            primary = -ox
+            secondary = oy.abs()
+        } else if dy > 0 {
+            ok = oy > 1.0
+            primary = oy
+            secondary = ox.abs()
+        } else if dy < 0 {
+            ok = oy < -1.0
+            primary = -oy
+            secondary = ox.abs()
+        } else {
+            ok = false
+        }
+        if !ok { continue }
+        let sticky = if dy != 0 { sticky_x } else { sticky_y }
+        let aligned = if dy != 0 { cx } else { cy }
+        let score = primary + secondary * 0.35 + (aligned - sticky).abs() * 0.6
+        if score < best_score {
+            best = .Some(r)
+            best_score = score
+        }
+    }
+    best
+}
+
+pub fn EditorState.enter_pins(mut e: EditorState, board: core.BoardState, down: bool) -> Option<str> {
+    e.keyboard_focus = true
+    match e.open.clone() {
+        .Some(pid) => {
+            let rects = focus_rects(e, board, .Some(pid))
+            if rects.len() == 0u64 { return .None }
+            if down { return .Some(rects[0].id.clone()) }
+            return .Some(rects[rects.len() - 1u64].id.clone())
+        }
+        .None => {}
+    }
+    let rects = focus_rects(e, board, .None)
+    if rects.len() == 0u64 { return .None }
+    if down { return .Some(rects[0].id.clone()) }
+    .Some(rects[rects.len() - 1u64].id.clone())
+}
+
+pub fn EditorState.arrow_tile(mut e: EditorState, board: core.BoardState, id: str, dx: i32, dy: i32) -> Option<str> {
+    let parent: Option<str> = e.open.clone()
+    if e.editing && find_root_item(board, id) is .Some(_) { parent = .None }
+    if opt_str_eq(parent.clone(), id) {
+        if dy > 0 { return .Some(id.clone()) }
+        return .None
+    }
+    let rects = focus_rects(e, board, parent.clone())
+    let found = false
+    let fx: f32 = 0.0
+    let fy: f32 = 0.0
+    for i in 0..rects.len() {
+        if rects[i].id == id {
+            let (cx, cy) = EditorFocusRect.center(rects[i])
+            fx = cx
+            fy = cy
+            found = true
+        }
+    }
+    if !found { return .None }
+    let sticky = if dy != 0 {
+        match e.sticky_x { .Some(x) => x, .None => fx }
+    } else {
+        match e.sticky_y { .Some(y) => y, .None => fy }
+    }
+    let next = neighbor_rect(rects.view_of(), id, dx, dy, sticky, sticky)
+    if next is .Some(r) {
+        if dy != 0 { e.sticky_x = .Some(sticky) } else { e.sticky_y = .Some(sticky) }
+        e.active = .Some(r.id.clone())
+        return .Some(r.id)
+    }
+    if dy < 0 {
+        match parent {
+            .Some(pid) => {
+                e.active = .Some(pid.clone())
+                return .Some(pid)
+            }
+            .None => {
+                e.active = .None
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// The A-Z index bucket of `app`; accented Latin names fold to their base letter.
+pub fn app_letter(app: core.App) -> str {
+    apps_initial(app.source.name)
+}
+
+pub fn jump_letters(apps: [core.App]) -> Vec<(str, bool)> {
+    apps_letter_index(apps)
+}
+
+pub fn jump_step(letters: Vec<(str, bool)>, current: str, dx: i32, dy: i32) -> Option<str> {
+    let len = letters.len()
+    if len == 0u64 { return .None }
+    let at: u64 = 0u64
+    for i in 0..len {
+        if letters[i].0 == current { at = i }
+    }
+    let step: i32 = if dx < 0 { -1 } else if dx > 0 { 1 } else if dy < 0 { -4 } else if dy > 0 { 4 } else { 1 }
+    let k = at.to_i32() + step
+    while k >= 0i32 && k < len.to_i32() {
+        let i = k.to_u64()
+        if letters[i].1 { return .Some(letters[i].0.clone()) }
+        k += step
+    }
+    .None
+}
+
+pub fn snap_axis(v: f32, max: u16, old: Option<u16>) -> u16 {
+    match old {
+        .Some(n) => {
+            if n <= max && (v - n.to_f32() * core.STEP).abs() <= core.STEP / 2.0 + HYSTERESIS {
+                return n
+            }
+        }
+        .None => {}
+    }
+    let raw = (v / core.STEP + 0.5).to_i32()
+    let hi = max.to_i32()
+    let clamped = if raw < 0i32 { 0i32 } else if raw > hi { hi } else { raw }
+    clamped.to_u16()
+}
+
+pub fn snap_point(span: (u16, u16), cols: u16, x: f32, y: f32, previous: Option<(u16, u16)>) -> (u16, u16) {
+    let (w, h) = span
+    let max_x = if cols > w { cols - w } else { 0u16 }
+    let max_y = std.u16.MAX - h
+    let old_x: Option<u16> = .None
+    let old_y: Option<u16> = .None
+    match previous {
+        .Some(p) => {
+            let (px, py) = p
+            old_x = .Some(px)
+            old_y = .Some(py)
+        }
+        .None => {}
+    }
+    (snap_axis(x, max_x, old_x), snap_axis(y, max_y, old_y))
+}
+
+// --- Context menu builders ---
+
+pub fn build_view_menu(board: core.BoardState, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("All apps view", x, y)
+    let cats = [core.AppView.Category, core.AppView.Grid, core.AppView.List]
+    for i in 0..cats.len() {
+        let view = cats[i]
+        menu.push(MenuChoice.new(checked_label(view == board.app_view, view.name()), EditorCmd.SetAppView(view)))
+    }
+    menu
+}
+
+pub fn build_folder_colors_menu(ids: [str], board: core.BoardState, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("Folder color", x, y)
+    let colors = all_folder_colors()
+    let first = if ids.len() > 0u64 { ids[0].clone() } else { "" }
+    for i in 0..colors.len() {
+        let color = colors[i]
+        let all = ids.len() > 0u64
+        for k in 0..ids.len() {
+            if folder_color_of(board, ids[k]) != color { all = false }
+        }
+        let label = checked_label(all, folder_color_name(color))
+        menu.push(MenuChoice.new(label, EditorCmd.SetFolderColor(first.clone(), color)))
+    }
+    menu
+}
+
+pub fn build_resize_menu(id: str, current: core.TileSize, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("Resize", x, y)
+    for i in 0..ALL_SIZES.len() {
+        let size = ALL_SIZES[i]
+        menu.push(MenuChoice.new(checked_label(size == current, size_caption(size)), EditorCmd.Resize(id.clone(), size)))
+    }
+    menu
+}
+
+pub fn build_styles_menu(id: str, editor: EditorState, is_app: bool, surface: Option<core.TileSurface>, x: f32, y: f32) -> ContextMenu {
+    let title = if is_app { "Appearance" } else { "Tile style" }
+    let menu = ContextMenu.new(title, x, y)
+    if is_app && surface is .Some(s) {
+        menu.push(MenuChoice.new(checked_label(s == core.TileSurface.Accent, "App color"), EditorCmd.SetSurface(id.clone(), core.TileSurface.Accent)))
+        menu.push(MenuChoice.new(checked_label(s == core.TileSurface.Light, "Light surface"), EditorCmd.SetSurface(id.clone(), core.TileSurface.Light)))
+    }
+    let styles = [core.TileStyle.IconColor, core.TileStyle.Accent, core.TileStyle.Transparent, core.TileStyle.BackgroundImage]
+    let names = ["Icon colors", "Single accent color", "Transparent", "Background image (WP 8.1)"]
+    for i in 0..styles.len() {
+        menu.push(MenuChoice.new(checked_label(editor.tile_style == styles[i], names[i]), EditorCmd.SetTileStyle(styles[i])))
+    }
+    menu.push(MenuChoice.new("Accent color", EditorCmd.SetTileStyle(core.TileStyle.Accent)))
+    menu.push(MenuChoice.new("Choose background image", EditorCmd.PickBackground))
+    menu.push(MenuChoice.new("Reset to default image", EditorCmd.ResetBackground))
+    menu
+}
+
+pub fn build_organize_menu(editor: EditorState, board: core.BoardState, apps: [core.App], id: str, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("Organize", x, y)
+    let folder = folder_of(board, id).is_some()
+    let parent = parent_of(board, id)
+    menu.push(MenuChoice.new("Move to front", EditorCmd.Front(id.clone())))
+    let owner = group_of_tile(board, id)
+    for gi in 0..board.groups.len() {
+        let g = board.groups[gi].clone()
+        let name = if g.label.is_empty() { "Group ${gi + 1u64}" } else { g.label.clone() }
+        let here = match owner { .Some(o) => o == gi && parent.is_none(), .None => false }
+        menu.push(MenuChoice.new(checked_label(here, name), EditorCmd.MoveToGroup(id.clone(), g.id.clone())))
+    }
+    menu.push(MenuChoice.new("New group", EditorCmd.NewGroup(id.clone())))
+    if folder {
+        menu.push(MenuChoice.new("Add existing pin", EditorCmd.AddToFolder(id.clone(), "")))
+    } else if parent.is_some() {
+        menu.push(MenuChoice.new("Move out of folder", EditorCmd.Out(id.clone())))
+    } else {
+        let others = false
+        let roots = root_ids(board)
+        for i in 0..roots.len() {
+            if roots[i] != id && app_tile_of(board, roots[i]) is .Some(_) { others = true }
+        }
+        if others { menu.push(MenuChoice.new("New folder with", EditorCmd.CreateFolder(id.clone(), ""))) }
+        let roots2 = root_ids(board)
+        for i in 0..roots2.len() {
+            if roots2[i] == id { continue }
+            if folder_of(board, roots2[i]) is .Some(f) {
+                let t = editor_title(board, apps, f.layout.instance_id.clone())
+                menu.push(MenuChoice.new("Move to ${t}", EditorCmd.IntoFolder(id.clone(), f.layout.instance_id.clone())))
+            }
+        }
+    }
+    let _ = editor
+    menu
+}
+
+pub fn build_live_menu(id: str, app_tile: core.AppTile, editing: bool, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("Live tile", x, y)
+    menu.push(MenuChoice.new(checked_label(!app_tile.live_disabled, "Live tile on"), EditorCmd.ToggleLive(id.clone())))
+    menu.push(MenuChoice.new("Toggle live tile", EditorCmd.ToggleLive(id.clone())))
+    menu.push(MenuChoice.new(checked_label(app_tile.badge_mode == core.BadgeMode.Dot, "Unread dot"), EditorCmd.ToggleBadgeMode(id.clone(), core.BadgeMode.Dot)))
+    menu.push(MenuChoice.new(checked_label(app_tile.badge_mode == core.BadgeMode.Count, "Unread count"), EditorCmd.ToggleBadgeMode(id.clone(), core.BadgeMode.Count)))
+    menu.push(MenuChoice.new(checked_label(app_tile.badge_mode == core.BadgeMode.Hidden, "Hide badge"), EditorCmd.ToggleBadgeMode(id.clone(), core.BadgeMode.Hidden)))
+    if editing { menu.push(MenuChoice.new("Done editing", EditorCmd.DoneEditing)) }
+    menu
+}
+
+pub fn build_tile_menu(editor: EditorState, board: core.BoardState, apps: [core.App], id: str, x: f32, y: f32) -> ContextMenu {
+    let title = editor_title(board, apps, id)
+    let folder = folder_of(board, id)
+    if editor.editing && editor.selected_tiles.len() > 1u64 && editor.selected_contains(id) {
+        let menu = ContextMenu.new("Selected tiles", x, y)
+        menu.panel_id = .Some(id.clone())
+        let size = match tile_size_of(board, id) { .Some(s) => s, .None => core.TileSize.Medium }
+        menu.push(MenuChoice.cascade("Resize selected", EditorCmd.Resize(id.clone(), size)))
+        menu.push(MenuChoice.cascade("Move to group", EditorCmd.Organize(id.clone())))
+        menu.push(MenuChoice.new("Group into new folder", EditorCmd.GroupSelection))
+        menu.push(MenuChoice.cascade("Folder color", EditorCmd.SetFolderColor(id.clone(), core.FolderColor.Default)))
+        menu.push(MenuChoice.new("Unpin selected (${editor.selected_tiles.len()})", EditorCmd.UnpinSelection))
+        menu.push(MenuChoice.new("Done editing", EditorCmd.DoneEditing))
+        return menu
+    }
+    let menu = ContextMenu.new(title, x, y)
+    menu.panel_id = .Some(id.clone())
+    if folder is .Some(f) {
+        menu.push(MenuChoice.new("Open folder", EditorCmd.Open(id.clone())))
+        menu.push(MenuChoice.new("Rename", EditorCmd.Rename(id.clone())))
+        menu.push(MenuChoice.new("Ungroup folder", EditorCmd.UngroupFolder(id.clone())))
+        if !editor.editing { menu.push(MenuChoice.new("Unpin folder", EditorCmd.Unpin(id.clone()))) }
+        menu.push(MenuChoice.cascade("Resize", EditorCmd.Resize(id.clone(), f.layout.size)))
+        menu.push(MenuChoice.cascade("Folder color", EditorCmd.SetFolderColor(id.clone(), f.color)))
+        menu.push(MenuChoice.cascade("Organize", EditorCmd.Organize(id.clone())))
+        if editor.editing {
+            menu.push(MenuChoice.new("Unpin folder", EditorCmd.Unpin(id.clone())))
+            menu.push(MenuChoice.new("Done editing", EditorCmd.DoneEditing))
+        } else {
+            menu.push(MenuChoice.new("Edit layout", EditorCmd.EditLayout))
+        }
+        return menu
+    }
+    if app_tile_of(board, id) is .Some(a) {
+        if !editor.editing {
+            menu.push(MenuChoice.new("Open", EditorCmd.Open(id.clone())))
+            if editor_app_index(apps, a.key.clone()) is .Some(idx) {
+                if apps[idx].source.kind == 0i32 || apps[idx].source.kind == 1i32 {
+                    menu.push(MenuChoice.new("Open file location", EditorCmd.Reveal(id.clone())))
+                }
+            }
+            menu.push(MenuChoice.new("Unpin from Start", EditorCmd.Unpin(id.clone())))
+        }
+        menu.push(MenuChoice.cascade("Resize", EditorCmd.Resize(id.clone(), a.layout.size)))
+        let is_live = match a.adapter { .None => false, _ => true }
+        if is_live { menu.push(MenuChoice.cascade("Live tile", EditorCmd.ToggleLive(id.clone()))) }
+        menu.push(MenuChoice.cascade("Appearance", EditorCmd.SetTileStyle(editor.tile_style)))
+        menu.push(MenuChoice.cascade("Organize", EditorCmd.Organize(id.clone())))
+        if editor.editing {
+            menu.push(MenuChoice.new("Unpin from Start", EditorCmd.Unpin(id.clone())))
+            menu.push(MenuChoice.new("Done editing", EditorCmd.DoneEditing))
+        } else {
+            menu.push(MenuChoice.new("Edit layout", EditorCmd.EditLayout))
+        }
+    }
+    menu
+}
+
+pub fn build_cascade_menu(editor: EditorState, board: core.BoardState, apps: [core.App], id: str, cmd: EditorCmd, x: f32, y: f32) -> Option<ContextMenu> {
+    match cmd {
+        .Resize(_, size) => .Some(build_resize_menu(id, size, x, y)),
+        .SetFolderColor(_, color) => {
+            let ids: Vec<str> = if editor.editing && editor.selected_tiles.len() > 1u64 && editor.selected_contains(id) {
+                editor.selected_tiles.clone()
+            } else {
+                let one: Vec<str> = []
+                one.push(id.clone())
+                one
+            }
+            let _ = color
+            .Some(build_folder_colors_menu(ids.view_of(), board, x, y))
+        }
+        .SetTileStyle(_) => {
+            let tile = app_tile_of(board, id)
+            let is_app = tile.is_some()
+            let surf: Option<core.TileSurface> = match tile { .Some(a) => .Some(a.surface), .None => .None }
+            .Some(build_styles_menu(id, editor, is_app, surf, x, y))
+        }
+        .Organize(_) => .Some(build_organize_menu(editor, board, apps, id, x, y)),
+        .ToggleLive(_) => {
+            let tile = app_tile_of(board, id)
+            match tile {
+                .Some(t) => .Some(build_live_menu(id, t, editor.editing, x, y))
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn build_group_menu(board: core.BoardState, gid: str, index: u64, count: u64, editing: bool, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new("Tile group", x, y)
+    menu.panel_id = .Some(gid.clone())
+    menu.push(MenuChoice.new("Rename group", EditorCmd.Rename(gid.clone())))
+    if index > 0u64 { menu.push(MenuChoice.new("Move group up", EditorCmd.MoveGroupUp(gid.clone()))) }
+    if index + 1u64 < count { menu.push(MenuChoice.new("Move group down", EditorCmd.MoveGroupDown(gid.clone()))) }
+    menu.push(MenuChoice.new("New group below", EditorCmd.NewGroupBelow(gid.clone())))
+    if index > 0u64 { menu.push(MenuChoice.new("Merge with group above", EditorCmd.MergeAbove(gid.clone()))) }
+    menu.push(MenuChoice.new(if editing { "Done editing" } else { "Edit layout" }, if editing { EditorCmd.DoneEditing } else { EditorCmd.EditLayout }))
+    let _ = board
+    menu
+}
+
+pub fn build_bottom_menu(kind: str, board: core.BoardState, x: f32, y: f32) -> ContextMenu {
+    let above = kind != "Start personalization"
+    if kind == "Start personalization" {
+        let menu = ContextMenu.new(kind, x, y)
+        menu.above = above
+        menu.push(MenuChoice.cascade("Tile style", EditorCmd.SetTileStyle(core.TileStyle.IconColor)))
+        return menu
+    }
+    if kind == "Account" {
+        let menu = ContextMenu.new(kind, x, y)
+        menu.above = above
+        menu.push(MenuChoice.new("Customize Start folders", EditorCmd.SetAppView(board.app_view)))
+        menu.push(MenuChoice.new("Import Windows Start pins", EditorCmd.ImportStart))
+        menu.push(MenuChoice.cascade("Tile style", EditorCmd.SetTileStyle(core.TileStyle.IconColor)))
+        return menu
+    }
+    let menu = ContextMenu.new(kind, x, y)
+    menu.above = above
+    for i in 0..FOLDER_NAMES.len() {
+        menu.push(MenuChoice.new(FOLDER_NAMES[i], EditorCmd.ToggleFolder(FOLDER_NAMES[i].clone())))
+    }
+    menu
+}
+
+pub fn build_actions_menu(title: str, app: core.App, pinned: bool, x: f32, y: f32) -> ContextMenu {
+    let menu = ContextMenu.new(title, x, y)
+    menu.push(MenuChoice.new("Open", EditorCmd.Launch(app.key.clone())))
+    if app.source.kind == 0i32 || app.source.kind == 1i32 {
+        menu.push(MenuChoice.new("Run as administrator", EditorCmd.LaunchAdmin(app.key.clone())))
+        menu.push(MenuChoice.new("Open file location", EditorCmd.Reveal(app.key.clone())))
+    }
+    if pinned {
+        menu.push(MenuChoice.new("Unpin from Start", EditorCmd.Unpin(app.key.clone())))
+    } else {
+        menu.push(MenuChoice.new("Pin to Start", EditorCmd.Pin(app.key.clone())))
+    }
+    menu
+}
+
+test "editor state editing, selection, folder open/close, and rename" {
+    let e = EditorState {}
+    assert !e.editing
+    e.set_editing(true)
+    assert e.editing
+    e.toggle_tile("a-1")
+    e.toggle_tile("a-2")
+    assert e.selected_tiles.len() == 2u64
+    assert e.selected_contains("a-1")
+    e.toggle_tile("a-1")
+    assert e.selected_tiles.len() == 1u64
+    e.set_editing(false)
+    assert e.selected_tiles.len() == 0u64
+
+    let b = core.BoardState {}
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let fid = create_folder_pair(mut b, "a-0123456789abcdef", "a-fedcba9876543210")
+    assert fid == .Some("f-a-0123456789abcdef")
+    assert folder_of(b, "f-a-0123456789abcdef") is .Some(_)
+    assert b.groups[0].items.len() == 1u64
+
+    let e2 = EditorState {}
+    e2.open_folder(b, "f-a-0123456789abcdef")
+    assert opt_str_eq(e2.open, "f-a-0123456789abcdef")
+    assert parent_of(b, "a-0123456789abcdef") == .Some("f-a-0123456789abcdef")
+    assert e2.arrow_tile(b, "a-0123456789abcdef", 0i32, -1i32) == .Some("f-a-0123456789abcdef")
+    e2.close_folder(b)
+    assert e2.open.is_none()
+    assert opt_str_eq(e2.active, "f-a-0123456789abcdef")
+
+    let apps: Vec<core.App> = []
+    e2.begin_rename(b, "f-a-0123456789abcdef")
+    assert e2.renaming
+    e2.rename_text = "Tools"
+    let text = e2.rename_text.clone()
+    e2.finish_rename()
+    assert !e2.renaming
+    let b2 = e2.execute(mut b, apps.view_of(), EditorCmd.RenameFolder("f-a-0123456789abcdef", text))
+    let f = folder_of(b2, "f-a-0123456789abcdef")
+    assert f is .Some(_)
+    let ff = match f { .Some(v) => v, .None => core.FolderTile { layout: core.Placement { instance_id: "" } } }
+    assert ff.label == "Tools"
+    assert editor_title(b2, apps.view_of(), "f-a-0123456789abcdef") == "Tools"
+}
+
+test "editor commands, undo, redo, and group operations" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let _ = b.pin("1111222233334444")
+    assert b.groups[0].items.len() == 3u64
+    let apps: Vec<core.App> = []
+
+    let s1 = e.execute(mut b, apps.view_of(), EditorCmd.Resize("a-0123456789abcdef", core.TileSize.Wide))
+    assert tile_size_of(s1, "a-0123456789abcdef") == .Some(core.TileSize.Wide)
+    assert e.history.len() == 1u64
+    let s2 = e.execute(mut s1, apps.view_of(), EditorCmd.SetFolderColor("a-0123456789abcdef", core.FolderColor.Blue))
+    assert e.history.len() == 1u64
+
+    let fid = create_folder_pair(mut s2, "a-0123456789abcdef", "a-1111222233334444")
+    assert fid == .Some("f-a-0123456789abcdef")
+    let s3 = e.execute(mut s2, apps.view_of(), EditorCmd.SetFolderColor("f-a-0123456789abcdef", core.FolderColor.Blue))
+    assert folder_color_of(s3, "f-a-0123456789abcdef") == core.FolderColor.Blue
+    let s4 = e.execute(mut s3, apps.view_of(), EditorCmd.Resize("f-a-0123456789abcdef", core.TileSize.Large))
+    assert tile_size_of(s4, "f-a-0123456789abcdef") == .Some(core.TileSize.Large)
+    let s5 = e.execute(mut s4, apps.view_of(), EditorCmd.RenameFolder("f-a-0123456789abcdef", "Work"))
+    assert editor_title(s5, apps.view_of(), "f-a-0123456789abcdef") == "Work"
+    let s6 = e.execute(mut s5, apps.view_of(), EditorCmd.UngroupFolder("f-a-0123456789abcdef"))
+    assert folder_of(s6, "f-a-0123456789abcdef") is .None
+    assert s6.groups[0].items.len() == 3u64
+
+    let s7 = e.execute(mut s6, apps.view_of(), EditorCmd.NewGroup("a-fedcba9876543210"))
+    assert s7.groups.len() == 2u64
+    let gid = s7.groups[1].id.clone()
+    let s8 = e.execute(mut s7, apps.view_of(), EditorCmd.RenameGroup(gid.clone(), "Games"))
+    assert s8.groups[1].label == "Games"
+    let s9 = e.execute(mut s8, apps.view_of(), EditorCmd.MoveToGroup("a-0123456789abcdef", gid.clone()))
+    assert group_of_tile(s9, "a-0123456789abcdef") is .Some(1u64)
+    let s10 = e.execute(mut s9, apps.view_of(), EditorCmd.MergeAbove(gid.clone()))
+    assert s10.groups.len() == 1u64
+    let g0 = s10.groups[0].id.clone()
+    let s11 = e.execute(mut s10, apps.view_of(), EditorCmd.RenameGroup(g0.clone(), "Main"))
+    assert s11.groups[0].label == "Main"
+
+    let s12 = e.execute(mut s11, apps.view_of(), EditorCmd.ToggleLive("a-0123456789abcdef"))
+    let t = app_tile_of(s12, "a-0123456789abcdef")
+    assert t is .Some(_)
+    let tt = match t { .Some(v) => v, .None => core.AppTile.plain("", 0u64) }
+    assert tt.live_disabled
+    let s13 = e.execute(mut s12, apps.view_of(), EditorCmd.ToggleBadgeMode("a-0123456789abcdef", core.BadgeMode.Count))
+    let t2 = app_tile_of(s13, "a-0123456789abcdef")
+    let tt2 = match t2 { .Some(v) => v, .None => core.AppTile.plain("", 0u64) }
+    assert tt2.badge_mode == core.BadgeMode.Count
+
+    let history_before = e.history.len()
+    let undone = e.execute(mut s13, apps.view_of(), EditorCmd.Undo)
+    assert e.history.len() == history_before - 1u64
+    let t3 = app_tile_of(undone, "a-0123456789abcdef")
+    let tt3 = match t3 { .Some(v) => v, .None => core.AppTile.plain("", 0u64) }
+    assert tt3.badge_mode == core.BadgeMode.Dot
+    let redone = e.execute(mut undone, apps.view_of(), EditorCmd.Redo)
+    let t4 = app_tile_of(redone, "a-0123456789abcdef")
+    let tt4 = match t4 { .Some(v) => v, .None => core.AppTile.plain("", 0u64) }
+    assert tt4.badge_mode == core.BadgeMode.Count
+}
+
+test "context menus, keyboard navigation helpers, and app view" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let apps: Vec<core.App> = []
+    let views = build_view_menu(b, 10.0, 20.0)
+    assert views.title == "All apps view"
+    assert views.choices.len() == 3u64
+    assert views.has_choice("✓  Grid")
+    assert views.choice_index("✓  Grid") == .Some(1u64)
+
+    let tile_menu = build_tile_menu(e, b, apps.view_of(), "a-0123456789abcdef", 30.0, 40.0)
+    assert tile_menu.title == ""
+    assert tile_menu.has_choice("Open")
+    assert tile_menu.has_choice("Unpin from Start")
+    assert tile_menu.has_choice("Resize")
+    assert tile_menu.has_choice("Appearance")
+    assert tile_menu.has_choice("Organize")
+    assert tile_menu.has_choice("Edit layout")
+    assert !tile_menu.has_choice("Rename")
+
+    let resized = build_resize_menu("a-0123456789abcdef", core.TileSize.Medium, 0.0, 0.0)
+    assert resized.choices.len() == 4u64
+    assert resized.has_choice("✓  Medium (2×2)")
+
+    let styles = build_styles_menu("a-0123456789abcdef", e, true, .Some(core.TileSurface.Accent), 0.0, 0.0)
+    assert styles.title == "Appearance"
+    assert styles.has_choice("✓  App color")
+    assert styles.has_choice("✓  Icon colors")
+
+    let colors = build_folder_colors_menu([], b, 0.0, 0.0)
+    assert colors.title == "Folder color"
+    assert colors.choices.len() == 11u64
+
+    let fid = create_folder_pair(mut b, "a-0123456789abcdef", "a-fedcba9876543210")
+    let folder_id = opt_str(fid, "")
+    let folder_menu = build_tile_menu(e, b, apps.view_of(), folder_id, 0.0, 0.0)
+    assert folder_menu.has_choice("Open folder")
+    assert folder_menu.has_choice("Rename")
+    assert folder_menu.has_choice("Ungroup folder")
+    assert folder_menu.has_choice("Folder color")
+    assert folder_menu.title == "Folder"
+
+    let gmenu = build_group_menu(b, "group-1", 0u64, 2u64, false, 0.0, 0.0)
+    assert gmenu.has_choice("Rename group")
+    assert gmenu.has_choice("New group below")
+    assert gmenu.has_choice("Edit layout")
+    assert !gmenu.has_choice("Move group up")
+
+    let bottom = build_bottom_menu("Start folders", b, 0.0, 0.0)
+    assert bottom.choices.len() == 9u64
+    assert bottom.has_choice("Settings")
+    assert bottom.above
+
+    let e2 = EditorState {}
+    let _ = e2.execute(mut b, apps.view_of(), EditorCmd.SetAppView(core.AppView.List))
+    assert e2.app_view == core.AppView.List
+    let _ = e2.execute(mut b, apps.view_of(), EditorCmd.SetAppView(core.AppView.Category))
+    assert e2.app_view == core.AppView.Category
+
+    let kb = core.BoardState {}
+    let _ = kb.pin("0123456789abcdef")
+    let _ = kb.pin("fedcba9876543210")
+    let next = e.enter_pins(kb, true)
+    assert next is .Some(_)
+    assert e.enter_pins(kb, false) == .Some("a-fedcba9876543210")
+    let first = opt_str(next, "")
+    assert e.arrow_tile(kb, first, 1i32, 0i32) == .Some("a-fedcba9876543210")
+    let back = e.arrow_tile(kb, "a-fedcba9876543210", -1i32, 0i32)
+    assert back == .Some("a-0123456789abcdef")
+
+    assert snap_point((2u16, 2u16), 12u16, 116.0, 0.0, .None) == (2u16, 0u16)
+    assert snap_axis(120.0, 10u16, .Some(2u16)) == 2u16
+    assert snap_axis(140.0, 10u16, .Some(2u16)) == 2u16
+    assert snap_axis(300.0, 10u16, .None) == 5u16
+}
+
+test "an open folder splits its group with a tray and pushes later groups down" {
+    let b = core.BoardState {}
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let _ = b.pin("1111222233334444")
+    let fid = opt_str(create_folder_pair(mut b, "a-0123456789abcdef", "a-fedcba9876543210"), "")
+    assert make_group_from(mut b, "a-1111222233334444").is_some()
+    let e = EditorState {}
+    let before = e.sections(b)
+    assert before.len() == 2u64
+    assert before[0].header == 0.0 && before[0].cut.is_none() && before[0].tray == 0.0
+    assert before[1].header == before[0].bottom + GROUP_GAP
+
+    e.open_folder(b, fid)
+    let after = e.sections(b)
+    assert after[0].cut == .Some(2u16)
+    assert after[0].tray == HEADER + core.GAP + 110.0
+    assert after[1].cut.is_none()
+    assert after[1].top - before[1].top == after[0].tray + core.GAP
+    assert after[0].y(2u16) - before[0].y(2u16) == after[0].tray + core.GAP
+}
+
+test "a tile that straddles the tray moves below it" {
+    let grid: Vec<core.Placement> = [
+        core.Placement { instance_id: "f-1", anchor_x: 0u16, anchor_y: 0u16, size: core.TileSize.Medium },
+        core.Placement { instance_id: "a-1", anchor_x: 2u16, anchor_y: 0u16, size: core.TileSize.Large },
+    ]
+    assert tray_row(mut grid, "missing", 6u16).is_none()
+    assert tray_row(mut grid, "f-1", 6u16) == .Some(2u16)
+    assert grid[0].anchor_y == 0u16
+    assert grid[1].anchor_x == 2u16 && grid[1].anchor_y == 2u16
+}
+
+test "jump letters fold accents and arrow keys skip empty letters" {
+    let apps: Vec<core.App> = [
+        core.App { source: core.Entry { name: "Édition" } },
+        core.App { source: core.Entry { name: "Zoom" } },
+    ]
+    assert app_letter(apps[0]) == "E"
+    let letters = jump_letters(apps.view_of())
+    assert letters.len() == 27u64
+    assert jump_step(letters, "E", 1i32, 0i32) == .Some("Z")
+    assert jump_step(letters, "Z", -1i32, 0i32) == .Some("E")
+    assert jump_step(letters, "Z", 1i32, 0i32).is_none()
+}
+
+test "an unknown folder target loses no tile and Rename group starts the inline editor" {
+    let b = core.BoardState {}
+    let _ = b.pin("0123456789abcdef")
+    let _ = b.pin("fedcba9876543210")
+    let _ = b.pin("1111222233334444")
+    let fid = opt_str(create_folder_pair(mut b, "a-0123456789abcdef", "a-fedcba9876543210"), "")
+    assert !add_tile_to_folder(mut b, fid, "")
+    assert !add_tile_to_folder(mut b, "a-1111222233334444", "f-missing")
+    assert b.groups[0].items.len() == 2u64
+    assert add_tile_to_folder(mut b, "a-1111222233334444", fid)
+    assert b.groups[0].items.len() == 1u64
+
+    let apps: Vec<core.App> = []
+    let e = EditorState {}
+    let gid = b.groups[0].id.clone()
+    let menu = build_group_menu(b, gid, 0u64, 1u64, false, 0.0, 0.0)
+    assert menu.choices[0].cmd == EditorCmd.Rename(gid.clone())
+    let _ = e.execute(mut b, apps.view_of(), menu.choices[0].cmd)
+    assert e.renaming && opt_str_eq(e.editing_group, gid)
+    assert e.history.is_empty()
+}

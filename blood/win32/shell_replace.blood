@@ -1,0 +1,811 @@
+namespace win32
+
+// Pure Blood port of `native/shell_replace.cpp` and `native/shell_hook.cpp`.
+// Session-local recovery data, Explorer taskbar cloaking/lease reveal,
+// AppBar state recovery, `--restore-guard` process, and low-level keyboard
+// hook structs/constants plus `SendInput` Win-key mask helpers.
+
+pub const RECOVERY_MAPPING: str = "Local\\WindowSill.Recovery.v21"
+pub const RECOVERY_ASSIGNED: str = "Local\\WindowSill.Assigned.v21"
+pub const RECOVERY_READY: str = "Local\\WindowSill.Ready.v21"
+pub const RECOVERY_STOP: str = "Local\\WindowSill.Stop.v21"
+pub const RECOVERY_STRUCT_SIZE: u64 = 20u64
+
+pub const HC_ACTION: i32 = 0i32
+pub const LLKHF_INJECTED: u32 = 0x10u32
+pub const LLKHF_ALTDOWN: u32 = 0x20u32
+pub const WH_KEYBOARD_LL: i32 = 13i32
+pub const VK_LWIN: u32 = 0x5Bu32
+pub const VK_CONTROL_KEY: u32 = 0x11u32
+pub const VK_SHIFT_KEY: u32 = 0x10u32
+pub const VK_MENU_KEY: u32 = 0x12u32
+
+priv const SHR_ERROR_ALREADY_EXISTS: u32 = 183u32
+priv const SHR_WAIT_FAILED: u32 = 0xFFFFFFFFu32
+priv const SHR_PAGE_READWRITE: u32 = 0x04u32
+priv const SHR_FILE_MAP_WRITE: u32 = 0x2u32
+priv const SHR_SYNCHRONIZE: u32 = 0x00100000u32
+priv const SHR_EVENT_MODIFY_STATE: u32 = 0x0002u32
+priv const SHR_PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000u32
+priv const SHR_WS_EX_LAYERED: i64 = 0x00080000i64
+priv const SHR_WS_EX_TRANSPARENT: i64 = 0x00000020i64
+priv const SHR_LWA_ALPHA: u32 = 0x2u32
+priv const SHR_SWP_NOSENDCHANGING: u32 = 0x0400u32
+priv const SHR_WM_SIZE: u32 = 0x0005u32
+priv const SHR_WM_KEYDOWN: u32 = 0x0100u32
+priv const SHR_WM_SYSKEYDOWN: u32 = 0x0104u32
+priv const SHR_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000u32
+priv const SHR_CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200u32
+priv const SHR_CREATE_NO_WINDOW: u32 = 0x08000000u32
+priv const SHR_REVEAL_MS: u64 = 1800u64
+priv const SHR_KEEP_MS: u64 = 1500u64
+priv const SHR_MAX_MODULE_CHARS: u32 = 32768u32
+priv const SHR_DPI_CONTEXT_PER_MONITOR_AWARE_V2: u64 = 0xFFFFFFFFFFFFFFFCu64
+priv const SHR_KEYEVENTF_KEYUP: u32 = 0x0002u32
+priv const SHR_INPUT_KEYBOARD: u32 = 1u32
+priv const SHR_INPUT_SIZE: u32 = 40u32
+priv const SHR_BOTTOM_FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+priv const SHR_RESTORE_FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
+priv const SHR_ISLAND_FLAGS: u32 = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SHR_SWP_NOSENDCHANGING
+
+/// Shared-memory `Recovery` layout in `Local\WindowSill.Recovery.v21`.
+@repr(C) @derive(Copy)
+pub struct RecoveryBlock {
+    pub parent: u32 = 0u32
+    pub child: u32 = 0u32
+    pub saved_state: u32 = 0u32
+    pub state_changed: i32 = 0i32
+    pub restoring: i32 = 0i32
+}
+
+/// Win32 STARTUPINFOW layout (104 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct ShellStartupInfo {
+    pub cb: u32 = 104u32
+    pub _pad0: u32 = 0u32
+    pub reserved: u64 = 0u64
+    pub desktop: u64 = 0u64
+    pub title: u64 = 0u64
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub x_size: u32 = 0u32
+    pub y_size: u32 = 0u32
+    pub x_count_chars: u32 = 0u32
+    pub y_count_chars: u32 = 0u32
+    pub fill_attribute: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub show_window: u16 = 0u16
+    pub cb_reserved2: u16 = 0u16
+    pub _pad1: u32 = 0u32
+    pub reserved2: u64 = 0u64
+    pub std_input: u64 = 0u64
+    pub std_output: u64 = 0u64
+    pub std_error: u64 = 0u64
+}
+
+/// Win32 PROCESS_INFORMATION layout.
+@repr(C) @derive(Copy)
+pub struct ShellProcessInfo {
+    pub process: u64 = 0u64
+    pub thread: u64 = 0u64
+    pub process_id: u32 = 0u32
+    pub thread_id: u32 = 0u32
+}
+
+/// Win32 KBDLLHOOKSTRUCT layout (24 bytes on x86_64 Windows).
+@repr(C) @derive(Copy, Eq)
+pub struct KbdLlHookStruct {
+    pub vk_code: u32 = 0u32
+    pub scan_code: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub time: u32 = 0u32
+    pub extra_info: u64 = 0u64
+}
+
+/// Win32 INPUT event layout used by `SendInput` (40 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct ShellInputEvent {
+    pub kind: u32 = 0u32
+    pub _pad0: u32 = 0u32
+    pub vk: u16 = 0u16
+    pub scan: u16 = 0u16
+    pub flags: u32 = 0u32
+    pub time: u32 = 0u32
+    pub _pad1: u32 = 0u32
+    pub extra_info: u64 = 0u64
+    pub tail: u64 = 0u64
+}
+
+/// Win32 MSG layout.
+@repr(C) @derive(Copy)
+pub struct ShellMessage {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub _pad0: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: i64 = 0i64
+    pub time: u32 = 0u32
+    pub pt: Point = Point {}
+    pub _pad1: u32 = 0u32
+}
+
+pub shareable extern service ShellReplaceApi {
+    fn create_file_mapping_w(
+        file: u64,
+        attrs: u64,
+        protect: u32,
+        size_high: u32,
+        size_low: u32,
+        @ptr name: [u16],
+    ) -> u64 = "CreateFileMappingW"
+    fn open_file_mapping_w(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenFileMappingW"
+    fn map_view_of_file(mapping: u64, access: u32, off_high: u32, off_low: u32, bytes: u64) -> u64 = "MapViewOfFile"
+    fn unmap_view_of_file(addr: u64) -> i32 = "UnmapViewOfFile"
+    fn create_event_w_named(attrs: u64, manual: i32, initial: i32, @ptr name: [u16]) -> u64 = "CreateEventW"
+    fn open_event_w(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenEventW"
+    fn get_module_file_name_w(module: u64, @ptr mut buf: [u16], size: u32) -> u32 = "GetModuleFileNameW"
+    fn create_process_w(
+        @ptr app: [u16],
+        @ptr mut cmd: [u16],
+        proc_attrs: u64,
+        thread_attrs: u64,
+        inherit: i32,
+        flags: u32,
+        env: u64,
+        cwd: u64,
+        mut si: ShellStartupInfo,
+        mut pi: ShellProcessInfo,
+    ) -> i32 = "CreateProcessW"
+    fn sleep(ms: u32) = "Sleep"
+    fn set_thread_dpi_awareness_context(ctx: u64) -> u64 = "SetThreadDpiAwarenessContext"
+    fn find_window_ex_w(parent: u64, after: u64, @ptr cls: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn set_layered_window_attributes(hwnd: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes"
+    fn client_to_screen(hwnd: u64, mut pt: Point) -> i32 = "ClientToScreen"
+    fn invalidate_rect(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn send_input(count: u32, @ptr inputs: [ShellInputEvent], size: u32) -> u32 = "SendInput"
+    fn get_async_key_state(vk: i32) -> i16 = "GetAsyncKeyState"
+}
+
+/// Mutable state of the shell replacement (recovery handles, reveal lease).
+pub struct ShellReplaceState {
+    pub snapshot: u64 = 0u64
+    pub section: u64 = 0u64
+    pub acknowledged: u64 = 0u64
+    pub cancel: u64 = 0u64
+    pub process: u64 = 0u64
+    pub identity: u64 = 0u64
+    pub prepared_tray: u64 = 0u64
+    pub revealed: u64 = 0u64
+    pub revealed_old_ex: i64 = 0i64
+    pub revealed_cloaked: bool = false
+    pub generation: u64 = 1u64
+    pub deadline: u64 = 0u64
+    pub interactive: bool = false
+    pub replacing: bool = false
+}
+
+/// `tb_lease_valid`: only tokens issued by one live watch session are valid.
+pub fn shell_lease_valid(token: u64, current: u64, now: u64, until: u64) -> bool {
+    token > 1u64 && token == current && now < until
+}
+
+/// Parse `--restore-guard <pid>` with the same PID validation as the desktop CLI.
+pub fn shell_restore_guard_pid(flag: str, value: str) -> Option<u32> {
+    if flag != "--restore-guard" || value.is_empty() || value.len() > 10u64 {
+        return .None
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let pid = std.num.parse_u64(value) catch { _ => return .None }
+    if pid == 0u64 || pid > 0xFFFFFFFFu64 {
+        return .None
+    }
+    .Some(pid.to_u32())
+}
+
+priv fn shr_read_u32_at(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+priv fn shr_write_u32_at(addr: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+}
+
+priv fn shr_write_i32_at(addr: u64, value: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(addr).write(value)
+}
+
+priv fn shr_cmpxchg_i32(addr: u64, exchange: i32, comparand: i32) -> i32 needs { std.Unsafe } {
+    let cur = std.ffi.Ptr.from_raw<i32>(addr).read()
+    if cur == comparand {
+        std.ffi.MutPtr.from_raw<i32>(addr).write(exchange)
+    }
+    cur
+}
+
+priv fn shr_xchg_i32(addr: u64, value: i32) -> i32 needs { std.Unsafe } {
+    let cur = std.ffi.Ptr.from_raw<i32>(addr).read()
+    std.ffi.MutPtr.from_raw<i32>(addr).write(value)
+    cur
+}
+
+/// True when `hwnd` is Explorer's primary or secondary taskbar.
+pub fn is_explorer_tray(hwnd: u64) -> bool needs { User32Win, Kernel32, Kernel32Sys, std.Unsafe } {
+    if hwnd == 0u64 {
+        return false
+    }
+    let cls_buf = Vec.filled(64u64, 0u16)
+    let n = User32Win.get_class_name_w(hwnd, mut cls_buf, 64i32)
+    if n <= 0i32 {
+        return false
+    }
+    let cls = from_utf16(cls_buf)
+    if cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
+        return false
+    }
+    let pid: u32 = 0u32
+    if User32Win.get_window_thread_process_id(hwnd, mut pid) == 0u32 || pid == 0u32 {
+        return false
+    }
+    let owner = Kernel32Sys.open_process(SHR_PROCESS_QUERY_LIMITED_INFORMATION, 0i32, pid)
+    if owner == 0u64 {
+        return false
+    }
+    let path_buf = Vec.filled(260u64, 0u16)
+    let size: u32 = 260u32
+    let ok = Kernel32Sys.query_full_process_image_name_w(owner, 0u32, mut path_buf, mut size)
+    let _ = Kernel32.close_handle(owner)
+    if ok == 0i32 {
+        return false
+    }
+    let path = from_utf16(path_buf)
+    let last: u64 = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '\\' {
+            last = i
+        }
+    }
+    if last >= path.len() {
+        return false
+    }
+    let name = path[last + 1u64..path.len()].clone()
+    std.text.eq_ignore_ascii_case(name, "explorer.exe")
+}
+
+priv fn shr_uncloak_window(mut s: ShellReplaceState, h: u64) needs { User32Win, ShellReplaceApi } {
+    if h == 0u64 {
+        return
+    }
+    if h == s.revealed && s.revealed_cloaked {
+        let _ = ShellReplaceApi.set_layered_window_attributes(h, 0u32, 255u8, SHR_LWA_ALPHA)
+        let _ = User32Win.set_window_long_ptr_w(h, GWL_EXSTYLE, s.revealed_old_ex)
+        s.revealed_cloaked = false
+        return
+    }
+    let ex = User32Win.get_window_long_ptr_w(h, GWL_EXSTYLE)
+    if (ex & SHR_WS_EX_LAYERED) != 0i64 {
+        let _ = ShellReplaceApi.set_layered_window_attributes(h, 0u32, 255u8, SHR_LWA_ALPHA)
+        let _ = User32Win.set_window_long_ptr_w(h, GWL_EXSTYLE, ex & ~(SHR_WS_EX_LAYERED | SHR_WS_EX_TRANSPARENT))
+    }
+}
+
+/// Move Explorer's XAML composition islands back to the taskbar origin.
+pub fn shell_home_islands(bar: u64) needs { User32Win, ShellReplaceApi, Kernel32, Kernel32Sys, std.Unsafe } {
+    if !is_explorer_tray(bar) {
+        return
+    }
+    let bridge = to_utf16("Windows.UI.Composition.DesktopWindowContentBridge")
+    let child: u64 = 0u64
+    loop () {
+        child = ShellReplaceApi.find_window_ex_w(bar, child, bridge, 0u64)
+        if child == 0u64 {
+            break
+        }
+        let r = Rect {}
+        let origin = Point { x: 0i32, y: 0i32 }
+        if User32Win.get_window_rect(child, mut r) != 0i32
+            && ShellReplaceApi.client_to_screen(bar, mut origin) != 0i32
+            && (r.left != origin.x || r.top != origin.y)
+        {
+            let _ = User32Win.set_window_pos(child, 0u64, 0i32, 0i32, 0i32, 0i32, SHR_ISLAND_FLAGS)
+        }
+        continue()
+    }
+}
+
+priv fn shr_taskbar_data() -> AppBarData needs { User32Win, Shell32Bar, Kernel32, Kernel32Sys, std.Unsafe } {
+    let cls = to_utf16("Shell_TrayWnd")
+    let h = User32Win.find_window_w(cls, 0u64)
+    let valid = if h != 0u64 && is_explorer_tray(h) { h } else { 0u64 }
+    AppBarData { cb_size: 48u32, hwnd: valid }
+}
+
+priv fn shr_restore_desktop(mut s: ShellReplaceState) needs {
+    ShellReplaceApi, User32Win, Shell32Bar, Kernel32, Kernel32Sys, std.Unsafe
+} {
+    if s.snapshot != 0u64 {
+        let previous = shr_cmpxchg_i32(s.snapshot + 12u64, 0i32, 1i32)
+        if previous == 1i32 {
+            let abd = shr_taskbar_data()
+            let waits: u64 = 0u64
+            loop () {
+                if abd.hwnd != 0u64 || waits >= 20u64 {
+                    break
+                }
+                ShellReplaceApi.sleep(100u32)
+                abd = shr_taskbar_data()
+                waits += 1u64
+                continue()
+            }
+            if abd.hwnd != 0u64 {
+                abd.lparam = shr_read_u32_at(s.snapshot + 8u64).to_i64()
+                let _ = Shell32Bar.sh_app_bar_message(ABM_SETSTATE, mut abd)
+            }
+        }
+    }
+    for cls_name in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let cls = to_utf16(cls_name)
+        let h: u64 = 0u64
+        loop () {
+            h = ShellReplaceApi.find_window_ex_w(0u64, h, cls, 0u64)
+            if h == 0u64 {
+                break
+            }
+            if is_explorer_tray(h) {
+                shell_home_islands(h)
+                shr_uncloak_window(mut s, h)
+                let _ = User32Win.show_window(h, SW_SHOW)
+                let _ = User32Win.set_window_pos(h, HWND_TOPMOST, 0i32, 0i32, 0i32, 0i32, SHR_RESTORE_FLAGS)
+                let _ = User32Win.post_message_w(h, SHR_WM_SIZE, 0u64, 0i64)
+                let _ = ShellReplaceApi.invalidate_rect(h, 0u64, 1i32)
+            }
+            continue()
+        }
+    }
+}
+
+priv fn shr_hide_trays(mut s: ShellReplaceState) needs {
+    ShellReplaceApi, User32Win, Kernel32, Kernel32Sys, std.Unsafe
+} {
+    for cls_name in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let cls = to_utf16(cls_name)
+        let h: u64 = 0u64
+        loop () {
+            h = ShellReplaceApi.find_window_ex_w(0u64, h, cls, 0u64)
+            if h == 0u64 {
+                break
+            }
+            if is_explorer_tray(h) {
+                let now = Kernel32.get_tick_count64()
+                if h == s.revealed && now < s.deadline {
+                    let _ = User32Win.set_window_pos(h, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, SHR_BOTTOM_FLAGS)
+                } else if h == s.revealed {
+                    let _ = User32Win.show_window(h, SW_HIDE)
+                    shr_uncloak_window(mut s, h)
+                    s.revealed = 0u64
+                } else if User32Win.is_window_visible(h) != 0i32 {
+                    let _ = User32Win.show_window(h, SW_HIDE)
+                }
+            }
+            continue()
+        }
+    }
+}
+
+priv fn shr_release_state(mut s: ShellReplaceState) needs { ShellReplaceApi, Kernel32 } {
+    if s.snapshot != 0u64 {
+        let _ = ShellReplaceApi.unmap_view_of_file(s.snapshot)
+    }
+    s.snapshot = 0u64
+    s.prepared_tray = 0u64
+    if s.process != 0u64 {
+        let _ = Kernel32.close_handle(s.process)
+        s.process = 0u64
+    }
+    if s.identity != 0u64 {
+        let _ = Kernel32.close_handle(s.identity)
+        s.identity = 0u64
+    }
+    if s.acknowledged != 0u64 {
+        let _ = Kernel32.close_handle(s.acknowledged)
+        s.acknowledged = 0u64
+    }
+    if s.cancel != 0u64 {
+        let _ = Kernel32.close_handle(s.cancel)
+        s.cancel = 0u64
+    }
+    if s.section != 0u64 {
+        let _ = Kernel32.close_handle(s.section)
+        s.section = 0u64
+    }
+}
+
+priv fn shr_spawn_guard_process(
+    exe: [u16],
+    parent: u32,
+    extra_flags: u32,
+    mut pi: ShellProcessInfo,
+) -> bool needs { ShellReplaceApi } {
+    let command = "\"${from_utf16(exe)}\" --restore-guard $parent"
+    let cmd = to_utf16(command)
+    let si = ShellStartupInfo {}
+    ShellReplaceApi.create_process_w(
+        exe,
+        mut cmd,
+        0u64,
+        0u64,
+        0i32,
+        SHR_CREATE_NO_WINDOW | SHR_CREATE_NEW_PROCESS_GROUP | extra_flags,
+        0u64,
+        0u64,
+        mut si,
+        mut pi,
+    ) != 0i32
+}
+
+priv fn shr_launch(mut s: ShellReplaceState) -> bool needs {
+    ShellReplaceApi, Shell32Bar, Kernel32, User32Win, Kernel32Sys, std.Unsafe
+} {
+    let mapping_w = to_utf16(RECOVERY_MAPPING)
+    s.section = ShellReplaceApi.create_file_mapping_w(
+        INVALID_HANDLE_VALUE,
+        0u64,
+        SHR_PAGE_READWRITE,
+        0u32,
+        RECOVERY_STRUCT_SIZE.to_u32(),
+        mapping_w,
+    )
+    if s.section == 0u64 || Kernel32.get_last_error() == SHR_ERROR_ALREADY_EXISTS {
+        return false
+    }
+    s.snapshot = ShellReplaceApi.map_view_of_file(s.section, SHR_FILE_MAP_WRITE, 0u32, 0u32, RECOVERY_STRUCT_SIZE)
+    let abd = shr_taskbar_data()
+    if s.snapshot == 0u64 || abd.hwnd == 0u64 {
+        return false
+    }
+    shr_write_u32_at(s.snapshot + 0u64, 0u32)
+    shr_write_u32_at(s.snapshot + 4u64, 0u32)
+    shr_write_u32_at(s.snapshot + 8u64, 0u32)
+    shr_write_i32_at(s.snapshot + 12u64, 0i32)
+    shr_write_i32_at(s.snapshot + 16u64, 0i32)
+    let parent = Kernel32.get_current_process_id()
+    shr_write_u32_at(s.snapshot + 0u64, parent)
+    let abd_state = abd
+    let saved = Shell32Bar.sh_app_bar_message(ABM_GETSTATE, mut abd_state).to_u32()
+    shr_write_u32_at(s.snapshot + 8u64, saved)
+    let assigned_w = to_utf16(RECOVERY_ASSIGNED)
+    s.identity = ShellReplaceApi.create_event_w_named(0u64, 1i32, 0i32, assigned_w)
+    if s.identity == 0u64 || Kernel32.get_last_error() == SHR_ERROR_ALREADY_EXISTS {
+        return false
+    }
+    let ready_w = to_utf16(RECOVERY_READY)
+    s.acknowledged = ShellReplaceApi.create_event_w_named(0u64, 1i32, 0i32, ready_w)
+    if s.acknowledged == 0u64 || Kernel32.get_last_error() == SHR_ERROR_ALREADY_EXISTS {
+        return false
+    }
+    let stop_w = to_utf16(RECOVERY_STOP)
+    s.cancel = ShellReplaceApi.create_event_w_named(0u64, 1i32, 0i32, stop_w)
+    if s.cancel == 0u64 || Kernel32.get_last_error() == SHR_ERROR_ALREADY_EXISTS {
+        return false
+    }
+    let exe_buf = Vec.filled(SHR_MAX_MODULE_CHARS.to_u64(), 0u16)
+    let n = ShellReplaceApi.get_module_file_name_w(0u64, mut exe_buf, SHR_MAX_MODULE_CHARS)
+    if n == 0u32 || n >= SHR_MAX_MODULE_CHARS {
+        return false
+    }
+    let pi = ShellProcessInfo {}
+    let spawned = shr_spawn_guard_process(exe_buf, parent, SHR_CREATE_BREAKAWAY_FROM_JOB, mut pi)
+        || shr_spawn_guard_process(exe_buf, parent, 0u32, mut pi)
+    if !spawned {
+        return false
+    }
+    s.process = pi.process
+    shr_write_u32_at(s.snapshot + 4u64, pi.process_id)
+    let _ = Kernel32.close_handle(pi.thread)
+    if Kernel32.set_event(s.identity) == 0i32 {
+        return false
+    }
+    let handles = [s.process, s.acknowledged]
+    Kernel32.wait_for_multiple_objects(2u32, handles, 0i32, 5000u32) == WAIT_OBJECT_0 + 1u32
+}
+
+/// Arm Explorer replacement after the detached restore guard acknowledges.
+pub fn shell_arm(mut state: ShellReplaceState) -> bool needs {
+    ShellReplaceApi, Shell32Bar, Kernel32, User32Win, Kernel32Sys, std.Unsafe
+} {
+    if shr_launch(mut state) {
+        return true
+    }
+    shell_disarm(mut state, false)
+    false
+}
+
+/// Disarm the recovery guard, optionally restoring Explorer's taskbar state.
+pub fn shell_disarm(mut state: ShellReplaceState, restore: bool) needs {
+    ShellReplaceApi, Shell32Bar, Kernel32, User32Win, Kernel32Sys, std.Unsafe
+} {
+    state.revealed = 0u64
+    if restore && state.snapshot != 0u64 {
+        if shr_read_u32_at(state.snapshot + 12u64) != 0u32 {
+            let _ = shr_xchg_i32(state.snapshot + 16u64, 1i32)
+        }
+        shr_restore_desktop(mut state)
+        let _ = shr_xchg_i32(state.snapshot + 16u64, 0i32)
+    }
+    if state.process != 0u64 && state.cancel != 0u64 {
+        let _ = Kernel32.set_event(state.cancel)
+        let _ = Kernel32.wait_for_single_object(state.process, 2000u32)
+    }
+    shr_release_state(mut state)
+}
+
+/// Hide Explorer's taskbar(s), publishing the original auto-hide state first.
+pub fn shell_hide(mut state: ShellReplaceState, restart: bool) -> bool needs {
+    ShellReplaceApi, Shell32Bar, Kernel32, User32Win, Kernel32Sys, std.Unsafe
+} {
+    if state.snapshot == 0u64 || state.process == 0u64 {
+        return false
+    }
+    if Kernel32.wait_for_single_object(state.process, 0u32) != WAIT_TIMEOUT {
+        return false
+    }
+    let abd = shr_taskbar_data()
+    if abd.hwnd == 0u64 {
+        state.prepared_tray = 0u64
+        return true
+    }
+    if restart || state.prepared_tray != abd.hwnd {
+        let current = Shell32Bar.sh_app_bar_message(ABM_GETSTATE, mut abd).to_u32()
+        if (current & ABS_AUTOHIDE.to_u32()) == 0u32 {
+            let _ = shr_xchg_i32(state.snapshot + 12u64, 1i32)
+            abd.lparam = (current | ABS_AUTOHIDE.to_u32()).to_i64()
+            let _ = Shell32Bar.sh_app_bar_message(ABM_SETSTATE, mut abd)
+        }
+        state.prepared_tray = abd.hwnd
+    }
+    shr_hide_trays(mut state)
+    true
+}
+
+/// Reveal Explorer's taskbar just enough to anchor a native overflow/input flyout.
+pub fn shell_reveal(mut state: ShellReplaceState, bar: u64) -> u64 needs {
+    ShellReplaceApi, User32Win, Kernel32Sys, Kernel32, std.Unsafe
+} {
+    if !state.interactive || bar == 0u64 || !is_explorer_tray(bar) {
+        return 0u64
+    }
+    if !state.replacing || (bar != state.revealed && User32Win.is_window_visible(bar) != 0i32) {
+        return 1u64
+    }
+    if bar != state.revealed || !state.revealed_cloaked {
+        state.revealed_old_ex = User32Win.get_window_long_ptr_w(bar, GWL_EXSTYLE)
+        let _ = User32Win.set_window_long_ptr_w(
+            bar,
+            GWL_EXSTYLE,
+            state.revealed_old_ex | SHR_WS_EX_LAYERED | SHR_WS_EX_TRANSPARENT,
+        )
+        let _ = ShellReplaceApi.set_layered_window_attributes(bar, 0u32, 0u8, SHR_LWA_ALPHA)
+        state.revealed_cloaked = true
+    }
+    if User32Win.set_window_pos(bar, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, SHR_BOTTOM_FLAGS | SWP_SHOWWINDOW) == 0i32 {
+        shr_uncloak_window(mut state, bar)
+        return 0u64
+    }
+    state.revealed = bar
+    state.deadline = Kernel32.get_tick_count64() + SHR_REVEAL_MS
+    state.generation += 1u64
+    state.generation
+}
+
+/// Keep or end a reveal lease. Token 1 means no reveal was needed.
+pub fn shell_tray_lease(mut state: ShellReplaceState, token: u64, keep: bool) -> bool needs {
+    ShellReplaceApi, User32Win, Kernel32, Kernel32Sys, std.Unsafe
+} {
+    if token == 1u64 {
+        return true
+    }
+    if state.revealed == 0u64 || token != state.generation {
+        return false
+    }
+    let bar = state.revealed
+    let now = Kernel32.get_tick_count64()
+    if state.interactive && state.replacing && is_explorer_tray(bar) {
+        if keep && shell_lease_valid(token, state.generation, now, state.deadline) {
+            state.deadline = now + SHR_KEEP_MS
+            let _ = User32Win.set_window_pos(bar, HWND_BOTTOM, 0i32, 0i32, 0i32, 0i32, SHR_BOTTOM_FLAGS)
+            return true
+        }
+        let _ = User32Win.show_window(bar, SW_HIDE)
+        shr_uncloak_window(mut state, bar)
+    }
+    state.revealed = 0u64
+    false
+}
+
+/// Restore Explorer's taskbar(s) and saved auto-hide state using a live state.
+pub fn shell_restore_taskbar_state(mut state: ShellReplaceState) needs {
+    ShellReplaceApi, Shell32Bar, Kernel32, User32Win, Kernel32Sys, std.Unsafe
+} {
+    let abd = shr_taskbar_data()
+    if abd.hwnd != 0u64 {
+        let current = Shell32Bar.sh_app_bar_message(ABM_GETSTATE, mut abd).to_u32()
+        if (current & ABS_AUTOHIDE.to_u32()) != 0u32 {
+            abd.lparam = (current & ~ABS_AUTOHIDE.to_u32()).to_i64()
+            let _ = Shell32Bar.sh_app_bar_message(ABM_SETSTATE, mut abd)
+        }
+    }
+    shr_restore_desktop(mut state)
+}
+
+/// Restore Explorer's taskbar(s) and saved auto-hide state (`--restore-taskbar`).
+pub fn shell_restore_taskbar() needs {
+    ShellReplaceApi, Shell32Bar, Kernel32, User32Win, Kernel32Sys, std.Unsafe
+} {
+    let s = ShellReplaceState {}
+    shell_restore_taskbar_state(mut s)
+}
+
+/// Standalone `--restore-guard <parent>` process: validate shared state, acknowledge,
+/// wait for parent exit/stop, then replay the idempotent desktop restoration.
+pub fn shell_restore_guard(parent: u32) -> bool needs {
+    ShellReplaceApi, Shell32Bar, Kernel32, User32Win, Kernel32Sys, std.Unsafe
+} {
+    let _ = ShellReplaceApi.set_thread_dpi_awareness_context(SHR_DPI_CONTEXT_PER_MONITOR_AWARE_V2)
+    let s = ShellReplaceState {}
+    let mapping_w = to_utf16(RECOVERY_MAPPING)
+    s.section = ShellReplaceApi.open_file_mapping_w(SHR_FILE_MAP_WRITE, 0i32, mapping_w)
+    if s.section != 0u64 {
+        s.snapshot = ShellReplaceApi.map_view_of_file(s.section, SHR_FILE_MAP_WRITE, 0u32, 0u32, RECOVERY_STRUCT_SIZE)
+    }
+    let assigned_w = to_utf16(RECOVERY_ASSIGNED)
+    s.identity = ShellReplaceApi.open_event_w(SHR_SYNCHRONIZE, 0i32, assigned_w)
+    if s.snapshot == 0u64
+        || s.identity == 0u64
+        || Kernel32.wait_for_single_object(s.identity, 5000u32) != WAIT_OBJECT_0
+        || shr_read_u32_at(s.snapshot + 0u64) != parent
+        || shr_read_u32_at(s.snapshot + 4u64) != Kernel32.get_current_process_id()
+    {
+        shr_release_state(mut s)
+        return false
+    }
+    s.process = Kernel32Sys.open_process(SHR_SYNCHRONIZE, 0i32, parent)
+    let ready_w = to_utf16(RECOVERY_READY)
+    s.acknowledged = ShellReplaceApi.open_event_w(SHR_EVENT_MODIFY_STATE, 0i32, ready_w)
+    let stop_w = to_utf16(RECOVERY_STOP)
+    s.cancel = ShellReplaceApi.open_event_w(SHR_SYNCHRONIZE, 0i32, stop_w)
+    let ok = s.process != 0u64
+        && s.acknowledged != 0u64
+        && s.cancel != 0u64
+        && Kernel32.set_event(s.acknowledged) != 0i32
+    if ok {
+        let handles = [s.cancel, s.process]
+        let result = Kernel32.wait_for_multiple_objects(2u32, handles, 0i32, INFINITE)
+        if result == WAIT_OBJECT_0 + 1u32 {
+            if shr_cmpxchg_i32(s.snapshot + 16u64, 0i32, 1i32) == 1i32 {
+                let _ = shr_xchg_i32(s.snapshot + 12u64, 1i32)
+            }
+            shr_restore_desktop(mut s)
+        }
+        ok = result != SHR_WAIT_FAILED
+    }
+    shr_release_state(mut s)
+    ok
+}
+
+/// Two-event synthetic keyboard mask used after an intercepted Win chord.
+pub fn win_key_mask_inputs() -> [ShellInputEvent; 2] {
+    [
+        ShellInputEvent {
+            kind: SHR_INPUT_KEYBOARD,
+            vk: 0xFFu16,
+        },
+        ShellInputEvent {
+            kind: SHR_INPUT_KEYBOARD,
+            vk: 0xFFu16,
+            flags: SHR_KEYEVENTF_KEYUP,
+        },
+    ]
+}
+
+/// Send the neutralizer mask (VK 0xFF down/up) that prevents a stuck Win key.
+pub fn send_win_key_mask() -> bool needs { ShellReplaceApi } {
+    let mask = win_key_mask_inputs()
+    ShellReplaceApi.send_input(2u32, mask, SHR_INPUT_SIZE) == 2u32
+}
+
+/// Send a complete Win+<vk> chord, releasing only inserted keys on partial failure.
+pub fn send_win_chord(vk: u16) -> bool needs { ShellReplaceApi } {
+    let keys: [ShellInputEvent; 4] = [
+        ShellInputEvent { kind: SHR_INPUT_KEYBOARD, vk: VK_LWIN.to_u16() },
+        ShellInputEvent { kind: SHR_INPUT_KEYBOARD, vk },
+        ShellInputEvent { kind: SHR_INPUT_KEYBOARD, vk, flags: SHR_KEYEVENTF_KEYUP },
+        ShellInputEvent { kind: SHR_INPUT_KEYBOARD, vk: VK_LWIN.to_u16(), flags: SHR_KEYEVENTF_KEYUP },
+    ]
+    let sent = ShellReplaceApi.send_input(4u32, keys, SHR_INPUT_SIZE)
+    if sent > 0u32 && sent < 4u32 {
+        if sent == 2u32 {
+            let _ = ShellReplaceApi.send_input(2u32, keys[2..4], SHR_INPUT_SIZE)
+        } else {
+            let _ = ShellReplaceApi.send_input(1u32, keys[3..4], SHR_INPUT_SIZE)
+        }
+    }
+    sent == 4u32
+}
+
+/// Read a KBDLLHOOKSTRUCT from the hook callback LPARAM.
+pub fn keyboard_hook_read(lp: u64) -> KbdLlHookStruct needs { std.Unsafe } {
+    if lp == 0u64 {
+        return KbdLlHookStruct {}
+    }
+    std.ffi.Ptr.from_raw<KbdLlHookStruct>(lp).read()
+}
+
+pub fn keyboard_hook_injected(flags: u32) -> bool {
+    (flags & LLKHF_INJECTED) != 0u32
+}
+
+pub fn keyboard_hook_down(wp: u64) -> bool {
+    wp == SHR_WM_KEYDOWN.to_u64() || wp == SHR_WM_SYSKEYDOWN.to_u64()
+}
+
+pub fn keyboard_hook_modified(down: bool, flags: u32, async_modifiers: i32) -> bool {
+    if !down {
+        return false
+    }
+    if (flags & LLKHF_ALTDOWN) != 0u32 {
+        return true
+    }
+    (async_modifiers & 0x8000i32) != 0i32
+}
+
+/// Snapshot of Ctrl/Shift/Alt physical state used by the keyboard hook.
+pub fn keyboard_hook_async_modifiers() -> i32 needs { ShellReplaceApi } {
+    let c = ShellReplaceApi.get_async_key_state(VK_CONTROL_KEY.to_i32()).to_i32()
+    let s = ShellReplaceApi.get_async_key_state(VK_SHIFT_KEY.to_i32()).to_i32()
+    let m = ShellReplaceApi.get_async_key_state(VK_MENU_KEY.to_i32()).to_i32()
+    c | s | m
+}
+
+test "lease validity and restore-guard pid parser" {
+    assert shell_lease_valid(2u64, 2u64, 1000u64, 2000u64)
+    assert !shell_lease_valid(1u64, 1u64, 1000u64, 2000u64)
+    assert !shell_lease_valid(3u64, 2u64, 1000u64, 2000u64)
+    assert !shell_lease_valid(2u64, 2u64, 2000u64, 2000u64)
+    let pid = shell_restore_guard_pid("--restore-guard", "1234")
+    assert pid == .Some(1234u32)
+    assert shell_restore_guard_pid("--restore-guard", "0").is_none()
+    assert shell_restore_guard_pid("--restore-guard", "-1").is_none()
+    assert shell_restore_guard_pid("--restore-guard", "4294967296").is_none()
+    assert shell_restore_guard_pid("--other", "1234").is_none()
+}
+
+test "keyboard hook structs, mask helper, and pure predicate" {
+    let key = KbdLlHookStruct { vk_code: 0x41u32, flags: LLKHF_INJECTED | LLKHF_ALTDOWN }
+    assert key.vk_code == 0x41u32
+    assert keyboard_hook_injected(key.flags)
+    assert LLKHF_INJECTED == 0x10u32 && HC_ACTION == 0i32 && WH_KEYBOARD_LL == 13i32
+    let mask = win_key_mask_inputs()
+    assert mask[0].vk == 0xFFu16 && mask[1].flags == 2u32
+    assert keyboard_hook_down(0x100u64) && keyboard_hook_down(0x104u64)
+    assert !keyboard_hook_down(0x101u64)
+    assert keyboard_hook_modified(true, LLKHF_ALTDOWN, 0i32)
+    assert keyboard_hook_modified(true, 0u32, 0x8000i32)
+    assert !keyboard_hook_modified(false, LLKHF_ALTDOWN, 0x8000i32)
+}
+
+test "live explorer taskbar probe and restore helpers are read-only safe" {
+    provide { std.Unsafe } {
+        provide { ShellReplaceApi, Shell32Bar, Kernel32, Kernel32Sys, User32Win } {
+            let cls = to_utf16("Shell_TrayWnd")
+            let tray = User32Win.find_window_w(cls, 0u64)
+            if tray != 0u64 {
+                assert is_explorer_tray(tray)
+            }
+            let _ = shr_taskbar_data()
+        }
+    }
+}

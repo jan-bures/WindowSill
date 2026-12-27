@@ -1,0 +1,715 @@
+namespace win32
+
+// Pure Blood Win32 Shell, Start Menu, AppsFolder, Registry, Clipboard, and Passive Catalog Watcher.
+// Direct 1:1 Blood port of `native/windows.cpp` (Option B: zero C++).
+
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFFu32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const DRIVE_FIXED: u32 = 3u32
+
+pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x00000002u32
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010u32
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400u32
+pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x00001000u32
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x00040000u32
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x00400000u32
+pub const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000001Bu32
+
+pub const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x00000001u32
+pub const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x00000002u32
+pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x00000010u32
+pub const WAIT_OBJECT_0: u32 = 0x00000000u32
+pub const WAIT_TIMEOUT: u32 = 0x00000102u32
+pub const INFINITE: u32 = 0xFFFFFFFFu32
+
+pub const HKEY_CURRENT_USER: u64 = 0x80000001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x80000002u64
+pub const KEY_READ: u32 = 0x00020019u32
+pub const KEY_NOTIFY: u32 = 0x00000010u32
+pub const RRF_RT_REG_SZ: u32 = 0x00000002u32
+pub const RRF_RT_REG_EXPAND_SZ: u32 = 0x00000004u32
+pub const RRF_RT_REG_BINARY: u32 = 0x00000008u32
+pub const RRF_RT_REG_DWORD: u32 = 0x00000010u32
+pub const REG_NOTIFY_CHANGE_NAME: u32 = 0x00000001u32
+pub const ERROR_SUCCESS: i32 = 0i32
+pub const ERROR_INSUFFICIENT_BUFFER: i32 = 122i32
+
+pub const KF_FLAG_DONT_VERIFY: u32 = 0x00004000u32
+pub const SLGP_RAWPATH: u32 = 4u32
+pub const SIGDN_NORMALDISPLAY: u32 = 0x00000000u32
+pub const SIGDN_PARENTRELATIVEPARSING: u32 = 0x80018001u32
+
+pub const SW_SHOWNORMAL: i32 = 1i32
+pub const SEE_MASK_IDLIST: u32 = 0x00000004u32
+pub const SEE_MASK_FLAG_NO_UI: u32 = 0x00000400u32
+pub const SEE_MASK_NOASYNC: u32 = 0x00000100u32
+
+pub const CF_UNICODETEXT: u32 = 13u32
+pub const GMEM_MOVEABLE: u32 = 0x0002u32
+
+/// Win32 WIN32_FIND_DATAW (592 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct Win32FindDataW {
+    pub file_attributes: u32 = 0u32
+    pub creation_time: FileTime = FileTime {}
+    pub last_access_time: FileTime = FileTime {}
+    pub last_write_time: FileTime = FileTime {}
+    pub file_size_high: u32 = 0u32
+    pub file_size_low: u32 = 0u32
+    pub reserved0: u32 = 0u32
+    pub reserved1: u32 = 0u32
+    pub file_name: [u16; 260] = [0u16; 260]
+    pub alternate_name: [u16; 14] = [0u16; 14]
+}
+
+/// Win32 SHELLEXECUTEINFOW (112 bytes on x86_64 Windows).
+@repr(C) @derive(Copy)
+pub struct ShellExecuteInfoW {
+    pub cb_size: u32 = 112u32
+    pub f_mask: u32 = 0u32
+    pub hwnd: u64 = 0u64
+    pub lp_verb: u64 = 0u64
+    pub lp_file: u64 = 0u64
+    pub lp_parameters: u64 = 0u64
+    pub lp_directory: u64 = 0u64
+    pub n_show: i32 = 1i32
+    pub _pad0: u32 = 0u32
+    pub h_inst_app: u64 = 0u64
+    pub lp_id_list: u64 = 0u64
+    pub lp_class: u64 = 0u64
+    pub hkey_class: u64 = 0u64
+    pub dw_hot_key: u32 = 0u32
+    pub _pad1: u32 = 0u32
+    pub h_monitor: u64 = 0u64
+    pub h_process: u64 = 0u64
+}
+
+pub shareable extern service Shell32 {
+    fn sh_get_known_folder_path(rfid: Guid, flags: u32, token: u64, mut path: u64) -> i32 = "SHGetKnownFolderPath"
+    fn sh_get_known_folder_item(rfid: Guid, flags: u32, token: u64, riid: Guid, mut ppv: u64) -> i32 = "SHGetKnownFolderItem"
+    fn sh_create_item_from_parsing_name(@ptr path: [u16], pbc: u64, riid: Guid, mut ppv: u64) -> i32 = "SHCreateItemFromParsingName"
+    fn sh_get_id_list_from_object(punk: u64, mut pidl: u64) -> i32 = "SHGetIDListFromObject"
+    fn sh_parse_display_name(@ptr path: [u16], pbc: u64, mut pidl: u64, sfgao_in: u32, sfgao_out: u64) -> i32 = "SHParseDisplayName"
+    fn sh_open_folder_and_select_items(folder: u64, cidl: u32, mut item: u64, flags: u32) -> i32 = "SHOpenFolderAndSelectItems"
+    fn il_find_last_id(pidl: u64) -> u64 = "ILFindLastID"
+    fn il_clone_full(pidl: u64) -> u64 = "ILClone"
+    fn il_remove_last_id(pidl: u64) -> i32 = "ILRemoveLastID"
+    fn shell_execute_ex_w(mut info: ShellExecuteInfoW) -> i32 = "ShellExecuteExW"
+    fn shell_execute_w(
+        hwnd: u64,
+        @ptr op: [u16],
+        @ptr file: [u16],
+        @ptr params: Option<[u16]>,
+        @ptr dir: Option<[u16]>,
+        show: i32,
+    ) -> i64 = "ShellExecuteW"
+}
+
+pub shareable extern service Advapi32 {
+    fn reg_open_key_ex_w(root: u64, @ptr subkey: [u16], opts: u32, sam: u32, mut out: u64) -> i32 = "RegOpenKeyExW"
+    fn reg_close_key(key: u64) -> i32 = "RegCloseKey"
+    fn reg_enum_key_ex_w(
+        key: u64,
+        index: u32,
+        @ptr mut name: [u16],
+        mut name_len: u32,
+        reserved: u64,
+        cls: u64,
+        cls_len: u64,
+        last_write: u64,
+    ) -> i32 = "RegEnumKeyExW"
+    fn reg_get_value_w(
+        key: u64,
+        @ptr subkey: Option<[u16]>,
+        @ptr value: Option<[u16]>,
+        flags: u32,
+        type_out: u64,
+        @ptr mut data: [u8],
+        mut bytes: u32,
+    ) -> i32 = "RegGetValueW"
+    fn reg_notify_change_key_value(
+        key: u64,
+        watch_subtree: i32,
+        notify_filter: u32,
+        event: u64,
+        async_mode: i32,
+    ) -> i32 = "RegNotifyChangeKeyValue"
+}
+
+pub shareable extern service Kernel32Fs {
+    fn find_first_file_w(@ptr pattern: [u16], mut data: Win32FindDataW) -> u64 = "FindFirstFileW"
+    fn find_next_file_w(handle: u64, mut data: Win32FindDataW) -> i32 = "FindNextFileW"
+    fn find_close(handle: u64) -> i32 = "FindClose"
+    fn get_packages_by_package_family(
+        @ptr family: [u16],
+        mut count: u32,
+        names: u64,
+        mut buf_len: u32,
+        buf: u64,
+    ) -> i32 = "GetPackagesByPackageFamily"
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(mem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(mem: u64) -> i32 = "GlobalUnlock"
+    fn global_free(mem: u64) -> u64 = "GlobalFree"
+    fn rtl_copy_u16(dst: u64, @ptr src: [u16], bytes: u64) = "RtlMoveMemory"
+}
+
+pub shareable extern service User32Clip {
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn set_clipboard_data(fmt: u32, mem: u64) -> u64 = "SetClipboardData"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn lock_work_station() -> i32 = "LockWorkStation"
+}
+
+pub shareable extern service Msi {
+    fn get_shortcut_target_w(
+        @ptr shortcut: [u16],
+        @ptr mut product: [u16],
+        @ptr mut feature: [u16],
+        @ptr mut component: [u16],
+    ) -> u32 = "MsiGetShortcutTargetW"
+    fn get_component_path_w(
+        @ptr product: [u16],
+        @ptr component: [u16],
+        @ptr mut path: [u16],
+        mut len: u32,
+    ) -> i32 = "MsiGetComponentPathW"
+}
+
+pub shareable extern service Secur32 {
+    fn get_user_name_ex_w(fmt: i32, @ptr mut name: [u16], mut size: u32) -> i32 = "GetUserNameExW"
+}
+
+pub shareable extern service ComShellCall {
+    // IPersistFile::Load (slot 5)
+    @indirect fn persist_load(fp: u64, obj: u64, @ptr path: [u16], mode: u32) -> i32
+    // IShellLinkW::GetPath (slot 3)
+    @indirect fn link_get_path(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32, pfd: u64, flags: u32) -> i32
+    // IShellLinkW::GetArguments (slot 10)
+    @indirect fn link_get_args(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32) -> i32
+    // IShellLinkW::GetIconLocation (slot 16)
+    @indirect fn link_get_icon(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32, mut index: i32) -> i32
+    // IPropertyStore::GetValue (slot 5)
+    @indirect fn prop_get_value(fp: u64, obj: u64, key: PropertyKey, mut pv: PropVariant) -> i32
+    // IShellItem::BindToHandler (slot 3)
+    @indirect fn item_bind(fp: u64, obj: u64, pbc: u64, bhid: Guid, riid: Guid, mut ppv: u64) -> i32
+    // IShellItem::GetDisplayName (slot 5)
+    @indirect fn item_display_name(fp: u64, obj: u64, sigdn: u32, mut out: u64) -> i32
+    // IEnumShellItems::Next (slot 3)
+    @indirect fn enum_next(fp: u64, obj: u64, celt: u32, mut rgelt: u64, mut fetched: u32) -> i32
+    // IApplicationActivationManager::ActivateApplication (slot 3)
+    @indirect fn activate_app(fp: u64, obj: u64, @ptr aumid: [u16], args: u64, opts: u32, mut pid: u32) -> i32
+}
+
+pub struct RawCatalogEntry {
+    pub kind: i32
+    pub name: str
+    pub path: str
+    pub identity: str
+}
+
+/// Resolve a Windows KNOWNFOLDERID into a local path string.
+pub fn known_folder(id: Guid) -> str needs { Shell32, Ole32, std.Unsafe } {
+    let raw: u64 = 0u64
+    if Shell32.sh_get_known_folder_path(id, KF_FLAG_DONT_VERIFY, 0u64, mut raw) < 0i32 || raw == 0u64 {
+        return ""
+    }
+    let s = read_pwstr(raw)
+    Ole32.co_task_mem_free(raw)
+    s
+}
+
+/// Check fixed local drive path with no traversal, UNC, or colon tricks.
+pub fn fixed_drive(path: str) -> bool needs { Kernel32 } {
+    if path.len() < 3u64 { return false }
+    let d = path.byte(0)
+    let alpha = (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
+    if !alpha || path.byte(1) != ':' || path.byte(2) != '\\' { return false }
+    if path[2..path.len()].contains(":") || path.contains("/") || path.contains("\\..") || path.contains("\\.\\") {
+        return false
+    }
+    let root = to_utf16(path[0..3])
+    Kernel32.get_drive_type_w(root) == DRIVE_FIXED
+}
+
+/// Verify every ancestor component is a real local directory/file (no reparse/cloud placeholders).
+pub fn local_attrs(path: str) -> u32 needs { Kernel32 } {
+    if !fixed_drive(path) { return INVALID_FILE_ATTRIBUTES }
+    let bad_mask = FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    let n = path.len()
+    let attrs = INVALID_FILE_ATTRIBUTES
+    loop (i: u64 = 3u64) {
+        if i >= n { break attrs }
+        let next_sep = path.find_from("\\", i) catch { NotFound => n }
+        let prefix = to_utf16(path[0..next_sep])
+        attrs = Kernel32.get_file_attributes_w(prefix)
+        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & bad_mask) != 0u32 {
+            break INVALID_FILE_ATTRIBUTES
+        }
+        if next_sep >= n { break attrs }
+        continue(next_sep + 1u64)
+    }
+}
+
+pub fn local_file(path: str) -> bool needs { Kernel32 } {
+    let a = local_attrs(path)
+    a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+}
+
+pub fn expand_env(text: str) -> str needs { Kernel32 } {
+    if text.is_empty() { return "" }
+    let src = to_utf16(text)
+    let dst = Vec.filled(4096u64, 0u16)
+    let n = Kernel32.expand_environment_strings_w(src, mut dst, 4096u32)
+    if n == 0u32 || n > 4096u32 { "" } else { from_utf16(dst) }
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        let a = s.byte(off + i)
+        let b = suffix.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn is_executable_target(path: str, local_apps_root: str) -> bool needs { Kernel32, Kernel32Fs } {
+    if !ends_with_ci(path, ".exe") { return false }
+    if local_file(path) { return true }
+    // Allow WindowsApps execution aliases (IO_REPARSE_TAG_APPEXECLINK) under verified local parent.
+    if !fixed_drive(path) || local_apps_root.is_empty() || path.contains("*") || path.contains("?") {
+        return false
+    }
+    if path.len() <= local_apps_root.len() + 1u64 { return false }
+    let w = to_utf16(path)
+    let data = Win32FindDataW {}
+    let h = Kernel32Fs.find_first_file_w(w, mut data)
+    if h == INVALID_HANDLE_VALUE { return false }
+    let _ = Kernel32Fs.find_close(h)
+    let bad = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    (data.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u32
+        && (data.file_attributes & bad) == 0u32
+        && data.reserved0 == IO_REPARSE_TAG_APPEXECLINK
+}
+
+/// Resolve a `.lnk` shortcut target + arguments via COM `IShellLinkW` + `IPersistFile`.
+pub fn read_lnk_identity(path: str, local_apps_root: str) -> Option<str> needs {
+    Kernel32, Kernel32Fs, Ole32, ComCall, ComShellCall, Msi, std.Unsafe
+} {
+    if !local_file(path) || !ends_with_ci(path, ".lnk") { return .None }
+    let link: u64 = 0u64
+    if Ole32.co_create_instance(CLSID_SHELL_LINK, 0u64, CLSCTX_INPROC_SERVER, IID_ISHELL_LINK_W, mut link) < 0i32 || link == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(link) }
+    let .Some(pf) = com_query_interface(link, IID_IPERSIST_FILE) else { return .None }
+    defer { let _ = com_release(pf) }
+    let path_w = to_utf16(path)
+    if ComShellCall.persist_load(vtable_slot(pf, 5u64), pf, path_w, STGM_READ) < 0i32 {
+        return .None
+    }
+    let target_buf = Vec.filled(4096u64, 0u16)
+    let expanded = if ComShellCall.link_get_path(vtable_slot(link, 3u64), link, mut target_buf, 4096i32, 0u64, SLGP_RAWPATH) >= 0i32
+        && target_buf[0] != 0u16
+    {
+        expand_env(from_utf16(target_buf))
+    } else {
+        ""
+    }
+    let resolved = if !expanded.is_empty() && is_executable_target(expanded, local_apps_root) {
+        expanded
+    } else {
+        // Advertised MSI shortcut check (query-only, never repairs/installs).
+        let prod = Vec.filled(39u64, 0u16)
+        let feat = Vec.filled(256u64, 0u16)
+        let comp = Vec.filled(39u64, 0u16)
+        if Msi.get_shortcut_target_w(path_w, mut prod, mut feat, mut comp) != 0u32 {
+            return .None
+        }
+        let comp_path = Vec.filled(4096u64, 0u16)
+        let comp_len: u32 = 4096u32
+        // INSTALLSTATE_LOCAL == 3
+        if Msi.get_component_path_w(prod, comp, mut comp_path, mut comp_len) != 3i32 {
+            return .None
+        }
+        let msi_exe = from_utf16(comp_path)
+        if !is_executable_target(msi_exe, local_apps_root) { return .None }
+        msi_exe
+    }
+    let args_buf = Vec.filled(4096u64, 0u16)
+    if ComShellCall.link_get_args(vtable_slot(link, 10u64), link, mut args_buf, 4096i32) < 0i32 {
+        return .None
+    }
+    let args = from_utf16(args_buf)
+    .Some("$resolved\n$args")
+}
+
+/// Read `PKEY_AppUserModel_ID` from a `.lnk` shortcut via `IPropertyStore`.
+pub fn read_link_aumid(path: str) -> Option<str> needs {
+    Kernel32, Ole32, ComCall, ComShellCall, std.Unsafe
+} {
+    if !local_file(path) || !ends_with_ci(path, ".lnk") { return .None }
+    let link: u64 = 0u64
+    if Ole32.co_create_instance(CLSID_SHELL_LINK, 0u64, CLSCTX_INPROC_SERVER, IID_ISHELL_LINK_W, mut link) < 0i32 || link == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(link) }
+    let .Some(pf) = com_query_interface(link, IID_IPERSIST_FILE) else { return .None }
+    defer { let _ = com_release(pf) }
+    let path_w = to_utf16(path)
+    if ComShellCall.persist_load(vtable_slot(pf, 5u64), pf, path_w, STGM_READ) < 0i32 {
+        return .None
+    }
+    let .Some(store) = com_query_interface(link, IID_IPROPERTY_STORE) else { return .None }
+    defer { let _ = com_release(store) }
+    let pv = PropVariant {}
+    let hr = ComShellCall.prop_get_value(vtable_slot(store, 5u64), store, PKEY_APP_USER_MODEL_ID, mut pv)
+    defer { let _ = Ole32.prop_variant_clear(mut pv) }
+    if hr >= 0i32 && pv.vt == VT_LPWSTR && pv.val_lo != 0u64 {
+        let s = read_pwstr(pv.val_lo, 512u64).trim()
+        if !s.is_empty() { return .Some(s) }
+    }
+    .None
+}
+
+priv fn walk_shortcuts(
+    root: str,
+    kind: i32,
+    local_apps_root: str,
+    depth: u32,
+    mut out: Vec<RawCatalogEntry>,
+) needs { Kernel32, Kernel32Fs, Ole32, ComCall, ComShellCall, Msi, std.Unsafe } {
+    if depth > 24u32 || local_attrs(root) == INVALID_FILE_ATTRIBUTES { return }
+    let pat = to_utf16("$root\\*")
+    let data = Win32FindDataW {}
+    let h = Kernel32Fs.find_first_file_w(pat, mut data)
+    if h == INVALID_HANDLE_VALUE { return }
+    defer { let _ = Kernel32Fs.find_close(h) }
+    let skip_attrs = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE
+    loop () {
+        let name = from_utf16(data.file_name)
+        if !name.is_empty() && name.byte(0) != '.' && (data.file_attributes & skip_attrs) == 0u32 {
+            let full = "$root\\$name"
+            if (data.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+                walk_shortcuts(full, kind, local_apps_root, depth + 1u32, mut out)
+            } else if ends_with_ci(name, ".lnk") && name.len() > 4u64 {
+                if read_lnk_identity(full, local_apps_root) is .Some(identity) {
+                    let stem = name[0..name.len() - 4].clone()
+                    out.push(RawCatalogEntry { kind, name: stem, path: full, identity })
+                }
+            }
+        }
+        if Kernel32Fs.find_next_file_w(h, mut data) == 0i32 { break }
+        continue()
+    }
+}
+
+priv fn is_installed_package(id: str) -> bool needs { Kernel32Fs } {
+    if id == "Microsoft.Windows.Explorer" { return true }
+    let bang = id.find("!") catch { NotFound => return false }
+    if bang == 0u64 || bang + 1 >= id.len() { return false }
+    if id.contains("/") || id.contains("\\") || id.contains(":") || id.contains(" ") || id.contains("\"") {
+        return false
+    }
+    let fam = to_utf16(id[0..bang])
+    let count: u32 = 0u32
+    let len: u32 = 0u32
+    let rc = Kernel32Fs.get_packages_by_package_family(fam, mut count, 0u64, mut len, 0u64)
+    rc == ERROR_INSUFFICIENT_BUFFER && count > 0u32
+}
+
+/// Enumerate User Start Menu (kind 0), Common Start Menu (kind 1), and AppsFolder UWP packages (kind 2).
+pub fn enumerate_catalog() -> (Vec<RawCatalogEntry>, i32) needs {
+    Kernel32, Kernel32Fs, Shell32, Ole32, ComCall, ComShellCall, Msi, std.Unsafe
+} {
+    let hr = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    if hr < 0i32 { return ([], -1i32) }
+    defer Ole32.co_uninitialize()
+    let local_apps = "${known_folder(FOLDERID_LOCAL_APPDATA)}\\Microsoft\\WindowsApps"
+    let out: Vec<RawCatalogEntry> = []
+    walk_shortcuts(known_folder(FOLDERID_START_MENU), 0i32, local_apps, 0u32, mut out)
+    walk_shortcuts(known_folder(FOLDERID_COMMON_START_MENU), 1i32, local_apps, 0u32, mut out)
+    let folder: u64 = 0u64
+    if Shell32.sh_get_known_folder_item(FOLDERID_APPS_FOLDER, 0u32, 0u64, IID_ISHELL_ITEM, mut folder) < 0i32 || folder == 0u64 {
+        return (out, 1i32)
+    }
+    defer { let _ = com_release(folder) }
+    let items: u64 = 0u64
+    if ComShellCall.item_bind(vtable_slot(folder, 3u64), folder, 0u64, BHID_ENUM_ITEMS, IID_IENUM_SHELL_ITEMS, mut items) < 0i32 || items == 0u64 {
+        return (out, 1i32)
+    }
+    defer { let _ = com_release(items) }
+    loop () {
+        let item: u64 = 0u64
+        let fetched: u32 = 0u32
+        if ComShellCall.enum_next(vtable_slot(items, 3u64), items, 1u32, mut item, mut fetched) != 0i32 || item == 0u64 {
+            break
+        }
+        let id_raw: u64 = 0u64
+        let id = if ComShellCall.item_display_name(vtable_slot(item, 5u64), item, SIGDN_PARENTRELATIVEPARSING, mut id_raw) >= 0i32 && id_raw != 0u64 {
+            let s = read_pwstr(id_raw)
+            Ole32.co_task_mem_free(id_raw)
+            s
+        } else {
+            ""
+        }
+        if is_installed_package(id) {
+            let name_raw: u64 = 0u64
+            let disp = if ComShellCall.item_display_name(vtable_slot(item, 5u64), item, SIGDN_NORMALDISPLAY, mut name_raw) >= 0i32 && name_raw != 0u64 {
+                let s = read_pwstr(name_raw)
+                Ole32.co_task_mem_free(name_raw)
+                s
+            } else {
+                ""
+            }
+            if !disp.is_empty() {
+                out.push(RawCatalogEntry { kind: 2i32, name: disp, path: id.clone(), identity: id })
+            }
+        }
+        let _ = com_release(item)
+        continue()
+    }
+    (out, 0i32)
+}
+
+/// Create an unsignaled manual-reset event for `CatalogWatch.open_with_stop`. 0 on failure.
+pub fn create_stop_event() -> u64 needs { Kernel32 } {
+    Kernel32.create_event_w(0u64, 1i32, 0i32, 0u64)
+}
+
+/// Wake a watcher from any thread and keep it stopped. False when `ev` is 0 or not a live event.
+pub fn signal_stop_event(ev: u64) -> bool needs { Kernel32 } {
+    ev != 0u64 && Kernel32.set_event(ev) != 0i32
+}
+
+/// Close an event from `create_stop_event`. Call only after the watcher using it has closed.
+pub fn close_stop_event(ev: u64) needs { Kernel32 } {
+    if ev != 0u64 { let _ = Kernel32.close_handle(ev) }
+}
+
+/// Zero-CPU passive kernel watcher for User Start Menu, Common Start Menu, and AppModel Packages.
+pub linear struct CatalogWatch {
+    // `handles[0]` is always the stop event: the lowest signaled index wins a wait, so a steady
+    // stream of folder changes cannot hide a stop request.
+    priv handles: Vec<u64>
+    priv is_dir: Vec<bool>
+    priv packages_key: u64
+    priv packages_event: u64
+    priv stop_event: u64
+    priv owns_stop: bool
+}
+
+/// Open a watcher with its own stop event (see `CatalogWatch.stop_handle`).
+pub fn CatalogWatch.open() -> Option<CatalogWatch> needs {
+    Kernel32, Shell32, Ole32, Advapi32, std.Unsafe
+} {
+    let stop = create_stop_event()
+    if stop == 0u64 { return .None }
+    let opened = open_watch(stop, true)
+    if opened.is_none() { close_stop_event(stop) }
+    opened
+}
+
+/// Open a watcher that stops when `stop` is signaled. The caller owns `stop`, so another thread
+/// can signal it at any time, even before this call or after the watcher has closed.
+pub fn CatalogWatch.open_with_stop(stop: u64) -> Option<CatalogWatch> needs {
+    Kernel32, Shell32, Ole32, Advapi32, std.Unsafe
+} {
+    if stop == 0u64 { return .None }
+    open_watch(stop, false)
+}
+
+/// The stop event of this watcher, for `signal_stop_event`. A watcher made by `open` closes the
+/// event in `close`, so do not signal the handle after that.
+pub fn CatalogWatch.stop_handle(w: CatalogWatch) -> u64 { w.stop_event }
+
+priv fn open_watch(stop: u64, owns_stop: bool) -> Option<CatalogWatch> needs {
+    Kernel32, Shell32, Ole32, Advapi32, std.Unsafe
+} {
+    let handles: Vec<u64> = [stop]
+    let is_dir: Vec<bool> = [false]
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE
+    for folder_id in [FOLDERID_START_MENU, FOLDERID_COMMON_START_MENU] {
+        let dir = known_folder(folder_id)
+        if !dir.is_empty() {
+            let h = Kernel32.find_first_change_notification_w(to_utf16(dir), 1i32, filter)
+            if h != INVALID_HANDLE_VALUE && h != 0u64 {
+                handles.push(h)
+                is_dir.push(true)
+            }
+        }
+    }
+    let packages_key: u64 = 0u64
+    let packages_event: u64 = 0u64
+    let subkey = to_utf16("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages")
+    if Advapi32.reg_open_key_ex_w(HKEY_CURRENT_USER, subkey, 0u32, KEY_NOTIFY, mut packages_key) == ERROR_SUCCESS && packages_key != 0u64 {
+        packages_event = Kernel32.create_event_w(0u64, 0i32, 0i32, 0u64)
+        if packages_event != 0u64
+            && Advapi32.reg_notify_change_key_value(packages_key, 0i32, REG_NOTIFY_CHANGE_NAME, packages_event, 1i32) == ERROR_SUCCESS
+        {
+            handles.push(packages_event)
+            is_dir.push(false)
+        } else {
+            if packages_event != 0u64 { let _ = Kernel32.close_handle(packages_event); packages_event = 0u64 }
+            let _ = Advapi32.reg_close_key(packages_key)
+            packages_key = 0u64
+        }
+    }
+    // Only the stop event: there is nothing to watch.
+    if handles.len() < 2u64 {
+        return .None
+    }
+    .Some(CatalogWatch { handles, is_dir, packages_key, packages_event, stop_event: stop, owns_stop })
+}
+
+/// Sleep until the catalog changes and has been quiet for `debounce_ms` (at most `max_wait_ms`).
+/// False when the stop event is signaled, also while debouncing, or when the wait fails.
+pub fn CatalogWatch.wait(mut w: CatalogWatch, debounce_ms: u32, max_wait_ms: u32) -> bool needs {
+    Kernel32, Advapi32
+} {
+    if w.handles.is_empty() { return false }
+    let r = Kernel32.wait_for_multiple_objects(w.handles.len().to_u32(), w.handles.view_of(), 0i32, INFINITE)
+    if r == WAIT_OBJECT_0 || r >= w.handles.len().to_u32() { return false }
+    rearm_watch(mut w, r.to_u64())
+    if debounce_ms == 0u32 || w.handles.is_empty() { return true }
+    let start = Kernel32.get_tick_count64()
+    loop () {
+        if w.handles.is_empty() { return true }
+        let elapsed = Kernel32.get_tick_count64() - start
+        if max_wait_ms > 0u32 && elapsed >= max_wait_ms.to_u64() { return true }
+        let slice = if max_wait_ms > 0u32 && (max_wait_ms.to_u64() - elapsed) < debounce_ms.to_u64() {
+            (max_wait_ms.to_u64() - elapsed).to_u32()
+        } else {
+            debounce_ms
+        }
+        let next = Kernel32.wait_for_multiple_objects(w.handles.len().to_u32(), w.handles.view_of(), 0i32, slice)
+        if next == WAIT_OBJECT_0 { return false }
+        if next == WAIT_TIMEOUT || next >= w.handles.len().to_u32() { return true }
+        rearm_watch(mut w, next.to_u64())
+        continue()
+    }
+}
+
+priv fn rearm_watch(mut w: CatalogWatch, idx: u64) needs { Kernel32, Advapi32 } {
+    if idx == 0u64 || idx >= w.handles.len() { return }
+    if w.is_dir[idx] {
+        let _ = Kernel32.find_next_change_notification(w.handles[idx])
+    } else if w.packages_key != 0u64 && w.packages_event != 0u64 {
+        let _ = Advapi32.reg_notify_change_key_value(w.packages_key, 0i32, REG_NOTIFY_CHANGE_NAME, w.packages_event, 1i32)
+    }
+}
+
+pub fn CatalogWatch.close(move w: CatalogWatch) needs { Kernel32, Advapi32 } {
+    let CatalogWatch { handles, is_dir, packages_key, packages_event, stop_event, owns_stop } = w
+    for i in 0..handles.len() {
+        if is_dir[i] && handles[i] != INVALID_HANDLE_VALUE {
+            let _ = Kernel32.find_close_change_notification(handles[i])
+        }
+    }
+    if packages_event != 0u64 { let _ = Kernel32.close_handle(packages_event) }
+    if packages_key != 0u64 { let _ = Advapi32.reg_close_key(packages_key) }
+    if owns_stop { close_stop_event(stop_event) }
+}
+
+/// Copy UTF-8 text to the Windows clipboard (`fm_copy_text`).
+pub fn copy_text(text: str) -> bool needs { User32Clip, Kernel32Fs } {
+    if User32Clip.open_clipboard(0u64) == 0i32 { return false }
+    defer { let _ = User32Clip.close_clipboard() }
+    if User32Clip.empty_clipboard() == 0i32 { return false }
+    let w = to_utf16(text)
+    let bytes = w.len() * 2u64
+    let mem = Kernel32Fs.global_alloc(GMEM_MOVEABLE, bytes)
+    if mem == 0u64 { return false }
+    let dst = Kernel32Fs.global_lock(mem)
+    if dst == 0u64 {
+        let _ = Kernel32Fs.global_free(mem)
+        return false
+    }
+    Kernel32Fs.rtl_copy_u16(dst, w, bytes)
+    let _ = Kernel32Fs.global_unlock(mem)
+    if User32Clip.set_clipboard_data(CF_UNICODETEXT, mem) == 0u64 {
+        let _ = Kernel32Fs.global_free(mem)
+        return false
+    }
+    true
+}
+
+/// Open a URI or executable via `ShellExecuteW`.
+pub fn shell_open(verb: str, file: str, params: str, dir: str) -> bool needs { Shell32 } {
+    let v = to_utf16(verb)
+    let f = to_utf16(file)
+    let p_vec = to_utf16(params)
+    let d_vec = to_utf16(dir)
+    let p_opt: Option<[u16]> = if params.is_empty() { .None } else { .Some(p_vec.view_of()) }
+    let d_opt: Option<[u16]> = if dir.is_empty() { .None } else { .Some(d_vec.view_of()) }
+    Shell32.shell_execute_w(0u64, v, f, p_opt, d_opt, SW_SHOWNORMAL) > 32i64
+}
+
+/// Read the current user's display name (`GetUserNameExW(NameDisplay)`).
+pub fn user_display_name() -> str needs { Secur32 } {
+    let buf = Vec.filled(512u64, 0u16)
+    let cap: u32 = 512u32
+    // NameDisplay == 3
+    if Secur32.get_user_name_ex_w(3i32, mut buf, mut cap) != 0i32 && buf[0] != 0u16 {
+        from_utf16(buf)
+    } else {
+        "Account"
+    }
+}
+
+test "live catalog enumeration finds YT-DLP GUI and passive watcher opens cleanly" {
+    provide { std.Unsafe } {
+        provide { Kernel32, Kernel32Fs, Shell32, Ole32, Advapi32, ComCall, ComShellCall, Msi, Secur32 } {
+            let (entries, status) = enumerate_catalog()
+            assert status == 0i32
+            assert entries.len() > 20u64
+            let watch = CatalogWatch.open()
+            assert watch.is_some()
+            if move watch is .Some(w) {
+                w.close()
+            }
+            let uname = user_display_name()
+            assert !uname.is_empty()
+        }
+    }
+}
+
+test "catalog watcher returns from an infinite wait once its stop event is signaled" {
+    provide { std.Unsafe } {
+        provide { Kernel32, Shell32, Ole32, Advapi32 } {
+            let own = CatalogWatch.open()
+            assert own.is_some()
+            if move own is .Some(w) {
+                let watch = w
+                assert signal_stop_event(watch.stop_handle())
+                assert !watch.wait(600u32, 2500u32)
+                // Manual reset: the watcher stays stopped.
+                assert !watch.wait(0u32, 0u32)
+                watch.close()
+            }
+            let stop = create_stop_event()
+            assert stop != 0u64
+            let shared = CatalogWatch.open_with_stop(stop)
+            assert shared.is_some()
+            if move shared is .Some(w) {
+                let watch = w
+                assert watch.stop_handle() == stop
+                assert signal_stop_event(stop)
+                assert !watch.wait(600u32, 2500u32)
+                watch.close()
+            }
+            // The caller still owns the event after the watcher has closed.
+            assert signal_stop_event(stop)
+            close_stop_event(stop)
+            assert !signal_stop_event(0u64)
+        }
+    }
+}
