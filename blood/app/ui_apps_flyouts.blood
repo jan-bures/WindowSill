@@ -19,7 +19,6 @@ pub const FLYOUT_ROW_H: f32 = 32.0
 pub const FLYOUT_SHEET_ROW_H: f32 = 42.0
 pub const FLYOUT_DIVIDER_H: f32 = 9.0
 pub const FLYOUT_PALETTE_W: f32 = 214.0
-pub const APPS_PI: f32 = 3.1415927
 
 /// Base letters for precomposed Latin names; each entry starts with its base letter.
 pub const APPS_LATIN_GROUPS: [str; 25] = [
@@ -1313,65 +1312,84 @@ priv fn apps_layer(x: f32, y: f32) -> ui.Box {
     ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } }
 }
 
-/// Glyphs the platform's symbol table lacks, drawn as strokes in an `s`-point box.
-priv fn apps_draws_glyph(name: str) -> bool {
+/// The Segoe Fluent Icons glyph of a symbol name; an unknown name draws nothing.
+pub fn apps_fluent_glyph(name: str) -> str {
     match name {
-        "power" => true
-        "moon" => true
-        "phone" => true
-        "call" => true
-        "bluetooth" => true
-        _ => false
+        "gear" => "\u{E713}"
+        "folder" => "\u{E8B7}"
+        "folder.open" => "\u{E838}"
+        "folder.badge.plus" => "\u{E8F4}"
+        "folder.badge.minus" => "\u{E8A4}"
+        "doc" => "\u{E8A5}"
+        "square.and.arrow.down" => "\u{E896}"
+        "music.note" => "\u{E8D6}"
+        "photo" => "\u{EB9F}"
+        "photo.fill" => "\u{E8E5}"
+        "video" => "\u{E714}"
+        "globe" => "\u{E968}"
+        "person" => "\u{E77B}"
+        "power" => "\u{E7E8}"
+        "lock" => "\u{E72E}"
+        "moon" => "\u{E708}"
+        "arrow.triangle.2.circlepath" => "\u{E777}"
+        "arrow.clockwise" => "\u{E72C}"
+        "arrow.uturn.backward" => "\u{E7A7}"
+        "arrow.up" => "\u{E74A}"
+        "arrow.up.square" => "\u{E8B5}"
+        "arrow.up.and.down" => "\u{E740}"
+        "arrow.right.square" => "\u{E7C2}"
+        "arrow.up.right.square" => "\u{E8A7}"
+        "arrow.up.doc" => "\u{E898}"
+        "phone" => "\u{E8EA}"
+        "call" => "\u{E717}"
+        "message" => "\u{E8BD}"
+        "bluetooth" => "\u{E702}"
+        "bolt" => "\u{E945}"
+        "ellipsis" => "\u{E712}"
+        "bell" => "\u{EA8F}"
+        "paintpalette" => "\u{E790}"
+        "rectangle.split.2x1.fill" => "\u{E8A9}"
+        "square.grid.2x2" => "\u{E80A}"
+        "list.bullet" => "\u{E8FD}"
+        "pin" => "\u{E718}"
+        "pin.slash" => "\u{E77A}"
+        "plus" => "\u{E710}"
+        "pencil" => "\u{E70F}"
+        "text.cursor" => "\u{E8AC}"
+        "checkmark" => "\u{E73E}"
+        "chevron.left" => "\u{E76B}"
+        "chevron.right" => "\u{E76C}"
+        "chevron.up" => "\u{E70E}"
+        "chevron.down" => "\u{E70D}"
+        _ => ""
     }
 }
 
-priv fn apps_paint_glyph(mut c: ui.canvas.Ctx, name: str, s: f32, ink: ui.Color) {
-    let st = ui.canvas.StrokeStyle { width: s * 0.085, ink: ink, caps: ui.CAP_ROUND }
-    match name {
-        "power" => {
-            c.arc(ui.canvas.Pt.new(s * 0.5, s * 0.54), s * 0.36, -APPS_PI * 0.5 + 0.65, APPS_PI * 1.5 - 0.65, st)
-            c.line(ui.canvas.Pt.new(s * 0.5, s * 0.12), ui.canvas.Pt.new(s * 0.5, s * 0.5), st)
-        }
-        "moon" => {
-            c.arc(ui.canvas.Pt.new(s * 0.5, s * 0.5), s * 0.36, 0.33, 4.937, st)
-            c.quad_bezier(ui.canvas.Pt.new(s * 0.58, s * 0.15), ui.canvas.Pt.new(s * 0.48, s * 0.66), ui.canvas.Pt.new(s * 0.84, s * 0.62), st)
-        }
-        "phone" => {
-            let l = s * 0.28
-            let r = s * 0.72
-            let t = s * 0.1
-            let b = s * 0.9
-            c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(r, t), st)
-            c.line(ui.canvas.Pt.new(r, t), ui.canvas.Pt.new(r, b), st)
-            c.line(ui.canvas.Pt.new(r, b), ui.canvas.Pt.new(l, b), st)
-            c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(l, t), st)
-            c.line(ui.canvas.Pt.new(s * 0.44, s * 0.78), ui.canvas.Pt.new(s * 0.56, s * 0.78), st)
-        }
-        "call" => {
-            let grip = ui.canvas.StrokeStyle { width: s * 0.2, ink: ink, caps: ui.CAP_ROUND }
-            c.quad_bezier(ui.canvas.Pt.new(s * 0.24, s * 0.26), ui.canvas.Pt.new(s * 0.34, s * 0.66), ui.canvas.Pt.new(s * 0.74, s * 0.76), st)
-            c.line(ui.canvas.Pt.new(s * 0.24, s * 0.22), ui.canvas.Pt.new(s * 0.3, s * 0.34), grip)
-            c.line(ui.canvas.Pt.new(s * 0.66, s * 0.7), ui.canvas.Pt.new(s * 0.78, s * 0.76), grip)
-        }
-        "bluetooth" => {
-            c.line(ui.canvas.Pt.new(s * 0.28, s * 0.3), ui.canvas.Pt.new(s * 0.72, s * 0.7), st)
-            c.line(ui.canvas.Pt.new(s * 0.72, s * 0.7), ui.canvas.Pt.new(s * 0.5, s * 0.9), st)
-            c.line(ui.canvas.Pt.new(s * 0.5, s * 0.9), ui.canvas.Pt.new(s * 0.5, s * 0.1), st)
-            c.line(ui.canvas.Pt.new(s * 0.5, s * 0.1), ui.canvas.Pt.new(s * 0.72, s * 0.3), st)
-            c.line(ui.canvas.Pt.new(s * 0.72, s * 0.3), ui.canvas.Pt.new(s * 0.28, s * 0.7), st)
-        }
-        _ => {}
-    }
+/// Segoe Fluent battery glyph for `level` percent, or the unknown battery.
+pub fn phone_battery_codepoint(level: Option<u8>) -> u32 {
+    let .Some(n) = level else { return 0xE996u32 }
+    0xE850u32 + std.num.min(n.to_u32() / 10u32, 10u32)
 }
 
-/// `name` in a `side`-point box: a platform symbol (Segoe Fluent on Windows) or a drawn glyph.
-priv fn draw_apps_glyph(mut v: ui.View<AppsFlyoutMsg>, key: str, name: str, side: f32, ink: ui.Color) {
-    if apps_draws_glyph(name) {
-        v.canvas_static(key, ui.Size { w: side, h: side }) { mut c => apps_paint_glyph(mut c, name, side, ink) }
-    } else {
-        v.system_symbol(key, name, side, side, 0u8, ui.IconTint.Color { color: ink })
-    }
+priv fn draw_fluent(mut v: ui.View<AppsFlyoutMsg>, key: str, glyph: str, side: f32, ink: ui.Color) {
+    let base = icon_font(side)
+    let glyph_st = v.style(ui.Style { color: .Some(ink), font: ui.Font { align: .Center, ..base } })
+    v.text(key, glyph, glyph_st)
     v.decorative()
+}
+
+/// The Fluent glyph of symbol `name`, `side` points tall.
+priv fn draw_apps_glyph(mut v: ui.View<AppsFlyoutMsg>, key: str, name: str, side: f32, ink: ui.Color) {
+    draw_fluent(mut v, key, apps_fluent_glyph(name), side, ink)
+}
+
+/// `text` on one line `h` points tall: long text ends in an ellipsis and never wraps into view.
+priv fn draw_apps_line(mut v: ui.View<AppsFlyoutMsg>, key: str, text: str, max: u64, h: f32, text_st: ui.StyleId) {
+    let line = clip_text(std.text.replace(std.text.replace(text, "\r", ""), "\n", " "), max)
+    let clip_st = v.style(ui.Style { clip_children: true })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(h), style: clip_st }) { mut v =>
+        v.text_box("line", line, .Fill, .Hug, text_st)
+    }
 }
 
 priv fn draw_apps_icon(mut v: ui.View<AppsFlyoutMsg>, key: str, app: core.App, images: Map<str, ui.ImageId>, side: f32) {
@@ -1745,13 +1763,16 @@ priv fn draw_apps_scrollbar(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, g: Scro
                 border_w: 1.0,
                 radius: 6.0,
             })
-            let arrow_st = apps_centered_style(mut v, pal.muted, 9.0, ui.FACE_MEDIUM)
             v.col("track-layer", apps_layer(1.0, 0.0)) { mut v =>
                 v.rect("track", ui.Box { w: .Fixed(12.0), h: .Fixed(g.viewport), style: track_st })
             }
             v.col("arrows", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween }) { mut v =>
-                v.text_box("arrow-up", "▲", .Fixed(SCROLLBAR_STEP), .Fixed(SCROLLBAR_STEP), arrow_st)
-                v.text_box("arrow-down", "▼", .Fixed(SCROLLBAR_STEP), .Fixed(SCROLLBAR_STEP), arrow_st)
+                v.col("arrow-up", ui.Box { w: .Fixed(SCROLLBAR_STEP), h: .Fixed(SCROLLBAR_STEP), align: .Center, justify: .Center }) { mut v =>
+                    draw_apps_glyph(mut v, "glyph", "chevron.up", 8.0, pal.muted)
+                }
+                v.col("arrow-down", ui.Box { w: .Fixed(SCROLLBAR_STEP), h: .Fixed(SCROLLBAR_STEP), align: .Center, justify: .Center }) { mut v =>
+                    draw_apps_glyph(mut v, "glyph", "chevron.down", 8.0, pal.muted)
+                }
             }
         }
         v.col("thumb-layer", apps_layer(x, g.top)) { mut v =>
@@ -1778,12 +1799,12 @@ priv fn draw_apps_scrollbar(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, g: Scro
 
 // --- Flyouts and dialogs -----------------------------------------------------
 
-/// The symbol for a menu row, by platform symbol name.
+/// The symbol for a menu row, by the names `apps_fluent_glyph` knows.
 pub fn flyout_symbol(c: FlyoutChoice) -> str {
     match c.cmd {
         .SetView(view) => match view {
             .Category => "rectangle.split.2x1.fill"
-            .Grid => "tray"
+            .Grid => "square.grid.2x2"
             .List => "list.bullet"
         }
         .Power(p) => match p {
@@ -1803,7 +1824,7 @@ pub fn flyout_symbol(c: FlyoutChoice) -> str {
         .Accents => "paintpalette"
         .SetStyle(_) => "paintpalette"
         .SetAccent(_) => "paintpalette"
-        .PickBackground => "photo"
+        .PickBackground => "photo.fill"
         .ResetBackground => "arrow.clockwise"
         .Editor(cmd) => editor_symbol(cmd)
     }
@@ -1815,7 +1836,7 @@ pub fn apps_folder_symbol(i: u64) -> str {
         1u64 => "folder"
         2u64 => "doc"
         3u64 => "square.and.arrow.down"
-        4u64 => "waveform.badge.plus"
+        4u64 => "music.note"
         5u64 => "photo"
         6u64 => "video"
         7u64 => "globe"
@@ -1827,38 +1848,38 @@ priv fn editor_symbol(cmd: EditorCmd) -> str {
     match cmd {
         .Launch(_) => "arrow.up.right.square"
         .Open(_) => "arrow.up.right.square"
-        .LaunchAdmin(_) => "lock"
-        .Reveal(_) => "folder"
+        .LaunchAdmin(_) => "folder.open"
+        .Reveal(_) => "folder.open"
         .Pin(_) => "pin"
-        .Unpin(_) => "xmark"
-        .UnpinSelection => "xmark"
+        .Unpin(_) => "pin.slash"
+        .UnpinSelection => "pin.slash"
         .Resize(_, _) => "arrow.up.and.down"
         .SetTileStyle(_) => "paintpalette"
         .SetSurface(_, _) => "paintpalette"
         .SetFolderColor(_, _) => "paintpalette"
-        .CreateFolder(_, _) => "folder"
-        .GroupSelection => "folder"
+        .CreateFolder(_, _) => "folder.badge.plus"
+        .GroupSelection => "folder.badge.plus"
         .IntoFolder(_, _) => "folder"
-        .Out(_) => "folder"
-        .UngroupFolder(_) => "folder"
+        .Out(_) => "arrow.right.square"
+        .UngroupFolder(_) => "folder.badge.minus"
         .AddToFolder(_, _) => "plus"
         .NewGroup(_) => "plus"
         .NewGroupBelow(_) => "plus"
         .Rename(_) => "text.cursor"
         .RenameFolder(_, _) => "text.cursor"
         .RenameGroup(_, _) => "text.cursor"
-        .MoveToGroup(_, _) => "tray"
-        .MergeAbove(_) => "arrow.up"
+        .MoveToGroup(_, _) => "arrow.right.square"
+        .MergeAbove(_) => "arrow.up.square"
         .Front(_) => "arrow.up"
         .MoveGroupUp(_) => "chevron.up"
         .MoveGroupDown(_) => "chevron.down"
-        .Organize(_) => "arrow.up.and.down"
+        .Organize(_) => "arrow.right.square"
         .ToggleLive(_) => "rectangle.split.2x1.fill"
         .ToggleBadgeMode(_, _) => "bell"
         .EditLayout => "pencil"
         .DoneEditing => "checkmark"
         .Undo => "arrow.uturn.backward"
-        .PickBackground | .PickBackgroundImage => "photo"
+        .PickBackground | .PickBackgroundImage => "photo.fill"
         .ResetBackground | .ClearBackgroundImage => "arrow.clockwise"
         .ImportStart => "square.and.arrow.down"
         .ToggleFolder(_) => "folder"
@@ -2156,11 +2177,12 @@ pub fn draw_phone_companion(
         .Some(at) => .Some(at.0)
         .None => .None
     }
+    let (surface, edge) = pill_surface_colors(pal.dark)
     let card_st = v.style(ui.Style {
-        bg: .Some(pal.bg),
-        border: .Some(pal.border),
+        bg: .Some(surface),
+        border: .Some(edge),
         border_w: 1.0,
-        radius: 12.0,
+        radius: 8.0,
         clip_children: true,
     })
     let line_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.10)) })
@@ -2268,8 +2290,8 @@ priv fn draw_phone_published(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, c: Pho
                         if c.recent[i].icon is .Some(icon) { draw_phone_icon(mut v, "recent-icon", icon, false, 30.0) }
                     }
                     v.col("recent-text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                        v.text_box("recent-title", c.recent[i].title, .Fill, .Hug, title_st)
-                        v.text_box("recent-sub", c.recent[i].subtitle, .Fill, .Hug, sub_st)
+                        draw_apps_line(mut v, "recent-title", c.recent[i].title, 26u64, 18.0, title_st)
+                        draw_apps_line(mut v, "recent-sub", c.recent[i].subtitle, 29u64, 17.0, sub_st)
                     }
                 }
                 v.on_click(AppsFlyoutMsg.OpenPhone(.Recent(i)))
@@ -2324,25 +2346,6 @@ priv fn draw_phone_preview(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, p: Phone
     }
 }
 
-/// A battery outline filled to `level` percent, or empty when unknown.
-priv fn draw_phone_battery(mut v: ui.View<AppsFlyoutMsg>, level: Option<u8>, ink: ui.Color) {
-    let part = std.f32.min((level ?? 0u8).to_f32() / 100.0, 1.0)
-    v.canvas_static("battery-glyph", ui.Size { w: 20.0, h: 12.0 }) { mut c =>
-        let st = ui.canvas.StrokeStyle { width: 1.0, ink: ink, caps: ui.CAP_ROUND }
-        c.line(ui.canvas.Pt.new(1.0, 1.5), ui.canvas.Pt.new(16.5, 1.5), st)
-        c.line(ui.canvas.Pt.new(16.5, 1.5), ui.canvas.Pt.new(16.5, 10.5), st)
-        c.line(ui.canvas.Pt.new(16.5, 10.5), ui.canvas.Pt.new(1.0, 10.5), st)
-        c.line(ui.canvas.Pt.new(1.0, 10.5), ui.canvas.Pt.new(1.0, 1.5), st)
-        c.line(ui.canvas.Pt.new(18.5, 4.5), ui.canvas.Pt.new(18.5, 7.5), st)
-        if part > 0.0 {
-            let x = 3.0 + 11.5 * part
-            c.tri_solid(ui.canvas.Pt.new(3.0, 3.5), ui.canvas.Pt.new(x, 3.5), ui.canvas.Pt.new(x, 8.5), ink, 0u32)
-            c.tri_solid(ui.canvas.Pt.new(3.0, 3.5), ui.canvas.Pt.new(x, 8.5), ui.canvas.Pt.new(3.0, 8.5), ink, 0u32)
-        }
-    }
-    v.decorative()
-}
-
 priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status: PhoneStatus, wallpaper: Option<ui.ImageId>, w: f32, h: f32) {
     let compact = h < 570.0
     let inner = w - 32.0
@@ -2351,7 +2354,7 @@ priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status:
     let pw: f32 = if compact { 36.0 } else { 68.0 }
     let y = top + ph + 9.0
     let start = y + if compact { 61.0 } else { 76.0 }
-    let frame_st = v.style(ui.Style { bg: .Some(color_rgb(0x202020u32)), radius: 9.0, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.25 })
+    let frame_st = v.style(ui.Style { bg: .Some(color_rgb(0x202020u32)), border: .Some(color_rgba(0xFFFFFFu32, 0.16)), border_w: 1.0, radius: 9.0, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.25 })
     let screen_st = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(pal.accent.with_alpha(1.0), color_rgb(0x101830u32), 0.45)), radius: 7.0, clip_children: true })
     let lens_st = v.style(ui.Style { bg: .Some(color_rgb(0x000000u32)), radius: 2.0 })
     let split_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.18)) })
@@ -2386,14 +2389,14 @@ priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status:
             v.text("bluetooth-label", phone_bluetooth_label(status.bluetooth), link_st)
             v.describe(0u8, "Classic Bluetooth")
             v.rect("status-split", ui.Box { w: .Fixed(1.0), h: .Fixed(13.0), style: split_st })
-            draw_phone_battery(mut v, status.battery, pal.fg)
+            draw_fluent(mut v, "battery-glyph", std.text.from_scalar(phone_battery_codepoint(status.battery)), 18.0, pal.fg)
             if status.charging { draw_apps_glyph(mut v, "phone-charging", "bolt", 13.0, pal.accent) }
             v.text("battery-label", phone_battery_label(status.battery), charge_st)
             v.describe(0u8, "Windows CrossDevice battery")
         }
     }
     let names: [str; 4] = ["Messages", "Calls", "Photos", "Send files"]
-    let glyphs: [str; 4] = ["message", "call", "photo", "paperplane"]
+    let glyphs: [str; 4] = ["message", "call", "photo", "arrow.up.doc"]
     let hints: [str; 4] = [
         "Open Phone Link for messages",
         "Open Phone Link for calls",
@@ -2425,19 +2428,20 @@ priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status:
 
 /// The launcher footer: account, folder buttons and Power, with a status and Retry or Undo
 /// when there is room. `status` empty and both flags false hide the pill. (`x`, `y`) is the
-/// footer's corner in the window, which anchors its menus.
+/// footer's corner in the window, which anchors its menus. `avatar` is the account photo;
+/// without one the badge shows the initials.
 pub fn draw_apps_footer(
     mut v: ui.View<AppsFlyoutMsg>,
     pal: Palette,
     ctx: FlyoutContext,
     user: str,
-    avatar: Option<ui.ImageId>,
     status: str,
     retry: bool,
     undo: bool,
     x: f32,
     y: f32,
     w: f32,
+    avatar: ui.ImageId = ui.ImageId.none(),
 ) {
     let need: f32 = if retry || undo { 90.0 } else if !status.is_empty() { 55.0 } else { 0.0 }
     let buttons: u64 = 1u64
@@ -2448,7 +2452,7 @@ pub fn draw_apps_footer(
     let space = lay.start - lay.user_w - 24.0
     let line_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.10)) })
     let quiet_st = apps_quiet_style(mut v, pal, 5.0)
-    let disc_st = v.style(ui.Style { bg: .Some(pal.accent.with_alpha(0.15)), radius: 14.0, clip_children: true })
+    let disc_st = v.style(ui.Style { bg: .Some(pal.accent.with_alpha(0.15)), radius: 16.0, clip_children: true })
     let initials_st = apps_centered_style(mut v, pal.accent, 13.0, ui.FACE_SEMIBOLD)
     let user_st = apps_text_style(mut v, pal.fg, 13.0, ui.FACE_REGULAR)
     let status_st = apps_text_style(mut v, pal.muted, 12.0, ui.FACE_REGULAR)
@@ -2465,15 +2469,16 @@ pub fn draw_apps_footer(
     v.stack("bottom", ui.Box { w: .Fixed(w), h: .Fixed(52.0) }) { mut v =>
         v.rect("bottom-line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
         v.col("account-layer", apps_layer(14.0, 6.0)) { mut v =>
-            v.row("account", ui.Box { w: .Fixed(lay.user_w), h: .Fixed(40.0), gap: 14.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: quiet_st }) { mut v =>
-                v.col("avatar", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: disc_st }) { mut v =>
-                    match avatar {
-                        .Some(img) => v.image("avatar-image", ui.Size { w: 28.0, h: 28.0 }, img)
-                        .None => v.text("avatar-initials", apps_initials(user), initials_st)
+            v.row("account", ui.Box { w: .Fixed(lay.user_w), h: .Fixed(40.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: quiet_st }) { mut v =>
+                v.col("avatar", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: disc_st }) { mut v =>
+                    if avatar.is_none() {
+                        v.text("avatar-initials", apps_initials(user), initials_st)
+                    } else {
+                        v.image("avatar-image", ui.Size { w: 32.0, h: 32.0 }, avatar)
                     }
                     v.decorative()
                 }
-                if lay.user_w > 95.0 { v.text_box("account-name", user, .Fill, .Hug, user_st) }
+                if lay.user_w > 95.0 { draw_apps_line(mut v, "account-name", user, 22u64, 18.0, user_st) }
             }
             v.on_click(AppsFlyoutMsg.OpenFlyout(.Account, x + 30.0, y + 18.0))
             v.describe_click_label(user)
@@ -2484,14 +2489,14 @@ pub fn draw_apps_footer(
                 if !ctx.folders[i] { continue }
                 v.row_at("bottom-folder", i, ui.Box { w: .Fixed(lay.step), h: .Fixed(32.0) }) { mut v =>
                     v.col("folder-button", ui.Box { w: .Fixed(lay.hit), h: .Fixed(32.0), align: .Center, justify: .Center, style: quiet_st }) { mut v =>
-                        draw_apps_glyph(mut v, "folder-glyph", apps_folder_symbol(i), 15.0, pal.fg)
+                        draw_apps_glyph(mut v, "folder-glyph", apps_folder_symbol(i), 16.0, pal.fg)
                     }
                     v.on_click(AppsFlyoutMsg.OpenFolderButton(i))
                     v.describe_click_label(FOLDER_NAMES[i])
                 }
             }
             v.col("power", ui.Box { w: .Fixed(lay.hit), h: .Fixed(32.0), align: .Center, justify: .Center, style: quiet_st }) { mut v =>
-                draw_apps_glyph(mut v, "power-glyph", "power", 15.0, pal.fg)
+                draw_apps_glyph(mut v, "power-glyph", "power", 16.0, pal.fg)
             }
             v.on_click(AppsFlyoutMsg.OpenFlyout(.Power, x + w - 180.0, y + 18.0))
             v.describe_click_label("Power")
@@ -2867,4 +2872,13 @@ test "a picker is wider than the accent palette" {
     let pins = FlyoutPanel { title: "Add existing pin", choices: [flyout_choice("Mail", .Editor(EditorCmd.AddToFolder("a-1", "f-1")))] }
     assert flyout_palette_width(pins, 800.0) == 222.0
     assert flyout_palette_width(pins, 200.0) == 184.0
+}
+
+test "every folder and phone symbol has a Fluent glyph" {
+    for i in 0..9u64 { assert !apps_fluent_glyph(apps_folder_symbol(i)).is_empty() }
+    assert apps_fluent_glyph("power") == "\u{E7E8}"
+    assert apps_fluent_glyph("no such symbol").is_empty()
+    assert phone_battery_codepoint(.None) == 0xE996u32
+    assert phone_battery_codepoint(.Some(0u8)) == 0xE850u32
+    assert phone_battery_codepoint(.Some(100u8)) == 0xE85Au32
 }

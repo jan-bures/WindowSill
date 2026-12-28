@@ -54,68 +54,78 @@ pub fn load_warm_cache(cache_dir: str) -> Option<Vec<App>> needs { std.sys.Fs } 
     let ico_path = "$cache_dir\\icons-v2.bin"
     let raw_idx = std.sys.Fs.read(idx_path) catch { _ => return .None }
     let raw_ico = std.sys.Fs.read(ico_path) catch { _ => return .None }
+    parse_warm_cache(raw_idx.view_of(), raw_ico.view_of())
+}
+
+/// One forward pass over `[version, stamp, rows]`. Asking for row `i` by index would rescan every
+/// row before it, so each cursor here only moves to its next element.
+priv fn parse_warm_cache(raw_idx: [u8], raw_ico: [u8]) -> Option<Vec<App>> {
     if raw_ico.len() < 8u64 { return .None }
-    let ico_stamp = read_u64_le(raw_ico.view_of(), 0u64)
+    let root = std.json.Cursor.new(raw_idx)
+    let .Some(version) = cache_next_u64(mut root) else { return .None }
+    if version != 2u64 { return .None }
+    let .Some(stamp) = cache_next_u64(mut root) else { return .None }
+    if stamp != read_u64_le(raw_ico, 0u64) { return .None }
+    let .Some(rows) = (root.next_elem() catch { _ => return .None }) else { return .None }
 
-    let root = std.json.Cursor.new(raw_idx.view_of())
-    let ver = root.index(0u64) catch { _ => return .None }
-    let ver_n = ver.as_u64() catch { _ => return .None }
-    if ver_n != 2u64 { return .None }
-    let stamp_c = root.index(1u64) catch { _ => return .None }
-    let stamp_n = stamp_c.as_u64() catch { _ => return .None }
-    if stamp_n != ico_stamp { return .None }
-
-    let rows = root.index(2u64) catch { _ => return .None }
     let apps: Vec<App> = []
-    let idx: u64 = 0u64
     loop () {
-        let row = rows.index(idx) catch { _ => break }
-        let kind = (row.index(0u64) catch { _ => return .None }).as_i64() catch { _ => return .None }
-        let name = (row.index(1u64) catch { _ => return .None }).as_str() catch { _ => return .None }
-        let path = (row.index(2u64) catch { _ => return .None }).as_str() catch { _ => return .None }
-        let identity = (row.index(3u64) catch { _ => return .None }).as_str() catch { _ => return .None }
-        let aliases_c = row.index(4u64) catch { _ => return .None }
-        let aliases: Vec<str> = []
-        let ai: u64 = 0u64
-        loop () {
-            let ac = aliases_c.index(ai) catch { _ => break }
-            let astr = ac.as_str() catch { _ => break }
-            aliases.push(astr)
-            ai += 1u64
-            continue()
-        }
-        let color = (row.index(6u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
-        let offset = (row.index(7u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
-        let w = (row.index(8u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
-        let h = (row.index(9u64) catch { _ => return .None }).as_u64() catch { _ => return .None }
-        let aumid_str = match (try { (row.index(10u64)?).as_str()? }) {
-            .Ok(s) => s
-            .Err(_) => ""
-        }
-        let app = App.new(Entry {
-            aliases,
-            kind: kind.to_i32(),
-            name,
-            path,
-            identity,
-        })
-        app.color = color.to_u32()
-        if !aumid_str.is_empty() { app.aumid = .Some(aumid_str) }
-        let size = w * h * 4u64
-        if size > 0u64 && w <= 256u64 && h <= 256u64 && offset + size <= raw_ico.len() {
-            let rgba: Vec<u8> = Vec.with_capacity(size)
-            for b in raw_ico.view_of()[offset..offset + size] {
-                rgba.push(b)
-            }
-            app.icon = .Some(Icon { w: w.to_u32(), h: h.to_u32(), rgba })
-        } else if size == 0u64 {
-            app.art_missing = true
-        }
-        apps.push(app)
-        idx += 1u64
+        let .Some(row) = (rows.next_elem() catch { _ => return .None }) else { break }
+        let .Some(app) = cache_app(row, raw_ico) else { return .None }
+        apps.push(move app)
         continue()
     }
     if apps.is_empty() { .None } else { .Some(apps) }
+}
+
+/// A row is `[kind, name, path, identity, aliases, _, color, offset, w, h, aumid?]`.
+priv fn cache_app(row: std.json.Cursor, raw_ico: [u8]) -> Option<App> {
+    let cells = row
+    let .Some(kind_cell) = (cells.next_elem() catch { _ => return .None }) else { return .None }
+    let kind = kind_cell.as_i64() catch { _ => return .None }
+    let .Some(name) = cache_next_str(mut cells) else { return .None }
+    let .Some(path) = cache_next_str(mut cells) else { return .None }
+    let .Some(identity) = cache_next_str(mut cells) else { return .None }
+    let .Some(alias_cells) = (cells.next_elem() catch { _ => return .None }) else { return .None }
+    let aliases: Vec<str> = []
+    loop () {
+        let .Some(alias) = cache_next_str(mut alias_cells) else { break }
+        aliases.push(move alias)
+        continue()
+    }
+    let _ = cells.next_elem() catch { _ => return .None }
+    let .Some(color) = cache_next_u64(mut cells) else { return .None }
+    let .Some(offset) = cache_next_u64(mut cells) else { return .None }
+    let .Some(w) = cache_next_u64(mut cells) else { return .None }
+    let .Some(h) = cache_next_u64(mut cells) else { return .None }
+    let aumid = cache_next_str(mut cells) ?? ""
+
+    let app = App.new(Entry { aliases, kind: kind.to_i32(), name, path, identity })
+    app.color = color.to_u32()
+    if !aumid.is_empty() { app.aumid = .Some(aumid) }
+    // Check the sides first, so that a corrupt row cannot overflow the size.
+    if w == 0u64 || h == 0u64 {
+        app.art_missing = true
+    } else if w <= 256u64 && h <= 256u64 {
+        let size = w * h * 4u64
+        if offset <= raw_ico.len() && size <= raw_ico.len() - offset {
+            app.icon = .Some(Icon { w: w.to_u32(), h: h.to_u32(), rgba: std.slice.to_vec(raw_ico[offset..offset + size]) })
+        }
+    }
+    .Some(app)
+}
+
+/// The next element of an array as text, or `.None` at its end or when it is something else.
+priv fn cache_next_str(mut cells: std.json.Cursor) -> Option<str> {
+    let .Some(cell) = (cells.next_elem() catch { _ => return .None }) else { return .None }
+    let text = cell.as_str() catch { _ => return .None }
+    .Some(text)
+}
+
+priv fn cache_next_u64(mut cells: std.json.Cursor) -> Option<u64> {
+    let .Some(cell) = (cells.next_elem() catch { _ => return .None }) else { return .None }
+    let n = cell.as_u64() catch { _ => return .None }
+    .Some(n)
 }
 
 priv fn read_u64_le(b: [u8], off: u64) -> u64 {
@@ -152,4 +162,29 @@ test "build_catalog_entries deduplicates YT-DLP GUI alias into YDL GUI" {
     let apps: Vec<App> = [App.new(entries[0].clone())]
     assert ranked(apps.view_of(), "yt-dlp gui") == [0u64]
     assert ranked(apps.view_of(), "yt-dlp") == [0u64]
+}
+
+priv fn cache_test_misses(text: str, pixels: [u8]) -> bool {
+    let index = std.text.into_bytes(text.clone())
+    parse_warm_cache(index.view_of(), pixels) is .None
+}
+
+test "the warm cache reads rows in one pass, with and without an AUMID" {
+    let text = r#"[2,7,[[0,"Notes","C:\\n.lnk","id-1",["C:\\a.lnk","C:\\b.lnk"],0,255,8,1,1],[2,"Mail","p","id-2",[],0,16,0,0,0,"mail!App"],[1,"Far","q","id-3",[],0,16,9,1,1]]]"#
+    let index = std.text.into_bytes(move text)
+    let pixels: Vec<u8> = [7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 255u8]
+    let .Some(apps) = parse_warm_cache(index.view_of(), pixels.view_of()) else { fail std.NotFound {} }
+    assert apps.len() == 3u64
+    assert apps[0].source.name == "Notes" && apps[0].source.path == r"C:\n.lnk"
+    assert apps[0].source.aliases.len() == 2u64 && apps[0].source.aliases[1] == r"C:\b.lnk"
+    assert apps[0].color == 255u32 && apps[0].aumid.is_none()
+    assert apps[0].icon is .Some(icon) && icon.w == 1u32 && icon.rgba == [1u8, 2u8, 3u8, 255u8]
+    assert apps[1].source.kind == 2i32 && apps[1].art_missing && (apps[1].aumid.clone() ?? "") == "mail!App"
+    // The last icon would end past the pixels, so it is left out.
+    assert apps[2].icon is .None && !apps[2].art_missing
+
+    // Another version, another stamp, and a cut-off file are all misses.
+    assert cache_test_misses("[1,7,[]]", pixels.view_of())
+    assert cache_test_misses("[2,8,[]]", pixels.view_of())
+    assert cache_test_misses("[2,7,[[0,", pixels.view_of())
 }

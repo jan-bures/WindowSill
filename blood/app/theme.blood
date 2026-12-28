@@ -28,18 +28,41 @@ pub fn color_rgba(hex: u32, alpha: f32) -> ui.Color {
     ui.Color.from_rgb(hex, alpha)
 }
 
+/// Font slot of Segoe Fluent Icons. `main.blood` registers it; app fonts start at `ui.FACE_USER`.
+pub const ICON_FONT_FACE: u8 = 16u8
+
+/// Segoe Fluent Icons at `size_pt`, for text nodes that hold one symbol.
+pub fn icon_font(size_pt: f32) -> ui.Font {
+    ui.Font { face: ICON_FONT_FACE, explicit_face: true, size_pt }
+}
+
+pub fn ui_font(size_pt: f32, face: u8) -> ui.Font {
+    ui.Font.sized(size_pt, face)
+}
+
+/// The fill and border of a floating taskbar pill.
+pub fn pill_surface_colors(dark: bool) -> (ui.Color, ui.Color) {
+    if dark {
+        (color_rgba(0x2C2C2Cu32, 0.851), color_rgba(0x757575u32, 0.40))
+    } else {
+        (color_rgba(0xFCFCFCu32, 0.851), color_rgba(0x000000u32, 0.09))
+    }
+}
+
+/// `Theme::new` of `src/ui.rs`: `card` is its card, `card_hover` its hover, `card_pressed` its hot
+/// surface, `surface_alt` its control and `border` its control line.
 pub fn palette(dark: bool, accent_rgb: u32) -> Palette {
     if dark {
         Palette {
             dark: true,
-            bg: color_rgba(0x202020u32, 0.92),
-            card: color_rgba(0xFFFFFFu32, 0.055),
-            card_hover: color_rgba(0xFFFFFFu32, 0.095),
-            card_pressed: color_rgba(0xFFFFFFu32, 0.13),
-            surface_alt: color_rgba(0xFFFFFFu32, 0.035),
-            border: color_rgba(0xFFFFFFu32, 0.09),
-            fg: color_rgb(0xF3F3F3u32),
-            muted: color_rgba(0xFFFFFFu32, 0.62),
+            bg: color_rgb(0x202020u32),
+            card: color_rgba(0xFFFFFFu32, 0.05),
+            card_hover: color_rgba(0xFFFFFFu32, 0.084),
+            card_pressed: color_rgb(0x383838u32),
+            surface_alt: color_rgba(0xFFFFFFu32, 0.06),
+            border: color_rgba(0xFFFFFFu32, 0.07),
+            fg: color_rgb(0xFFFFFFu32),
+            muted: color_rgb(0xC5C5C5u32),
             accent: color_rgb(if accent_rgb != 0u32 { accent_rgb } else { 0x60CDFFu32 }),
             accent_fg: color_rgb(0x000000u32),
             danger: color_rgb(0xFF99A4u32),
@@ -49,19 +72,30 @@ pub fn palette(dark: bool, accent_rgb: u32) -> Palette {
     } else {
         Palette {
             dark: false,
-            bg: color_rgba(0xF3F3F3u32, 0.94),
-            card: color_rgba(0xFFFFFFu32, 0.72),
-            card_hover: color_rgba(0xFFFFFFu32, 0.92),
-            card_pressed: color_rgba(0x000000u32, 0.06),
-            surface_alt: color_rgba(0x000000u32, 0.03),
-            border: color_rgba(0x000000u32, 0.08),
+            bg: color_rgb(0xF3F3F3u32),
+            card: color_rgba(0xFFFFFFu32, 0.70),
+            card_hover: color_rgba(0x000000u32, 0.037),
+            card_pressed: color_rgb(0xE8E8E8u32),
+            surface_alt: color_rgba(0xFFFFFFu32, 0.70),
+            border: color_rgba(0x000000u32, 0.058),
             fg: color_rgb(0x1A1A1Au32),
-            muted: color_rgba(0x000000u32, 0.58),
-            accent: color_rgb(if accent_rgb != 0u32 { accent_rgb } else { 0x0067C0u32 }),
+            muted: color_rgb(0x5D5D5Du32),
+            accent: color_rgb(if accent_rgb != 0u32 { accent_rgb } else { 0x005FB8u32 }),
             accent_fg: color_rgb(0xFFFFFFu32),
             danger: color_rgb(0xC42B1Cu32),
             success: color_rgb(0x0F7B0Fu32),
             warning: color_rgb(0x9D5D00u32),
         }
     }
+}
+
+test "theme fonts, pill colors and accent fallbacks" {
+    let f = icon_font(15.0)
+    assert f.face == ICON_FONT_FACE && f.explicit_face && f.effective_pt() == 15.0
+    assert ui_font(12.0, ui.FACE_SEMIBOLD) == ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    assert palette(false, 0u32).accent == color_rgb(0x005FB8u32)
+    assert palette(true, 0u32).accent == color_rgb(0x60CDFFu32)
+    assert palette(true, 0x123456u32).accent == color_rgb(0x123456u32)
+    let (fill, line) = pill_surface_colors(true)
+    assert fill == color_rgba(0x2C2C2Cu32, 0.851) && line == color_rgba(0x757575u32, 0.40)
 }

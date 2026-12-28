@@ -37,38 +37,200 @@ pub fn draw_start_window(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+/// The width left for the search bar, the recent apps and the results, in points.
+pub fn start_content_width(s: AppState) -> f32 {
+    std.f32.max(s.start_w - 28.0, 200.0)
+}
+
+/// A button that only shows a symbol: no fill until the pointer is over it.
+priv fn start_glyph_button(mut v: ui.View<Msg>, pal: Palette, size: f32, radius: f32, ink: ui.Color, fill: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(fill),
+        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.07)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.11)),
+        radius: radius,
+        color: .Some(ink),
+        font: icon_font(size),
+        text_align: .Some(ui.TextAlign.Center),
+        pad: ui.Insets.zero(),
+    })
+}
+
+/// The search field in its pill, then the phone and theme buttons. 48 points high.
+pub fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        border: .Some(pal.border),
+        bg: .Some(pal.surface_alt),
+        border: .Some(ui.Color.with_alpha(pal.fg, 0.10)),
         border_w: 1.0,
         radius: 18.0,
-        pad: ui.Insets.xy(14.0, 8.0),
+        clip_children: true,
     })
-    let pill_st = v.style(ui.Style {
-        bg: .Some(pal.surface_alt),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 5.0),
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pressed_bg: .Some(ui.Color.clear()),
+        border: .Some(ui.Color.clear()),
         color: .Some(pal.fg),
+        font: ui_font(14.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(4.0, 0.0),
     })
-    v.row("search-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: bar_st }) { mut v =>
-        v.field(
-            "search-input",
-            "Search apps, settings, commands, and math…",
-            s.query,
-            ui.FieldSpec {},
-            { move text => Msg.QueryChanged(text) },
-        )
-        if !s.query.is_empty() {
-            v.button_styled("clear-q", "Clear", pill_st, Msg.ClearQuery)
+    let glyph_st = v.style(ui.Style { color: .Some(pal.muted), font: icon_font(14.0), text_align: .Some(ui.TextAlign.Center) })
+    let clear_st = start_glyph_button(mut v, pal, 12.0, 14.0, pal.muted, ui.Color.clear())
+    let phone_ink = if s.board.show_phone { pal.accent } else { pal.fg }
+    let phone_fill = if s.board.show_phone { ui.Color.with_alpha(pal.accent, 0.14) } else { ui.Color.clear() }
+    let phone_st = start_glyph_button(mut v, pal, 15.0, 5.0, phone_ink, phone_fill)
+    let theme_st = start_glyph_button(mut v, pal, 15.0, 5.0, pal.fg, ui.Color.clear())
+
+    v.row("search-row", ui.Box { w: .Fill, h: .Fixed(48.0), gap: 6.0, align: .Center }) { mut v =>
+        v.stack("search-bar", ui.Box { w: .Fill, h: .Fixed(38.0), style: bar_st }) { mut v =>
+            v.row("search-pill", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.text_box("search-glyph", "\u{E721}", .Fixed(22.0), .Fixed(20.0), glyph_st)
+                v.decorative()
+                v.field(
+                    "search-input",
+                    "Search apps, settings, commands, and math…",
+                    s.query,
+                    ui.FieldSpec { h: .Fixed(34.0), font: .Some(ui_font(14.0, ui.FACE_REGULAR)), style: field_st },
+                    { move text => Msg.QueryChanged(text) },
+                )
+                if !s.query.is_empty() {
+                    v.button_box("clear-q", "\u{E711}", .Fixed(28.0), .Fixed(28.0), clear_st, Msg.ClearQuery)
+                    v.describe_click_label("Clear search")
+                }
+            }
+            if s.start_focused {
+                // Inside the pill's straight part, so that its round ends do not cut the line.
+                let foot_st = v.style(ui.Style { blocks_input: false })
+                let line_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 1.0 })
+                v.col("search-foot", ui.Box { w: .Fill, h: .Fixed(38.0), justify: .End, style: foot_st, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                    v.rect("search-line", ui.Box { w: .Fill, h: .Fixed(2.0), style: line_st })
+                    v.decorative()
+                }
+            }
         }
-        v.button_styled("toggle-phone", if s.board.show_phone { "Phone" } else { "+ Phone" }, pill_st, Msg.TogglePhone)
-        v.button_styled("toggle-theme", if s.board.dark { "Light" } else { "Dark" }, pill_st, Msg.ToggleTheme)
+        v.button_box("toggle-phone", "\u{E8EA}", .Fixed(32.0), .Fixed(32.0), phone_st, Msg.TogglePhone)
+        v.describe_click_label(if s.board.show_phone { "Hide phone" } else { "Show phone" })
+        v.button_box("toggle-theme", if s.board.dark { "\u{E706}" } else { "\u{E708}" }, .Fixed(32.0), .Fixed(32.0), theme_st, Msg.ToggleTheme)
+        v.describe_click_label(if s.board.dark { "Use light theme" } else { "Use dark theme" })
     }
 }
 
+// Recently opened apps ------------------------------------------------------
+
+/// How many recent apps fit side by side: three, or two in a narrow window.
+pub fn recent_columns(w: f32) -> u64 {
+    if w >= 480.0 { 3u64 } else { 2u64 }
+}
+
+/// The recent apps that are still installed, newest first, as indices into `apps`.
+pub fn recent_app_indices(apps: [core.App], recent: [core.RecentApp], limit: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..recent.len() {
+        if out.len() >= limit { break }
+        if find_app_by_key(apps, recent[i].key) is .Some(at) { out.push(at) }
+    }
+    out
+}
+
+/// "Recent" and one row of recently opened apps: 28 + 10 + 46 = 84 points, which `host_layout`
+/// counts on.
+pub fn draw_recent_section(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+    let w = start_content_width(s)
+    let cols = recent_columns(w)
+    let shown = recent_app_indices(s.apps.view_of(), s.board.recent.view_of(), cols)
+    if shown.is_empty() { return }
+    let gap: f32 = 8.0
+    let cell_w = std.f32.floor((w - gap * (cols - 1u64).to_f32()) / cols.to_f32())
+    let cell_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 7.0,
+        clip_children: true,
+    })
+    v.col("recent-section", ui.Box { w: .Fill, h: .Fixed(84.0), gap: 10.0 }) { mut v =>
+        draw_result_heading(mut v, pal, "recent-heading", "Recent", w)
+        v.row("recent-row", ui.Box { w: .Fill, h: .Fixed(46.0), gap: gap }) { mut v =>
+            for i in shown {
+                v.stack_at("recent-app", i, ui.Box { w: .Fixed(cell_w), h: .Fixed(46.0), style: cell_st }) { mut v =>
+                    put_app_picture(mut v, s, i, 11.0, 11.0, 24.0)
+                    put_line(mut v, "recent-name", s.apps[i].source.name, 45.0, 13.0, cell_w - 55.0, 13.0, ui.FACE_MEDIUM, ui.TextAlign.Left, pal.fg)
+                }
+                v.on_click(Msg.LaunchApp(i))
+                v.describe_click_label(s.apps[i].source.name)
+            }
+        }
+    }
+}
+
+/// App `i`'s icon at (`x`, `y`), or its first letter on its color until the icon is uploaded.
+priv fn put_app_picture(mut v: ui.View<Msg>, s: AppState, i: u64, x: f32, y: f32, side: f32) {
+    if s.app_images.get_view(s.apps[i].key) is .Some(img) {
+        put_image(mut v, "picture", x, y, side, img.to_owned())
+        return
+    }
+    let badge_st = v.style(ui.Style { bg: .Some(color_rgb(s.apps[i].color)), radius: 6.0 })
+    let font = side * 0.46
+    put_box(mut v, "picture", x, y, side, side, badge_st)
+    put_line(
+        mut v,
+        "picture-letter",
+        first_letter(s.apps[i].source.name),
+        x,
+        y + (side - std.f32.ceil(font * 1.4)) / 2.0,
+        side,
+        font,
+        ui.FACE_SEMIBOLD,
+        ui.TextAlign.Center,
+        color_rgb(0xFFFFFFu32),
+    )
+}
+
+// Search results ------------------------------------------------------------
+
+/// The 28 point title of a section.
+priv fn draw_result_heading(mut v: ui.View<Msg>, pal: Palette, key: str, text: str, w: f32) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(28.0) }) { mut v =>
+        put_line(mut v, "title", text, 0.0, 4.0, w, 14.0, ui.FACE_SEMIBOLD, ui.TextAlign.Left, pal.fg)
+    }
+}
+
+/// Name over details, right of the 32 point icon of a result.
+priv fn put_result_text(mut v: ui.View<Msg>, pal: Palette, title: str, detail: str, w: f32) {
+    put_line(mut v, "name", title, 56.0, 5.0, w - 72.0, 15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Left, pal.fg)
+    put_line(mut v, "detail", detail, 56.0, 28.0, w - 72.0, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left, pal.muted)
+}
+
+/// A symbol on a tinted tile, where an app would show its icon.
+priv fn put_result_glyph(mut v: ui.View<Msg>, glyph: str, size: f32, ink: ui.Color, tint: f32) {
+    let tile_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(ink, tint)), radius: 7.0 })
+    put_box(mut v, "glyph-tile", 12.0, 11.0, 32.0, 32.0, tile_st)
+    put_glyph(mut v, "glyph", glyph, 12.0 + (32.0 - size) / 2.0, 11.0 + (32.0 - size) / 2.0, size, ink)
+}
+
+/// The title over the quick actions, by the kind of the first.
+pub fn quick_heading(quick: [core.QuickHit]) -> str {
+    if quick.is_empty() { return "Run" }
+    match quick[0] {
+        .Calc { .. } => "Calculator"
+        .Path { .. } => "Path"
+        .Run { .. } => "Run"
+    }
+}
+
+/// What kind of app a result is.
+pub fn app_kind_label(kind: i32, art_missing: bool) -> str {
+    if art_missing { return "Icon unavailable" }
+    match kind {
+        0i32 => "Desktop app"
+        1i32 => "Desktop app · All users"
+        _ => "Packaged app"
+    }
+}
+
+// The three styles are the caller's; a row sets its own fonts and colors to match Rust.
 priv fn draw_search_results(
     s: AppState,
     pal: Palette,
@@ -77,104 +239,91 @@ priv fn draw_search_results(
     sub_st: ui.StyleId,
     mut v: ui.View<Msg>,
 ) {
+    let _ = heading_st
+    let _ = title_st
+    let _ = sub_st
+    // The scroll bar covers the last points of a row.
+    let w = start_content_width(s) - 12.0
     let row_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        border: .Some(pal.border),
-        border_w: 1.0,
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.055)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
         radius: 8.0,
-        pad: ui.Insets.xy(12.0, 8.0),
+        clip_children: true,
     })
     let sel_st = v.style(ui.Style {
-        bg: .Some(pal.card_hover),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        border: .Some(pal.accent),
-        border_w: 1.5,
+        bg: .Some(ui.Color.with_alpha(pal.fg, 0.08)),
+        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.10)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.12)),
         radius: 8.0,
-        pad: ui.Insets.xy(12.0, 8.0),
+        clip_children: true,
     })
 
-    v.scroll("search-results", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+    v.scroll("search-results", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
         let row_ix: u64 = 0u64
         for sec in s.outcome.sections {
             match sec {
                 .Promoted => {
-                    v.text("sec-promoted", "Quick action", heading_st)
+                    draw_result_heading(mut v, pal, "sec-promoted", quick_heading(s.outcome.quick.view_of()), w)
                     for i in 0..s.outcome.promoted_len {
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
-                        draw_quick_row(s.outcome.quick[i], i, st, title_st, sub_st, mut v)
+                        draw_quick_row(s.outcome.quick[i], i, st, pal, w, mut v)
                         row_ix += 1u64
                     }
                 }
                 .Apps => {
-                    v.text("sec-apps", "Apps", heading_st)
+                    draw_result_heading(mut v, pal, "sec-apps", "Apps", w)
+                    if s.outcome.matches.is_empty() {
+                        v.stack("no-apps", ui.Box { w: .Fill, h: .Fixed(34.0) }) { mut v =>
+                            put_line(mut v, "text", if s.apps.is_empty() { "Loading apps…" } else { "No matching apps" }, 12.0, 6.0, w - 24.0, 14.0, ui.FACE_REGULAR, ui.TextAlign.Left, pal.muted)
+                        }
+                    }
                     for app_idx in s.outcome.matches {
-                        if app_idx >= s.apps.len() { continue }
+                        // A row without its app still counts: the keyboard counts it too.
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
-                        let app = s.apps[app_idx]
-                        let badge_bg = v.style(ui.Style {
-                            bg: .Some(color_rgb(app.color)),
-                            radius: 6.0,
-                        })
-                        v.row_at("app-hit", app_idx, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
-                            if s.app_images.get_view(app.key) is .Some(img) {
-                                v.image("app-ico", ui.Size { w: 28.0, h: 28.0 }, img.to_owned())
-                            } else {
-                                v.rect("app-ph", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: badge_bg })
-                            }
-                            v.col("app-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                v.text("name", app.source.name, title_st)
-                                let subtitle = if !app.alias_folded.is_empty() {
-                                    "App · ${core.CATEGORIES[app.category]} · alias match"
-                                } else {
-                                    "App · ${core.CATEGORIES[app.category]}"
-                                }
-                                v.text("sub", subtitle, sub_st)
-                            }
+                        row_ix += 1u64
+                        if app_idx >= s.apps.len() { continue }
+                        v.stack_at("app-hit", app_idx, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
+                            put_app_picture(mut v, s, app_idx, 12.0, 11.0, 32.0)
+                            put_result_text(mut v, pal, s.apps[app_idx].source.name, app_kind_label(s.apps[app_idx].source.kind, s.apps[app_idx].art_missing), w)
                         }
                         v.on_click(Msg.LaunchApp(app_idx))
-                        row_ix += 1u64
+                        v.describe_click_label(s.apps[app_idx].source.name)
                     }
                 }
                 .Settings => {
-                    v.text("sec-settings", "Settings", heading_st)
+                    draw_result_heading(mut v, pal, "sec-settings", "Settings", w)
                     for si in 0..s.outcome.settings.len() {
-                        let hit = s.outcome.settings[si]
-                        if hit.index >= s.settings.len() { continue }
-                        let entry = s.settings[hit.index]
+                        let at = s.outcome.settings[si].index
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
-                        v.row_at("set-hit", hit.index, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
-                            v.col("set-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                v.text("title", entry.title, title_st)
-                                v.text("cat", entry.category, sub_st)
-                            }
-                        }
-                        v.on_click(Msg.LaunchSetting(hit.index))
                         row_ix += 1u64
+                        if at >= s.settings.len() { continue }
+                        v.stack_at("set-hit", at, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
+                            put_result_glyph(mut v, std.text.from_scalar(s.settings[at].glyph), 17.0, pal.accent, 0.14)
+                            put_result_text(mut v, pal, s.settings[at].title, s.settings[at].category, w)
+                        }
+                        v.on_click(Msg.LaunchSetting(at))
+                        v.describe_click_label(s.settings[at].title)
                     }
                 }
                 .Commands => {
-                    v.text("sec-cmds", "Commands", heading_st)
+                    draw_result_heading(mut v, pal, "sec-cmds", "Commands", w)
                     for ci in 0..s.outcome.commands.len() {
-                        let cmd = s.outcome.commands[ci]
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
-                        v.row_at("cmd-hit", ci, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
-                            v.col("cmd-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                v.text("name", cmd.name, title_st)
-                                v.text("path", cmd.path, sub_st)
-                            }
+                        row_ix += 1u64
+                        v.stack_at("cmd-hit", ci, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
+                            put_result_glyph(mut v, "\u{E756}", 17.0, pal.fg, 0.08)
+                            put_result_text(mut v, pal, s.outcome.commands[ci].name, s.outcome.commands[ci].dir, w)
                         }
                         v.on_click(Msg.LaunchCommand(ci))
-                        row_ix += 1u64
+                        v.describe_click_label(s.outcome.commands[ci].name)
                     }
                 }
                 .FallbackRun => {
-                    v.text("sec-run", "Run", heading_st)
+                    draw_result_heading(mut v, pal, "sec-run", "Run", w)
                     for i in s.outcome.promoted_len..s.outcome.quick.len() {
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
-                        draw_quick_row(s.outcome.quick[i], i, st, title_st, sub_st, mut v)
+                        draw_quick_row(s.outcome.quick[i], i, st, pal, w, mut v)
                         row_ix += 1u64
                     }
                 }
@@ -183,29 +332,22 @@ priv fn draw_search_results(
     }
 }
 
-priv fn draw_quick_row(
-    hit: core.QuickHit,
-    idx: u64,
-    st: ui.StyleId,
-    title_st: ui.StyleId,
-    sub_st: ui.StyleId,
-    mut v: ui.View<Msg>,
-) {
-    v.row_at("quick-hit", idx, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
-        v.col("q-txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            match hit {
-                .Calc { expr, formatted, .. } => {
-                    v.text("val", "= $formatted", title_st)
-                    v.text("expr", "$expr · Click to copy", sub_st)
-                }
-                .Path { display, path, folder } => {
-                    v.text("disp", display, title_st)
-                    v.text("sub", if folder { "Folder · $path" } else { "File · $path" }, sub_st)
-                }
-                .Run { display, subtitle, .. } => {
-                    v.text("disp", display, title_st)
-                    v.text("sub", subtitle, sub_st)
-                }
+priv fn draw_quick_row(hit: core.QuickHit, idx: u64, st: ui.StyleId, pal: Palette, w: f32, mut v: ui.View<Msg>) {
+    v.stack_at("quick-hit", idx, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
+        match hit {
+            .Calc { expr, formatted, .. } => {
+                put_result_glyph(mut v, "\u{E8EF}", 17.0, pal.accent, 0.16)
+                put_result_text(mut v, pal, "= $formatted", "$expr · Press Enter to copy", w)
+            }
+            .Path { display, path, folder } => {
+                let same = std.text.eq_ignore_ascii_case(path, display)
+                let detail = if !same { path.clone() } else if folder { "Open folder" } else { "Open file" }
+                put_result_glyph(mut v, if folder { "\u{E8B7}" } else { "\u{E8A5}" }, 18.0, pal.accent, 0.14)
+                put_result_text(mut v, pal, display, detail, w)
+            }
+            .Run { display, subtitle, .. } => {
+                put_result_glyph(mut v, "\u{E756}", 17.0, pal.accent, 0.14)
+                put_result_text(mut v, pal, display, subtitle, w)
             }
         }
     }
@@ -368,4 +510,31 @@ pub fn find_app_by_key(apps: [core.App], key: str) -> Option<u64> {
         if apps[i].key == key { return .Some(i) }
     }
     .None
+}
+
+test "recent apps skip what is gone and stop at one row" {
+    let apps: Vec<core.App> = []
+    apps.push(core.App { source: core.Entry { name: "One" }, key: "k1" })
+    apps.push(core.App { source: core.Entry { name: "Two" }, key: "k2" })
+    apps.push(core.App { source: core.Entry { name: "Three" }, key: "k3" })
+    let recent: Vec<core.RecentApp> = []
+    recent.push(core.RecentApp { key: "k3", timestamp: 9u64 })
+    recent.push(core.RecentApp { key: "gone", timestamp: 8u64 })
+    recent.push(core.RecentApp { key: "k1", timestamp: 7u64 })
+    recent.push(core.RecentApp { key: "k2", timestamp: 6u64 })
+    let two = recent_app_indices(apps.view_of(), recent.view_of(), 2u64)
+    assert two.len() == 2u64 && two[0] == 2u64 && two[1] == 0u64
+    assert recent_app_indices(apps.view_of(), recent.view_of(), 9u64).len() == 3u64
+    assert recent_columns(690.0) == 3u64 && recent_columns(320.0) == 2u64
+}
+
+test "result headings and app kinds read as in Rust" {
+    let quick: Vec<core.QuickHit> = []
+    assert quick_heading(quick.view_of()) == "Run"
+    quick.push(core.QuickHit.Calc { expr: "1+1", value: "2", formatted: "2" })
+    assert quick_heading(quick.view_of()) == "Calculator"
+    assert app_kind_label(0i32, false) == "Desktop app"
+    assert app_kind_label(1i32, false) == "Desktop app · All users"
+    assert app_kind_label(2i32, false) == "Packaged app"
+    assert app_kind_label(2i32, true) == "Icon unavailable"
 }

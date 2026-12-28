@@ -7,9 +7,9 @@ namespace windowsill
 
 const WIDGET_TAU: f32 = 6.283185
 const WIDGET_HALF_PI: f32 = 1.570796
-const WEATHER_WIDTH: f32 = 348.0
-const USAGE_WIDTH: f32 = 364.0
-const MEDIA_WIDTH: f32 = 340.0
+const WEATHER_WIDTH: f32 = 380.0
+const USAGE_WIDTH: f32 = 396.0
+const MEDIA_WIDTH: f32 = 320.0
 
 pub enum WidgetMsg {
     Noop
@@ -363,46 +363,45 @@ pub fn usage_reset_label(used: u32, remaining_seconds: u64, has_remaining: bool,
     "Resets $reset_local"
 }
 
-pub fn usage_selected_window_index(p: UsageProvider, preferred: u64) -> Option<u64> {
-    if p.windows.len() == 0u64 {
-        return .None
+/// `p` as the core model, which knows how long each named limit runs and how limits rank.
+priv fn wcore_provider(p: UsageProvider) -> core.AiProvider {
+    let out = core.AiProvider { name: p.name.clone() }
+    for i in 0..p.windows.len() {
+        let w = p.windows[i]
+        let remaining: Option<u64> = if w.has_remaining { .Some(w.remaining_seconds) } else { .None }
+        out.windows.push(core.AiWindow { name: w.name.clone(), used: w.used, remaining_seconds: remaining })
     }
+    out
+}
+
+/// Up to three limits for the concentric rings, longest first.
+priv fn usage_window_order(p: UsageProvider) -> Vec<u64> {
+    wcore_provider(p).concentric_order()
+}
+
+/// The limit a gauge shows: `preferred` counts from one, and 0 means the longest limit.
+pub fn usage_selected_window_index(p: UsageProvider, preferred: u64) -> Option<u64> {
     if preferred > 0u64 && preferred - 1u64 < p.windows.len() {
         return .Some(preferred - 1u64)
     }
-    // fallback: longest name heuristic (5h / 7d) is represented by the first window.
-    .Some(0u64)
+    wcore_provider(p).longest_window_index()
+}
+
+priv fn usage_ring_for(w: UsageWindow, left: bool, elapsed: u64) -> UsageRing {
+    let target: Option<u32> = if w.has_remaining {
+        usage_even_pace_percent(usage_total_for_name(w.name), .Some(w.remaining_seconds), elapsed, left)
+    } else { .None }
+    UsageRing { pct: usage_percent(w.used, left), left, target }
 }
 
 pub fn usage_rings_for(p: UsageProvider, left: bool, style: UsagePillStyle, selected_window: u64, elapsed: u64) -> Vec<UsageRing> {
     let rings: Vec<UsageRing> = []
-    if p.windows.len() == 0u64 {
+    if style == UsagePillStyle.Concentric {
+        for i in usage_window_order(p) { rings.push(usage_ring_for(p.windows[i], left, elapsed)) }
         return rings
     }
-    if style != UsagePillStyle.Concentric {
-        let win_count = p.windows.len()
-        let i = if selected_window > 0u64 && selected_window - 1u64 < win_count {
-            selected_window - 1u64
-        } else {
-            0u64
-        }
-        if i >= win_count { return rings }
-        let w = p.windows[i]
-        let total = usage_total_for_name(w.name)
-        let target: Option<u32> = if w.has_remaining {
-            usage_even_pace_percent(total, .Some(w.remaining_seconds), elapsed, left)
-        } else { .None }
-        rings.push(UsageRing { pct: usage_percent(w.used, left), left, target })
-        return rings
-    }
-    let cap = std.num.min<u64>(p.windows.len(), 3u64)
-    for i in 0..cap {
-        let w = p.windows[i]
-        let total = usage_total_for_name(w.name)
-        let target: Option<u32> = if w.has_remaining {
-            usage_even_pace_percent(total, .Some(w.remaining_seconds), elapsed, left)
-        } else { .None }
-        rings.push(UsageRing { pct: usage_percent(w.used, left), left, target })
+    if usage_selected_window_index(p, selected_window) is .Some(i) {
+        rings.push(usage_ring_for(p.windows[i], left, elapsed))
     }
     rings
 }
@@ -449,21 +448,21 @@ priv fn ws(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
     ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
 }
 
-priv fn wfill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
-    if r <= 0.0 { return }
-    let center = ui.canvas.Pt.new(cx, cy)
-    let prev_r = r
-    for i in 0..10u64 {
-        let a0 = i.to_f32() * 0.6283185
-        let a1 = (i + 1u64).to_f32() * 0.6283185
-        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * prev_r, cy + std.f32.sin(a0) * prev_r)
-        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * prev_r, cy + std.f32.sin(a1) * prev_r)
-        c.tri_solid(center, p0, p1, ink, 0u32)
-    }
+/// `(ring radius, stroke width)` of the arc that fills a disc of radius `r`. The stroke reaches out
+/// to exactly `r` and overlaps its own center by `r / 2`, so tiny dots keep a solid middle.
+priv fn wdisc_ring(r: f32) -> (f32, f32) {
+    (r * 0.25, r * 1.5)
 }
 
-priv fn wlerp_pt(cx: f32, cy: f32, s: f32, nx: f32, ny: f32) -> ui.canvas.Pt {
-    ui.canvas.Pt.new(cx + nx * s, cy + ny * s)
+/// A filled disc with an analytic, antialiased edge.
+priv fn wfill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    if !(r > 0.0) { return }
+    let (ring, width) = wdisc_ring(r)
+    c.arc(ui.canvas.Pt.new(cx, cy), ring, 0.0, WIDGET_TAU, ws(width, ink))
+}
+
+priv fn wmix(from: u32, to: u32, t: f32) -> ui.Color {
+    ui.Color.mix_srgb(color_rgb(from), color_rgb(to), std.f32.clamp(t, 0.0, 1.0))
 }
 
 pub fn temp_scale_color(celsius: f32) -> ui.Color {
@@ -487,134 +486,251 @@ pub fn temp_scale_color(celsius: f32) -> ui.Color {
     color_rgb(0xf87171u32)
 }
 
+/// A soft radial glow from stacked discs. `profile` maps the distance from the center to the
+/// opacity wanted there; the glow ends at `outer`.
+priv fn wglow(mut c: ui.canvas.Ctx, cx: f32, cy: f32, outer: f32, steps: u64, rgb: u32, profile: f32 -> f32) {
+    let floor = profile(outer)
+    let laid: f32 = 0.0
+    for i in 0..steps {
+        let edge = outer * (1.0 - i.to_f32() / steps.to_f32())
+        let mid = outer * (1.0 - (i.to_f32() + 0.5) / steps.to_f32())
+        let want = std.f32.clamp(profile(mid) - floor, 0.0, 0.98)
+        // Discs lie on top of each other, so each one only adds what is still missing.
+        let add = std.f32.clamp((want - laid) / (1.0 - laid), 0.0, 1.0)
+        if add > 0.0 {
+            wfill_circle(mut c, cx, cy, edge, color_rgba(rgb, add))
+            laid = want
+        }
+    }
+}
+
+/// Draws `shape` with a vertical gradient: once per band, each band clipped to its own rows.
+/// The gradient runs from `top` at `g0` to `bottom` at `g1`; `y0`..`y1` bounds the shape.
+priv fn wbanded(mut c: ui.canvas.Ctx, y0: f32, y1: f32, bands: u64, top: u32, bottom: u32, g0: f32, g1: f32, shape: (mut ui.canvas.Ctx, ui.Color) -> ()) {
+    let n = std.num.max<u64>(bands, 1u64)
+    let step = (y1 - y0) / n.to_f32()
+    let span = std.f32.max(g1 - g0, 0.001)
+    for i in 0..n {
+        let from = y0 + step * i.to_f32()
+        let to = from + step
+        let ink = wmix(top, bottom, ((from + to) * 0.5 - g0) / span)
+        // The outer bands reach past the shape, so its antialiased edge is not cut.
+        let clip_from = if i == 0u64 { from - 2.0 } else { from }
+        let clip_to = if i + 1u64 == n { to + 2.0 } else { to }
+        c.set_clip(ui.Rect.new(-1000.0, clip_from, 4000.0, clip_to - clip_from))
+        shape(mut c, ink)
+    }
+    c.clear_clip()
+}
+
 priv fn wdraw_sun_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, r: f32) {
     let px = cx + nx * s
     let py = cy + ny * s
     let rr = r * s
-    let gold = color_rgb(0xffc233u32)
-    let bright = color_rgb(0xffe06au32)
-    // Warm rays.
-    let ray_ink = color_rgba(0xffd45au32, 0.95)
-    for i in 0..8u64 {
-        let a = i.to_f32() * 0.7853982 + 0.2
-        let c0 = std.f32.cos(a)
-        let s0 = std.f32.sin(a)
-        let p0 = ui.canvas.Pt.new(px + c0 * rr * 1.18, py + s0 * rr * 1.18)
-        let p1 = ui.canvas.Pt.new(px + c0 * rr * 1.58, py + s0 * rr * 1.58)
-        c.line(p0, p1, ws(std.f32.max(1.2, rr * 0.16), ray_ink))
+    wglow(mut c, px, py, rr * 1.95, 9u64, 0xffd647u32, { d =>
+        let past = std.f32.max(d - rr * 0.8, 0.0) / (rr * 0.65)
+        0.34 * std.f32.exp(-(past * past))
+    })
+    // A sphere lit from the top left: the rim is orange, the highlight pale yellow.
+    let layers = 8u64
+    for i in 0..layers {
+        let k = i.to_f32() / layers.to_f32()
+        let rad = 1.0 - k * 0.92
+        let core = wmix(0xfff176u32, 0xffb703u32, 1.0 - k * 1.05)
+        let rim = std.f32.smoothstep(0.55, 1.0, rad) * 0.62
+        let ink = ui.Color.mix_srgb(core, color_rgb(0xf97316u32), rim)
+        wfill_circle(mut c, px - rr * 0.27 * k, py - rr * 0.27 * k, rr * rad, ink)
     }
-    wfill_circle(mut c, px, py, rr, gold)
-    wfill_circle(mut c, px - rr * 0.18, py - rr * 0.18, rr * 0.62, bright)
 }
 
+/// A four-point sparkle: two thin crossed strokes with a brighter heart.
 priv fn wdraw_star(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color) {
-    c.line(ui.canvas.Pt.new(x - r, y), ui.canvas.Pt.new(x + r, y), ws(1.2, ink))
-    c.line(ui.canvas.Pt.new(x, y - r), ui.canvas.Pt.new(x, y + r), ws(1.2, ink))
+    let arm = ws(std.f32.max(r * 0.36, 0.5), ink)
+    c.line(ui.canvas.Pt.new(x - r, y), ui.canvas.Pt.new(x + r, y), arm)
+    c.line(ui.canvas.Pt.new(x, y - r), ui.canvas.Pt.new(x, y + r), arm)
+    wfill_circle(mut c, x, y, r * 0.42, ink)
+}
+
+/// The crescent left when a disc at offset `(ox, oy)` with radius `rc` is cut from the disc at
+/// `(px, py)`. It is a triangle strip, so nothing has to be painted over with a sky color.
+priv fn wfill_crescent(mut c: ui.canvas.Ctx, px: f32, py: f32, r: f32, ox: f32, oy: f32, rc: f32, alpha: f32) {
+    let gap = std.f32.hypot(ox, oy)
+    if !(r > 0.0) || !(gap > 0.0) { return }
+    let along = (gap * gap + r * r - rc * rc) / (2.0 * gap)
+    let across = std.f32.sqrt(std.f32.max(r * r - along * along, 0.0))
+    let axis = std.f32.atan2(oy, ox)
+    let outer_half = std.f32.atan2(across, along)
+    let inner_half = std.f32.atan2(across, along - gap)
+    let left = px - r
+    let segs = 28u64
+    for i in 0..segs {
+        let t0 = i.to_f32() / segs.to_f32()
+        let t1 = (i + 1u64).to_f32() / segs.to_f32()
+        let oa0 = axis + outer_half + (WIDGET_TAU - outer_half * 2.0) * t0
+        let oa1 = axis + outer_half + (WIDGET_TAU - outer_half * 2.0) * t1
+        let ia0 = axis + inner_half + (WIDGET_TAU - inner_half * 2.0) * t0
+        let ia1 = axis + inner_half + (WIDGET_TAU - inner_half * 2.0) * t1
+        let o0 = ui.canvas.Pt.new(px + std.f32.cos(oa0) * r, py + std.f32.sin(oa0) * r)
+        let o1 = ui.canvas.Pt.new(px + std.f32.cos(oa1) * r, py + std.f32.sin(oa1) * r)
+        let n0 = ui.canvas.Pt.new(px + ox + std.f32.cos(ia0) * rc, py + oy + std.f32.sin(ia0) * rc)
+        let n1 = ui.canvas.Pt.new(px + ox + std.f32.cos(ia1) * rc, py + oy + std.f32.sin(ia1) * rc)
+        let co0 = ui.Color.with_alpha(wmix(0xfff7ccu32, 0xfacc15u32, (o0.x - left) / (2.0 * r) * 0.65), alpha)
+        let co1 = ui.Color.with_alpha(wmix(0xfff7ccu32, 0xfacc15u32, (o1.x - left) / (2.0 * r) * 0.65), alpha)
+        let cn0 = ui.Color.with_alpha(wmix(0xfff7ccu32, 0xfacc15u32, (n0.x - left) / (2.0 * r) * 0.65), alpha)
+        let cn1 = ui.Color.with_alpha(wmix(0xfff7ccu32, 0xfacc15u32, (n1.x - left) / (2.0 * r) * 0.65), alpha)
+        // Bits 8, 16 and 32 make an edge a-b, b-c or c-a sharp. Only the two curves are smoothed;
+        // edges shared inside the strip stay sharp, so no seams show.
+        c.tri(o0, o1, n0, co0, co1, cn0, 48u32)
+        c.tri(o1, n1, n0, co1, cn1, cn0, 40u32)
+    }
 }
 
 priv fn wdraw_moon_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, r: f32) {
     let px = cx + nx * s
     let py = cy + ny * s
     let rr = r * s
-    // Crescent formed by a filled disc and an overlapping sky-colored cutout.
-    wfill_circle(mut c, px, py, rr, color_rgb(0xfff2b0u32))
-    let cut = color_rgba(0x1f3975u32, 1.0)
-    wfill_circle(mut c, px + rr * 0.42, py - rr * 0.28, rr * 0.86, cut)
-    let star_ink = color_rgba(0xfff8d0u32, 0.92)
-    wdraw_star(mut c, px + rr * 1.35, py - rr * 1.25, rr * 0.18, star_ink)
-    wdraw_star(mut c, px + rr * 1.65, py - rr * 0.35, rr * 0.12, star_ink)
+    wglow(mut c, px, py, rr * 1.9, 8u64, 0xf2e6a6u32, { d =>
+        let past = std.f32.max(d - rr * 0.7, 0.0) / (rr * 0.75)
+        0.25 * std.f32.exp(-(past * past))
+    })
+    wfill_crescent(mut c, px, py, rr, rr * 0.42, -(rr * 0.28), rr * 0.86, 1.0)
 }
 
-priv fn wfill_cloud_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, scale: f32, top: ui.Color, bot: ui.Color) {
-    let sc = scale * s
-    let ccx = cx + nx * s
-    let ccy = cy + ny * s
-    // Rounded base.
-    c.line(ui.canvas.Pt.new(ccx - sc * 0.56, ccy + sc * 0.17), ui.canvas.Pt.new(ccx + sc * 0.56, ccy + sc * 0.17), ws(sc * 0.34, bot))
-    // Puff silhouettes.
-    wfill_circle(mut c, ccx - sc * 0.30, ccy + sc * 0.02, sc * 0.28, bot)
-    wfill_circle(mut c, ccx + sc * 0.30, ccy + sc * 0.02, sc * 0.27, bot)
-    wfill_circle(mut c, ccx - sc * 0.02, ccy - sc * 0.13, sc * 0.36, top)
-    wfill_circle(mut c, ccx - sc * 0.36, ccy - sc * 0.04, sc * 0.22, top)
-    wfill_circle(mut c, ccx + sc * 0.36, ccy - sc * 0.02, sc * 0.22, top)
+/// The cloud silhouette: a rounded base and three puffs, `k` points per unit.
+priv fn wcloud_shape(mut c: ui.canvas.Ctx, x: f32, y: f32, k: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x - k * 0.38, y + k * 0.16), ui.canvas.Pt.new(x + k * 0.38, y + k * 0.16), ws(k * 0.48, ink))
+    wfill_circle(mut c, x - k * 0.30, y + k * 0.02, k * 0.30, ink)
+    wfill_circle(mut c, x + k * 0.02, y - k * 0.14, k * 0.37, ink)
+    wfill_circle(mut c, x + k * 0.34, y + k * 0.04, k * 0.27, ink)
 }
 
-priv fn wdraw_raindrop_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, len: f32, ink: ui.Color) {
+priv fn wfill_cloud_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, scale: f32, top: u32, bottom: u32) {
+    let k = scale * s
+    let x = cx + nx * s
+    let y = cy + ny * s
+    // A faint contact shadow under the base.
+    let sy = y + k * 0.20
+    c.line(ui.canvas.Pt.new(x - k * 0.38, sy), ui.canvas.Pt.new(x + k * 0.38, sy), ws(k * 0.48, color_rgba(0x0d1a38u32, 0.16)))
+    let bands = std.f32.clamp(std.f32.ceil(k * 0.5), 5.0, 10.0).to_u64()
+    wbanded(mut c, y - k * 0.51, y + k * 0.40, bands, top, bottom, y - k * 0.45, y + k * 0.40, { mut b, ink =>
+        wcloud_shape(mut b, x, y, k, ink)
+    })
+}
+
+/// A slanted capsule of rain, bright at its head.
+priv fn wdraw_raindrop_norm(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, nx: f32, ny: f32, len: f32) {
     let px = cx + nx * s
     let py = cy + ny * s
     let l = len * s
-    c.line(ui.canvas.Pt.new(px + l * 0.18, py - l * 0.45), ui.canvas.Pt.new(px - l * 0.18, py + l * 0.45), ws(std.f32.max(1.2, s * 0.09), ink))
+    let from = ui.canvas.Pt.new(px + l * 0.18, py - l * 0.45)
+    let to = ui.canvas.Pt.new(px - l * 0.18, py + l * 0.45)
+    wbanded(mut c, py - l * 0.69, py + l * 0.69, 4u64, 0x7dd3fcu32, 0x38bdf8u32, py - l * 0.5, py + l * 0.5, { mut b, ink =>
+        b.line(from, to, ws(l * 0.48, ink))
+    })
 }
 
-priv fn wdraw_icon_kind(mut c: ui.canvas.Ctx, kind: IconKind, cx: f32, cy: f32, size: f32, day_sky: bool) {
+/// The lightning bolt: three joined capsules over a warm glow.
+priv fn wbolt_shape(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, grow: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(cx + 0.06 * s, cy + 0.12 * s)
+    let b = ui.canvas.Pt.new(cx - 0.14 * s, cy + 0.48 * s)
+    let d = ui.canvas.Pt.new(cx + 0.10 * s, cy + 0.48 * s)
+    let e = ui.canvas.Pt.new(cx - 0.08 * s, cy + 0.84 * s)
+    c.line(a, b, ws((0.075 + grow) * 2.0 * s, ink))
+    c.line(b, d, ws((0.068 + grow) * 2.0 * s, ink))
+    c.line(d, e, ws((0.062 + grow) * 2.0 * s, ink))
+}
+
+priv fn wdraw_bolt(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32) {
+    wbolt_shape(mut c, cx, cy, s, 0.12, color_rgba(0xfde047u32, 0.10))
+    wbolt_shape(mut c, cx, cy, s, 0.06, color_rgba(0xfde047u32, 0.18))
+    wbanded(mut c, cy + 0.04 * s, cy + 0.91 * s, 6u64, 0xfef08au32, 0xf59e0bu32, cy + 0.10 * s, cy + 0.86 * s, { mut b, ink =>
+        wbolt_shape(mut b, cx, cy, s, 0.0, ink)
+    })
+}
+
+priv fn wfog_bar(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, ny: f32, half: f32, alpha: f32) {
+    let y = cy + ny * s
+    let reach = (half - 0.06) * s
+    c.line(ui.canvas.Pt.new(cx - reach, y), ui.canvas.Pt.new(cx + reach, y), ws(0.12 * s, color_rgba(0xe2e8f0u32, alpha)))
+}
+
+/// A teardrop. `filled` draws it solid blue, otherwise it is a quiet outline.
+priv fn wdraw_droplet(mut c: ui.canvas.Ctx, size: f32, filled: bool) {
     let s = size * 0.5
-    let white = color_rgb(0xffffffu32)
-    let cloud_bot = color_rgb(0xd2e0f0u32)
+    let round = ui.canvas.Pt.new(s, s + 0.25 * s)
+    let tip = ui.canvas.Pt.new(s, s - 0.86 * s)
+    let r = 0.58 * s
+    let turn: f32 = 0.45
+    let dx = std.f32.cos(turn) * r
+    let dy = std.f32.sin(turn) * r
+    let right = ui.canvas.Pt.new(round.x + dx, round.y - dy)
+    let left = ui.canvas.Pt.new(round.x - dx, round.y - dy)
+    if filled {
+        let ink = color_rgb(0x7dd3fcu32)
+        // The disc covers the bottom edge of the triangle, so that edge can stay sharp.
+        c.tri_solid(tip, right, left, ink, 16u32)
+        wfill_circle(mut c, round.x, round.y, r, ink)
+        return
+    }
+    let pen = ws(std.f32.max(size * 0.10, 1.0), color_rgba(0xffffffu32, 0.55))
+    c.arc(round, r, -turn, WIDGET_HALF_PI * 2.0 + turn, pen)
+    c.line(right, tip, pen)
+    c.line(tip, left, pen)
+}
+
+priv fn wdraw_icon_kind(mut c: ui.canvas.Ctx, kind: IconKind, cx: f32, cy: f32, size: f32) {
+    let s = size * 0.5
     match kind {
-        .Sun => wdraw_sun_norm(mut c, cx, cy, s, 0.0, 0.0, 0.56),
+        .Sun => wdraw_sun_norm(mut c, cx, cy, s, 0.0, 0.0, 0.58),
         .Moon => {
-            wdraw_moon_norm(mut c, cx, cy, s, -0.06, 0.04, 0.52)
-            if day_sky {
-                // Day-sky moon cutout should match backdrop; re-tint the cutout.
-                let cut = color_rgb(0x2d8bf0u32)
-                wfill_circle(mut c, cx + s * (-0.06) + s * 0.52 * 0.42, cy + s * 0.04 - s * 0.52 * 0.28, s * 0.52 * 0.70, cut)
-            }
+            wdraw_moon_norm(mut c, cx, cy, s, -0.06, 0.04, 0.54)
+            let star_ink = color_rgba(0xfffad9u32, 0.90)
+            wdraw_star(mut c, cx + s * 0.44, cy - s * 0.44, s * 0.13, star_ink)
+            wdraw_star(mut c, cx + s * 0.58, cy - s * 0.10, s * 0.09, star_ink)
         },
         .PartlyCloudyDay => {
-            wdraw_sun_norm(mut c, cx, cy, s, 0.26, -0.22, 0.38)
-            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.18, 0.88, white, cloud_bot)
+            wdraw_sun_norm(mut c, cx, cy, s, 0.26, -0.22, 0.40)
+            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.18, 0.88, 0xffffffu32, 0xd8e5f5u32)
         },
         .PartlyCloudyNight => {
-            let night = color_rgb(0x1f3975u32)
-            wfill_circle(mut c, cx + s * 0.26, cy - s * 0.24, s * 0.36, color_rgb(0xfff2b0u32))
-            wfill_circle(mut c, cx + s * 0.26 + s * 0.15, cy - s * 0.24 - s * 0.10, s * 0.31, night)
-            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.18, 0.86, color_rgb(0xeef4fcu32), color_rgb(0x9fb5d1u32))
+            wdraw_moon_norm(mut c, cx, cy, s, 0.26, -0.24, 0.36)
+            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.18, 0.86, 0xeef4fcu32, 0x9fb5d1u32)
         },
         .Cloudy => {
-            wfill_cloud_norm(mut c, cx, cy, s, 0.18, -0.12, 0.72, color_rgb(0xe2ecf8u32), color_rgb(0xb4c7deu32))
-            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.16, 0.90, white, cloud_bot)
+            wfill_cloud_norm(mut c, cx, cy, s, 0.18, -0.12, 0.72, 0xe2ecf8u32, 0xb4c7deu32)
+            wfill_cloud_norm(mut c, cx, cy, s, -0.08, 0.16, 0.90, 0xffffffu32, 0xd2e0f0u32)
         },
         .Fog => {
-            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.16, 0.82, color_rgb(0xf1f5f9u32), color_rgb(0xcbd5e1u32))
-            let fog = color_rgba(0xe2e8f0u32, 0.86)
-            c.line(ui.canvas.Pt.new(cx - s * 0.56, cy + s * 0.34), ui.canvas.Pt.new(cx + s * 0.56, cy + s * 0.34), ws(std.f32.max(1.5, s * 0.12), fog))
-            c.line(ui.canvas.Pt.new(cx - s * 0.46, cy + s * 0.56), ui.canvas.Pt.new(cx + s * 0.46, cy + s * 0.56), ws(std.f32.max(1.5, s * 0.12), color_rgba(0xe2e8f0u32, 0.68)))
-            c.line(ui.canvas.Pt.new(cx - s * 0.36, cy + s * 0.76), ui.canvas.Pt.new(cx + s * 0.36, cy + s * 0.76), ws(std.f32.max(1.5, s * 0.12), color_rgba(0xe2e8f0u32, 0.52)))
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.16, 0.82, 0xf1f5f9u32, 0xcbd5e1u32)
+            wfog_bar(mut c, cx, cy, s, 0.34, 0.56, 0.90)
+            wfog_bar(mut c, cx, cy, s, 0.56, 0.46, 0.72)
+            wfog_bar(mut c, cx, cy, s, 0.76, 0.36, 0.55)
         },
         .Rain => {
-            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.14, 0.86, color_rgb(0xf1f5fau32), color_rgb(0xaac0d8u32))
-            let drop = color_rgb(0x7dd3fcu32)
-            wdraw_raindrop_norm(mut c, cx, cy, s, -0.34, 0.54, 0.32, drop)
-            wdraw_raindrop_norm(mut c, cx, cy, s, 0.02, 0.64, 0.34, drop)
-            wdraw_raindrop_norm(mut c, cx, cy, s, 0.36, 0.52, 0.30, drop)
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.14, 0.86, 0xf1f5fau32, 0xaac0d8u32)
+            wdraw_raindrop_norm(mut c, cx, cy, s, -0.34, 0.54, 0.32)
+            wdraw_raindrop_norm(mut c, cx, cy, s, 0.02, 0.64, 0.34)
+            wdraw_raindrop_norm(mut c, cx, cy, s, 0.36, 0.52, 0.30)
         },
         .Snow => {
-            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.14, 0.86, color_rgb(0xf8fbffu32), color_rgb(0xc6dcf2u32))
-            let flake = color_rgb(0xe0f2feu32)
-            wdraw_star(mut c, cx - s * 0.34, cy + s * 0.54, s * 0.10, flake)
-            wdraw_star(mut c, cx + s * 0.02, cy + s * 0.68, s * 0.11, flake)
-            wdraw_star(mut c, cx + s * 0.36, cy + s * 0.54, s * 0.10, flake)
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.14, 0.86, 0xf8fbffu32, 0xc6dcf2u32)
+            let flake = color_rgba(0xe0f2feu32, 0.95)
+            wfill_circle(mut c, cx - s * 0.34, cy + s * 0.54, s * 0.10, flake)
+            wfill_circle(mut c, cx + s * 0.02, cy + s * 0.68, s * 0.11, flake)
+            wfill_circle(mut c, cx + s * 0.36, cy + s * 0.54, s * 0.10, flake)
         },
         .Storm => {
-            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.18, 0.86, color_rgb(0xdbe4f0u32), color_rgb(0x7c90abu32))
-            // Golden lightning bolt as two filled triangles.
-            let a = wlerp_pt(cx, cy, s, 0.06, 0.12)
-            let b = wlerp_pt(cx, cy, s, -0.16, 0.48)
-            let d = wlerp_pt(cx, cy, s, 0.12, 0.48)
-            let e = wlerp_pt(cx, cy, s, -0.08, 0.84)
-            let m = wlerp_pt(cx, cy, s, 0.02, 0.48)
-            c.tri_solid(a, b, m, color_rgb(0xfef08au32), 0u32)
-            c.tri_solid(m, d, e, color_rgb(0xf59e0bu32), 0u32)
-            let drop = color_rgb(0x7dd3fcu32)
-            wdraw_raindrop_norm(mut c, cx, cy, s, -0.44, 0.56, 0.26, drop)
-            wdraw_raindrop_norm(mut c, cx, cy, s, 0.42, 0.56, 0.26, drop)
+            wfill_cloud_norm(mut c, cx, cy, s, 0.0, -0.18, 0.86, 0xdbe4f0u32, 0x7c90abu32)
+            wdraw_bolt(mut c, cx, cy, s)
+            wdraw_raindrop_norm(mut c, cx, cy, s, -0.44, 0.56, 0.26)
+            wdraw_raindrop_norm(mut c, cx, cy, s, 0.42, 0.56, 0.26)
         },
     }
 }
 
 pub fn weather_icon_paint(mut c: ui.canvas.Ctx, code: u64, is_day: bool, size: f32) {
     let kind = icon_kind(code, is_day)
-    wdraw_icon_kind(mut c, kind, size * 0.5, size * 0.5, size, is_day)
+    wdraw_icon_kind(mut c, kind, size * 0.5, size * 0.5, size)
 }
 
 priv fn sky_top_hex(mood: SkyMood) -> u32 {
@@ -685,13 +801,53 @@ priv fn sky_bottom_hex(mood: SkyMood) -> u32 {
     }
 }
 
+/// The next value of the fixed generator that places stars, flakes and rain, as in weather_art.rs.
+priv fn wsky_seed(seed: u64) -> u64 {
+    (seed * 1664525u64 + 1013904223u64) % 4294967296u64
+}
+
+priv fn wsky_unit(seed: u64) -> f32 {
+    (seed / 65536u64).to_f32() / 65535.0
+}
+
+/// A soft cloud high in the sky. Its puffs overlap, which gives it some depth.
+priv fn wsky_cloud(mut c: ui.canvas.Ctx, x: f32, y: f32, k: f32, rgb: u32, alpha: f32) {
+    let peak = alpha * 0.62
+    wsky_puff(mut c, x - k * 0.34, y + k * 0.08, k * 0.52, rgb, peak)
+    wsky_puff(mut c, x + k * 0.02, y - k * 0.10, k * 0.60, rgb, peak)
+    wsky_puff(mut c, x + k * 0.38, y + k * 0.08, k * 0.48, rgb, peak)
+}
+
+priv fn wsky_puff(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, rgb: u32, peak: f32) {
+    wglow(mut c, x, y, r, 12u64, rgb, { d => peak * (1.0 - std.f32.smoothstep(r * 0.45, r, d)) })
+}
+
+/// A horizontal veil of haze centered on `y`, fading out `reach` above and below.
+priv fn wsky_haze(mut c: ui.canvas.Ctx, w: f32, y: f32, reach: f32, rgb: u32, peak: f32) {
+    let steps = 8u64
+    let laid: f32 = 0.0
+    for i in 0..steps {
+        let far = 1.0 - i.to_f32() / steps.to_f32()
+        let mid = far - 0.5 / steps.to_f32()
+        let want = peak * std.f32.exp(-(mid * mid * 4.0))
+        let add = std.f32.clamp((want - laid) / (1.0 - laid), 0.0, 1.0)
+        let st = ui.canvas.StrokeStyle { width: reach * far * 2.0, ink: color_rgba(rgb, add) }
+        c.line(ui.canvas.Pt.new(-4.0, y), ui.canvas.Pt.new(w + 4.0, y), st)
+        laid = want
+    }
+}
+
+/// The full-panel sky from weather_art.rs: a four-stop gradient with the sun or moon, clouds and
+/// whatever is falling. Tall panels keep these features in their first 640 points.
 pub fn paint_weather_sky(mut c: ui.canvas.Ctx, code: u64, is_day: bool, w: f32, h: f32) {
+    if !(w > 0.0) || !(h > 0.0) { return }
     let mood = mood_for(code, is_day)
     let top = color_rgb(sky_top_hex(mood))
     let mid = color_rgb(sky_mid_hex(mood))
     let low = color_rgb(sky_low_hex(mood))
     let bot = color_rgb(sky_bottom_hex(mood))
-    let bands = 24u64
+    c.set_clip(ui.Rect.new(0.0, 0.0, w, h))
+    let bands = std.f32.clamp(std.f32.ceil(h / 6.0), 12.0, 84.0).to_u64()
     let band_h = h / bands.to_f32()
     for i in 0..bands {
         let y = (i.to_f32() + 0.5) * band_h
@@ -704,81 +860,124 @@ pub fn paint_weather_sky(mut c: ui.canvas.Ctx, code: u64, is_day: bool, w: f32, 
             ui.Color.mix_srgb(low, bot, (t - 0.62) / 0.38)
         }
         let st = ui.canvas.StrokeStyle { width: band_h + 1.0, ink }
-        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), st)
+        c.line(ui.canvas.Pt.new(-2.0, y), ui.canvas.Pt.new(w + 2.0, y), st)
     }
-    let night = matches_mood_night(mood)
-    if night {
-        let star_ink = color_rgba(0xf0f7ffu32, 0.8)
-        for i in 0..9u64 {
-            let sx = (i.to_f32() * 41.0 + 13.0) % std.f32.max(w - 20.0, 20.0) + 10.0
-            let sy = (i.to_f32() * 17.0 + 9.0) % std.f32.max(h * 0.42, 20.0) + 6.0
-            wdraw_star(mut c, sx, sy, 1.8, star_ink)
-        }
-    }
-    // Hero weather art on the right side.
-    let art_size = std.f32.min(h * 0.72, 78.0)
-    let art_x = w - art_size * 0.65
-    let art_y = h * 0.42
-    if mood == SkyMood.PartlyCloudyDay || mood == SkyMood.ClearDay {
-        // Sun positioned in the open sky.
-        wdraw_sun_norm(mut c, art_x, art_y, art_size * 0.5, 0.0, 0.0, 0.42)
-        if mood == SkyMood.PartlyCloudyDay {
-            wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, -0.08, 0.18, 0.78, color_rgb(0xffffffu32), color_rgb(0xd8e5f5u32))
-        }
-    } else if mood == SkyMood.RainDay || mood == SkyMood.RainNight || mood == SkyMood.Storm {
-        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, 0.0, -0.16, 0.86, color_rgb(0xe8f0fau32), color_rgb(0x9cb3ccu32))
-        for i in 0..3u64 {
-            wdraw_raindrop_norm(mut c, art_x, art_y, art_size * 0.5, -0.34 + i.to_f32() * 0.34, 0.52, 0.30, color_rgb(0x93d5fau32))
-        }
-        if mood == SkyMood.Storm {
-            let s = art_size * 0.5
-            let a = ui.canvas.Pt.new(art_x + 0.04 * s, art_y + 0.10 * s)
-            let b = ui.canvas.Pt.new(art_x - 0.15 * s, art_y + 0.48 * s)
-            let m = ui.canvas.Pt.new(art_x + 0.02 * s, art_y + 0.48 * s)
-            let d = ui.canvas.Pt.new(art_x + 0.14 * s, art_y + 0.48 * s)
-            let e = ui.canvas.Pt.new(art_x - 0.08 * s, art_y + 0.86 * s)
-            c.tri_solid(a, b, m, color_rgb(0xfef08au32), 0u32)
-            c.tri_solid(m, d, e, color_rgb(0xf59e0bu32), 0u32)
-        }
-    } else if mood == SkyMood.SnowDay || mood == SkyMood.SnowNight {
-        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, 0.0, -0.16, 0.86, color_rgb(0xf8fbffu32), color_rgb(0xc6dcf2u32))
-        for i in 0..3u64 {
-            wdraw_star(mut c, art_x - art_size * 0.16 + i.to_f32() * art_size * 0.16, art_y + art_size * 0.26, 2.6, color_rgb(0xf0f9ffu32))
-        }
-    } else if mood == SkyMood.CloudyDay {
-        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, 0.14, -0.12, 0.60, color_rgb(0xe2ecf8u32), color_rgb(0xb4c7deu32))
-        wfill_cloud_norm(mut c, art_x, art_y, art_size * 0.5, -0.06, 0.14, 0.76, color_rgb(0xffffffu32), color_rgb(0xd2e0f0u32))
-    } else if mood == SkyMood.ClearNight || mood == SkyMood.CloudyNight {
-        let s = art_size * 0.5
-        let mx = art_x
-        let my = art_y
-        wfill_circle(mut c, mx, my, s * 0.42, color_rgb(0xfff2b0u32))
-        let bg = color_rgb(sky_mid_hex(mood))
-        wfill_circle(mut c, mx + s * 0.17, my - s * 0.11, s * 0.36, bg)
-        if mood == SkyMood.CloudyNight {
-            wfill_cloud_norm(mut c, art_x, art_y, s, 0.10, 0.10, 0.66, color_rgb(0x9fb5d1u32), color_rgb(0x6d86a8u32))
-        }
-    } else if mood == SkyMood.FogDay || mood == SkyMood.FogNight {
-        let mist = if mood == SkyMood.FogDay { color_rgba(0xe0eef5u32, 0.82) } else { color_rgba(0x9fb5c8u32, 0.62) }
-        for i in 0..3u64 {
-            let y = h * (0.30 + i.to_f32() * 0.14)
-            c.line(ui.canvas.Pt.new(w * 0.18, y), ui.canvas.Pt.new(w * 0.82, y), ws(3.0, mist))
-        }
-    }
-}
 
-priv fn matches_mood_night(mood: SkyMood) -> bool {
+    let gh = std.f32.min(h, 640.0)
+    let lx = w * 0.78
+    let ly = gh * 0.14
     match mood {
-        .ClearNight => true,
-        .CloudyNight => true,
-        .FogNight => true,
-        .RainNight => true,
-        .SnowNight => true,
-        .Storm => true,
-        _ => false,
+        .ClearDay => {
+            wglow(mut c, lx, ly, gh * 0.62, 56u64, 0xfff7d9u32, { d =>
+                let v = d / gh
+                0.46 * std.f32.exp(-(v * 3.1)) + 0.48 * std.f32.exp(-(v * 8.5))
+            })
+            wfill_circle(mut c, lx, ly, gh * 0.052, color_rgba(0xfffcebu32, 0.40))
+            wfill_circle(mut c, lx, ly, gh * 0.044, color_rgba(0xfffcebu32, 0.72))
+            wsky_haze(mut c, w, gh * 0.34, gh * 0.15, 0xbfebffu32, 0.14)
+            wsky_haze(mut c, w, gh * 0.42, gh * 0.09, 0x298a9eu32, 0.16)
+        },
+        .PartlyCloudyDay => {
+            wglow(mut c, lx, gh * 0.13, gh * 0.58, 44u64, 0xfff2ccu32, { d =>
+                let v = d / gh
+                0.38 * std.f32.exp(-(v * 3.4)) + 0.36 * std.f32.exp(-(v * 9.0))
+            })
+            wsky_cloud(mut c, w * 0.52, gh * 0.08, gh * 0.16, 0xf0f5fdu32, 0.20)
+            wsky_cloud(mut c, w * 0.20, gh * 0.18, gh * 0.19, 0xebf2fcu32, 0.26)
+            wsky_cloud(mut c, w * 0.78, gh * 0.21, gh * 0.22, 0xe8f0fbu32, 0.34)
+        },
+        .CloudyDay => {
+            wsky_cloud(mut c, w * 0.22, gh * 0.12, gh * 0.26, 0xe1eaf8u32, 0.24)
+            wsky_cloud(mut c, w * 0.76, gh * 0.17, gh * 0.30, 0xdae4f4u32, 0.28)
+            wsky_cloud(mut c, w * 0.50, gh * 0.24, gh * 0.24, 0xd1ddf0u32, 0.18)
+        },
+        .FogDay | .FogNight => {
+            let mist = if mood == SkyMood.FogDay { 0xe0f0f7u32 } else { 0x85a3bdu32 }
+            wsky_haze(mut c, w, gh * 0.14, gh * 0.09, mist, 0.20)
+            wsky_haze(mut c, w, gh * 0.24, gh * 0.11, mist, 0.18)
+            wsky_haze(mut c, w, gh * 0.35, gh * 0.12, mist, 0.14)
+        },
+        .RainDay | .RainNight => {
+            wsky_cloud(mut c, w * 0.26, gh * 0.10, gh * 0.28, 0x94b3d1u32, 0.20)
+            wsky_cloud(mut c, w * 0.76, gh * 0.14, gh * 0.32, 0x94b3d1u32, 0.24)
+        },
+        .Storm => {
+            wglow(mut c, w * 0.74, gh * 0.18, gh * 0.50, 24u64, 0xf0d6c4u32, { d =>
+                let v = d / gh
+                0.20 * std.f32.exp(-(v * 3.8)) + 0.16 * std.f32.exp(-(v * 7.5))
+            })
+            wsky_cloud(mut c, w * 0.24, gh * 0.11, gh * 0.28, 0x707aadu32, 0.22)
+            wsky_cloud(mut c, w * 0.76, gh * 0.15, gh * 0.30, 0x707aadu32, 0.26)
+        },
+        .ClearNight | .CloudyNight => {
+            wglow(mut c, lx, ly, gh * 0.48, 24u64, 0xadccffu32, { d => 0.26 * std.f32.exp(-(d / gh * 3.8)) })
+            wfill_crescent(mut c, lx, ly, gh * 0.044, w * 0.022, -(gh * 0.014), gh * 0.039, 0.92)
+            if mood == SkyMood.CloudyNight {
+                wsky_cloud(mut c, w * 0.66, gh * 0.21, gh * 0.23, 0x5c7aadu32, 0.24)
+            }
+        },
+        .SnowDay | .SnowNight => {
+            wsky_cloud(mut c, w * 0.75, gh * 0.13, gh * 0.26, 0xe6f5ffu32, 0.24)
+        },
     }
+
+    if mood == SkyMood.ClearNight || mood == SkyMood.CloudyNight || mood == SkyMood.SnowNight {
+        let seed = 0x51a79b23u64
+        let count = if mood == SkyMood.ClearNight { 34u64 } else { 16u64 }
+        for _ in 0..count {
+            seed = wsky_seed(seed)
+            let sx = wsky_unit(seed) * 0.94 + 0.03
+            seed = wsky_seed(seed)
+            let sy = wsky_unit(seed) * 0.42 + 0.02
+            seed = wsky_seed(seed)
+            let sr = 0.0022 + wsky_unit(seed) * 0.0032
+            seed = wsky_seed(seed)
+            let sa = 0.25 + wsky_unit(seed) * 0.65
+            wfill_circle(mut c, sx * w, sy * gh, sr * gh * 1.7, color_rgba(0xf0f7ffu32, sa * 0.28))
+            wfill_circle(mut c, sx * w, sy * gh, sr * gh * 0.8, color_rgba(0xf0f7ffu32, sa))
+        }
+    }
+    if mood == SkyMood.SnowDay || mood == SkyMood.SnowNight {
+        let seed = 0x9e3779b9u64
+        for _ in 0..42u64 {
+            seed = wsky_seed(seed)
+            let fx = wsky_unit(seed) * 0.96 + 0.02
+            seed = wsky_seed(seed)
+            let fy = wsky_unit(seed) * 0.72 + 0.02
+            seed = wsky_seed(seed)
+            let fr = 0.004 + wsky_unit(seed) * 0.011
+            seed = wsky_seed(seed)
+            let fa = 0.16 + wsky_unit(seed) * 0.34
+            wfill_circle(mut c, fx * w, fy * gh, fr * gh * 1.05, color_rgba(0xf5fcffu32, fa * 0.45))
+            wfill_circle(mut c, fx * w, fy * gh, fr * gh * 0.65, color_rgba(0xf5fcffu32, fa * 0.75))
+        }
+    }
+    if mood == SkyMood.RainDay || mood == SkyMood.RainNight || mood == SkyMood.Storm {
+        let seed = 0x243f6a88u64
+        for _ in 0..30u64 {
+            seed = wsky_seed(seed)
+            let rx = wsky_unit(seed) * 1.05 * w
+            seed = wsky_seed(seed)
+            let ry = wsky_unit(seed) * 0.62 * gh
+            seed = wsky_seed(seed)
+            let len = (0.045 + wsky_unit(seed) * 0.055) * gh
+            seed = wsky_seed(seed)
+            let alpha = 0.09 + wsky_unit(seed) * 0.16
+            c.line(ui.canvas.Pt.new(rx, ry), ui.canvas.Pt.new(rx - len * 0.28, ry + len), ws(gh * 0.0035, color_rgba(0xc2e6ffu32, alpha)))
+        }
+    }
+    c.clear_clip()
 }
 
+/// Where the hourly curve passes at `t` between points 1 and 2 of four neighbors (Catmull-Rom).
+priv fn wcurve_at(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+}
+
+/// The hourly temperature curve. `w` is split into one equal slot per reading, and each dot sits in
+/// the middle of its slot, under the hour it belongs to.
 pub fn paint_temp_curve(mut c: ui.canvas.Ctx, temps: Vec<f32>, w: f32, h: f32) {
     let n = temps.len()
     if n == 0u64 { return }
@@ -789,168 +988,177 @@ pub fn paint_temp_curve(mut c: ui.canvas.Ctx, temps: Vec<f32>, w: f32, h: f32) {
         if t < min_t { min_t = t }
         if t > max_t { max_t = t }
     }
+    let flat = max_t - min_t < 0.25
     let span = std.f32.max(max_t - min_t, 2.0)
-    let pad: f32 = 5.0
+    let pad: f32 = 6.0
     let usable = std.f32.max(h - pad * 2.0, 2.0)
-    let step = if n > 1u64 { w / (n - 1u64).to_f32() } else { 0.0 }
-    let px: f32 = 0.0
-    let py = h * 0.5
+    let slot = w / n.to_f32()
+    let ys: Vec<f32> = []
     for i in 0..n {
-        let x = if n > 1u64 { i.to_f32() * step } else { w * 0.5 }
-        let norm = if max_t - min_t < 0.25 { 0.5 } else { (temps[i] - min_t) / span }
-        let y = pad + (1.0 - norm) * usable
-        if i > 0u64 {
-            let ink = if temps[i] > (min_t + max_t) * 0.5 {
-                color_rgb(0xffeb9cu32)
-            } else {
-                color_rgb(0xd9f0ffu32)
-            }
-            c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(x, y), ws(2.0, ink))
+        let norm = if flat { 0.5 } else { (temps[i] - min_t) / span }
+        ys.push(pad + (1.0 - norm) * usable)
+    }
+    // The fill takes two triangles per step and a canvas holds 128.
+    let steps = std.num.clamp(60u64 / n, 1u64, 8u64)
+    for i in 1..n {
+        let before = if i > 1u64 { i - 2u64 } else { 0u64 }
+        let after = if i + 1u64 < n { i + 1u64 } else { i }
+        let y0 = ys[before]
+        let y1 = ys[i - 1u64]
+        let y2 = ys[i]
+        let y3 = ys[after]
+        let x0 = (i.to_f32() - 0.5) * slot
+        for k in 0..steps {
+            let t0 = k.to_f32() / steps.to_f32()
+            let t1 = (k + 1u64).to_f32() / steps.to_f32()
+            let a = ui.canvas.Pt.new(x0 + slot * t0, std.f32.clamp(wcurve_at(y0, y1, y2, y3, t0), 1.5, std.f32.max(h - 1.5, 1.5)))
+            let b = ui.canvas.Pt.new(x0 + slot * t1, std.f32.clamp(wcurve_at(y0, y1, y2, y3, t1), 1.5, std.f32.max(h - 1.5, 1.5)))
+            let warm_a = color_rgba(0xffe6a0u32, 0.18)
+            let clear = color_rgba(0xffe6a0u32, 0.0)
+            let a_low = ui.canvas.Pt.new(a.x, h)
+            let b_low = ui.canvas.Pt.new(b.x, h)
+            c.tri(a, b, b_low, warm_a, warm_a, clear, 56u32)
+            c.tri(a, b_low, a_low, warm_a, clear, clear, 56u32)
+            let heat = 1.0 - ((a.y + b.y) * 0.5 - pad) / usable
+            c.line(a, b, ws(2.3, wmix(0xd9f0ffu32, 0xffeb9cu32, heat)))
         }
-        px = x
-        py = y
     }
     for i in 0..n {
-        let x = if n > 1u64 { i.to_f32() * step } else { w * 0.5 }
-        let norm = if max_t - min_t < 0.25 { 0.5 } else { (temps[i] - min_t) / span }
-        let y = pad + (1.0 - norm) * usable
-        wfill_circle(mut c, x, y, 3.0, color_rgb(0xffffffu32))
+        let x = (i.to_f32() + 0.5) * slot
+        wfill_circle(mut c, x, ys[i], 4.4, color_rgba(0x142442u32, 0.45))
+        wfill_circle(mut c, x, ys[i], 3.1, color_rgb(0xffffffu32))
     }
 }
 
 pub fn paint_temp_range(mut c: ui.canvas.Ctx, lo: f32, hi: f32, week_min: f32, week_max: f32, current: Option<f32>, fahrenheit: bool, w: f32, h: f32) {
     let cy = h * 0.5
-    let pad: f32 = 4.0
+    // Round caps add half the bar's height at each end.
+    let pad: f32 = 5.25
     let track_w = std.f32.max(w - pad * 2.0, 6.0)
-    c.line(ui.canvas.Pt.new(pad, cy), ui.canvas.Pt.new(w - pad, cy), ws(4.5, color_rgba(0x14243eu32, 0.34)))
+    c.line(ui.canvas.Pt.new(pad, cy), ui.canvas.Pt.new(w - pad, cy), ws(4.5, color_rgba(0x142442u32, 0.34)))
     let span = std.f32.max(week_max - week_min, 1.0)
     let s_frac = std.f32.clamp((lo - week_min) / span, 0.0, 1.0)
     let e_frac = std.f32.clamp((hi - week_min) / span, 0.0, 1.0)
     let x0 = pad + s_frac * track_w
-    let x1 = std.f32.max(pad + e_frac * track_w, x0 + 4.5)
-    let segs = 10u64
+    let x1 = std.f32.max(pad + e_frac * track_w, x0 + 0.5)
+    let segs = 16u64
     for i in 0..segs {
-        let t0 = i.to_f32() / segs.to_f32()
-        let t1 = (i + 1u64).to_f32() / segs.to_f32()
-        let a = x0 + (x1 - x0) * t0
-        let b = x0 + (x1 - x0) * t1 + 0.4
-        let temp_here = week_min + (std.f32.clamp((a - pad) / track_w, 0.0, 1.0)) * span
+        let a = x0 + (x1 - x0) * i.to_f32() / segs.to_f32()
+        let b = x0 + (x1 - x0) * (i + 1u64).to_f32() / segs.to_f32()
+        let temp_here = week_min + std.f32.clamp(((a + b) * 0.5 - pad) / track_w, 0.0, 1.0) * span
         let cel = if fahrenheit { (temp_here - 32.0) * 5.0 / 9.0 } else { temp_here }
         c.line(ui.canvas.Pt.new(a, cy), ui.canvas.Pt.new(b, cy), ws(4.5, temp_scale_color(cel)))
     }
     if current is .Some(cur) {
         let frac = std.f32.clamp((cur - week_min) / span, 0.0, 1.0)
         let dx = pad + frac * track_w
-        wfill_circle(mut c, dx, cy, 4.6, color_rgba(0x14243eu32, 0.72))
-        wfill_circle(mut c, dx, cy, 3.2, color_rgb(0xffffffu32))
+        wfill_circle(mut c, dx, cy, 4.8, color_rgba(0x142442u32, 0.72))
+        wfill_circle(mut c, dx, cy, 3.4, color_rgb(0xffffffu32))
+    }
+}
+
+/// A flat progress bar: hairline track, 3 pt indicator and an optional even-pace tick.
+priv fn wpaint_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, pct: u32, target: Option<u32>, track: ui.Color, fill: ui.Color, tick: ui.Color) {
+    let cy = h * 0.5
+    c.line(ui.canvas.Pt.new(0.5, cy), ui.canvas.Pt.new(w - 0.5, cy), ws(1.0, track))
+    if pct > 0u32 {
+        let len = std.f32.max(w * std.num.min<u32>(pct, 100u32).to_f32() / 100.0, 3.2)
+        c.line(ui.canvas.Pt.new(1.5, cy), ui.canvas.Pt.new(std.f32.max(len - 1.5, 1.6), cy), ws(3.0, fill))
+    }
+    if target is .Some(t) {
+        if t >= 1u32 && t <= 99u32 {
+            let tx = w * t.to_f32() / 100.0
+            c.line(ui.canvas.Pt.new(tx, cy - 3.5), ui.canvas.Pt.new(tx, cy + 3.5), ws(2.0, tick))
+        }
     }
 }
 
 pub fn paint_usage_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, used: u32, left: bool, target: Option<u32>, dark: bool) {
-    let cy = h * 0.5
-    let pad: f32 = 4.0
-    let tw = std.f32.max(w - pad * 2.0, 4.0)
-    let track_ink = if dark { color_rgba(0xffffffu32, 0.22) } else { color_rgba(0x000000u32, 0.14) }
-    c.line(ui.canvas.Pt.new(pad, cy + 1.0), ui.canvas.Pt.new(w - pad, cy + 1.0), ws(2.0, track_ink))
-    let pct = usage_percent(used, left)
-    if pct > 0u32 {
-        let ex = pad + std.f32.max(3.0, tw * pct.to_f32() / 100.0)
-        c.line(ui.canvas.Pt.new(pad, cy + 0.2), ui.canvas.Pt.new(ex, cy + 0.2), ws(3.4, usage_color(used, dark)))
-    }
-    if target is .Some(t) {
-        let tc = std.num.min<u32>(std.num.max<u32>(t, 1u32), 99u32)
-        let tx = pad + tw * tc.to_f32() / 100.0
-        c.line(ui.canvas.Pt.new(tx, cy - 4.0), ui.canvas.Pt.new(tx, cy + 4.0), ws(1.8, if dark { color_rgb(0xf5f5f5u32) } else { color_rgb(0x1a1a1au32) }))
-    }
+    let track = if dark { color_rgba(0xffffffu32, 0.545) } else { color_rgba(0x000000u32, 0.446) }
+    let tick = if dark { color_rgba(0xffffffu32, 0.79) } else { color_rgba(0x1a1a1au32, 0.79) }
+    wpaint_bar(mut c, w, h, usage_percent(used, left), target, track, usage_color(used, dark), tick)
 }
 
-priv fn wdraw_provider_mark(mut c: ui.canvas.Ctx, name: str, cx: f32, cy: f32, r: f32, ink: ui.Color) {
-    if name == "Claude" {
-        for i in 0..6u64 {
-            let a = i.to_f32() * 1.0471976
-            let dx = std.f32.cos(a) * r
-            let dy = std.f32.sin(a) * r
-            c.line(ui.canvas.Pt.new(cx - dx, cy - dy), ui.canvas.Pt.new(cx + dx, cy + dy), ws(1.4, ink))
-        }
-        return
-    }
-    if name == "Codex" {
-        let a = r * 0.72
-        c.line(ui.canvas.Pt.new(cx - a, cy - a), ui.canvas.Pt.new(cx + a, cy - a), ws(1.4, ink))
-        c.line(ui.canvas.Pt.new(cx + a, cy - a), ui.canvas.Pt.new(cx + a, cy + a), ws(1.4, ink))
-        c.line(ui.canvas.Pt.new(cx + a, cy + a), ui.canvas.Pt.new(cx - a, cy + a), ws(1.4, ink))
-        c.line(ui.canvas.Pt.new(cx - a, cy + a), ui.canvas.Pt.new(cx - a, cy - a), ws(1.4, ink))
-        c.line(ui.canvas.Pt.new(cx - a * 0.3, cy + a * 0.1), ui.canvas.Pt.new(cx + a * 0.25, cy - a * 0.4), ws(1.5, ink))
-        c.line(ui.canvas.Pt.new(cx - a * 0.2, cy - a * 0.4), ui.canvas.Pt.new(cx + a * 0.35, cy + a * 0.15), ws(1.5, ink))
-        return
-    }
-    if name == "Antigravity" {
-        let a = ui.canvas.Pt.new(cx, cy - r)
-        let b = ui.canvas.Pt.new(cx - r * 0.9, cy + r * 0.72)
-        let d = ui.canvas.Pt.new(cx + r * 0.9, cy + r * 0.72)
-        c.tri_solid(a, b, d, ink, 0u32)
-        return
-    }
-    if name == "OpenCode Go" {
-        c.arc(ui.canvas.Pt.new(cx, cy), r * 0.75, 0.4, 5.5, ws(1.5, ink))
-        c.line(ui.canvas.Pt.new(cx - r * 0.35, cy), ui.canvas.Pt.new(cx + r * 0.35, cy), ws(1.5, ink))
-        return
-    }
-    if name == "Devin" {
-        c.line(ui.canvas.Pt.new(cx - r, cy + r * 0.3), ui.canvas.Pt.new(cx - r * 0.35, cy - r * 0.35), ws(1.5, ink))
-        c.line(ui.canvas.Pt.new(cx - r * 0.35, cy - r * 0.35), ui.canvas.Pt.new(cx + r * 0.15, cy + r * 0.35), ws(1.5, ink))
-        c.line(ui.canvas.Pt.new(cx + r * 0.15, cy + r * 0.35), ui.canvas.Pt.new(cx + r, cy - r * 0.25), ws(1.5, ink))
-        return
-    }
-    if name == "Grok Build" || name == "Grok" {
-        c.line(ui.canvas.Pt.new(cx - r * 0.8, cy - r * 0.8), ui.canvas.Pt.new(cx + r * 0.8, cy + r * 0.8), ws(1.6, ink))
-        c.line(ui.canvas.Pt.new(cx + r * 0.8, cy - r * 0.8), ui.canvas.Pt.new(cx - r * 0.8, cy + r * 0.8), ws(1.6, ink))
-        return
-    }
-    wfill_circle(mut c, cx, cy, r * 0.45, ink)
+/// Draws the arc from `a0` to `a1` unless nothing is left of it.
+priv fn warc_span(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, a0: f32, a1: f32, st: ui.canvas.StrokeStyle) {
+    if a1 - a0 > 0.002 { c.arc(center, radius, a0, a1, st) }
 }
 
-pub fn paint_usage_gauge(mut c: ui.canvas.Ctx, size: f32, name: str, rings: Vec<UsageRing>, dark: bool) {
+/// The rings of a usage gauge: muted tracks, progress arcs from twelve o'clock and even-pace ticks,
+/// each tick standing in a small gap. The provider's logo is a separate image on top.
+priv fn wpaint_usage_rings(mut c: ui.canvas.Ctx, size: f32, rings: Vec<UsageRing>, dark: bool) {
     let count = std.num.min<u64>(rings.len(), 3u64)
     let layout = usage_ring_layout(count)
-    let cx = size * 0.5
-    let cy = size * 0.5
-    let center = ui.canvas.Pt.new(cx, cy)
-    let track_ink = if dark { color_rgba(0xf5f5f5u32, 0.20) } else { color_rgba(0x1a1a1au32, 0.14) }
+    let half = size * 0.5
+    let center = ui.canvas.Pt.new(half, half)
+    let track_ink = if dark { color_rgba(0xf5f5f5u32, 0.204) } else { color_rgba(0x1a1a1au32, 0.141) }
     let tick_ink = if dark { color_rgb(0xffffffu32) } else { color_rgb(0x111111u32) }
     let overhang: f32 = if count <= 1u64 { 0.075 } else { 0.032 }
+    let tick_w: f32 = 1.2
     for i in 0..count {
         let spec = layout[i]
         let ring = rings[i]
-        let radius = spec.radius * size * 0.5
-        let thickness = std.f32.max(spec.half_width * size, 1.2)
-        // Full circle track.
-        c.arc(center, radius, 0.0, WIDGET_TAU, ws(thickness, track_ink))
-        if ring.pct > 0u32 {
-            let sw = usage_arc_sweep(ring.pct)
-            let ink = usage_color(if ring.left { 100u32 - ring.pct } else { ring.pct }, dark)
-            c.arc(center, radius, usage_arc_start(), usage_arc_start() + sw, ws(thickness, ink))
+        let radius = spec.radius * half
+        let thick = std.f32.max(spec.half_width * size, 1.0)
+        let start = usage_arc_start()
+        let sweep = usage_arc_sweep(ring.pct)
+        let track_st = ws(thick, track_ink)
+        let arc_st = ws(thick, usage_color(if ring.left { 100u32 - std.num.min<u32>(ring.pct, 100u32) } else { ring.pct }, dark))
+        let tick = ring.target ?? 0u32
+        if tick < 1u32 || tick > 99u32 {
+            c.arc(center, radius, 0.0, WIDGET_TAU, track_st)
+            warc_span(mut c, center, radius, start, start + sweep, arc_st)
+            continue
         }
-        if ring.target is .Some(t_raw) {
-            if t_raw >= 1u32 && t_raw <= 99u32 {
-                let a = usage_tick_angle(t_raw)
-                let dx = std.f32.cos(a)
-                let dy = std.f32.sin(a)
-                let r0 = std.f32.max(radius - thickness * 0.5 - overhang * size * 0.5, 0.0)
-                let r1 = radius + thickness * 0.5 + overhang * size * 0.5
-                c.line(ui.canvas.Pt.new(cx + dx * r0, cy + dy * r0), ui.canvas.Pt.new(cx + dx * r1, cy + dy * r1), ws(1.6, tick_ink))
-            }
-        }
+        // The gap clears half the tick, half a point of air and most of the arcs' round caps.
+        let at = WIDGET_TAU * tick.to_f32() / 100.0
+        let gap = (tick_w * 0.5 + 0.55 + thick * 0.35) / std.f32.max(radius, 1.0)
+        warc_span(mut c, center, radius, start + at + gap, start + at + WIDGET_TAU - gap, track_st)
+        let from = std.f32.max(at + gap - WIDGET_TAU, 0.0)
+        warc_span(mut c, center, radius, start + from, start + std.f32.min(sweep, at - gap), arc_st)
+        warc_span(mut c, center, radius, start + at + gap, start + std.f32.min(sweep, at + WIDGET_TAU - gap), arc_st)
+        let angle = usage_tick_angle(tick)
+        let dx = std.f32.cos(angle)
+        let dy = std.f32.sin(angle)
+        let r0 = std.f32.max((spec.radius - spec.half_width - overhang) * half, 0.0) + tick_w * 0.5
+        let r1 = std.f32.min(spec.radius + spec.half_width + overhang, 0.99) * half - tick_w * 0.5
+        c.line(ui.canvas.Pt.new(half + dx * r0, half + dy * r0), ui.canvas.Pt.new(half + dx * r1, half + dy * r1), ws(tick_w, tick_ink))
     }
-    let logo_scale = usage_ring_logo_scale(count)
-    let inner = size * 0.32
-    if count > 0u64 {
-        let last = layout[count - 1u64]
-        inner = std.f32.max((last.radius - last.half_width) * size * 0.5, 2.0)
+}
+
+/// A provider's initial drawn with a pen, for canvases that cannot hold its logo image.
+priv fn wdraw_monogram(mut c: ui.canvas.Ctx, name: str, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    let pen = ws(std.f32.max(r * 0.34, 1.1), ink)
+    let center = ui.canvas.Pt.new(cx, cy)
+    let first = if name.is_empty() { 0u8 } else { name.byte(0u64) }
+    if first == 'C' {
+        c.arc(center, r, 0.8, WIDGET_TAU - 0.8, pen)
+    } else if first == 'O' {
+        c.arc(center, r, 0.0, WIDGET_TAU, pen)
+    } else if first == 'G' {
+        c.arc(center, r, 0.0, WIDGET_TAU - 0.8, pen)
+        c.line(center, ui.canvas.Pt.new(cx + r, cy), pen)
+    } else if first == 'A' {
+        let tip = ui.canvas.Pt.new(cx, cy - r)
+        c.line(ui.canvas.Pt.new(cx - r * 0.8, cy + r), tip, pen)
+        c.line(tip, ui.canvas.Pt.new(cx + r * 0.8, cy + r), pen)
+        c.line(ui.canvas.Pt.new(cx - r * 0.44, cy + r * 0.36), ui.canvas.Pt.new(cx + r * 0.44, cy + r * 0.36), pen)
+    } else if first == 'D' {
+        let stem = cx - r * 0.5
+        c.line(ui.canvas.Pt.new(stem, cy - r), ui.canvas.Pt.new(stem, cy + r), pen)
+        c.arc(ui.canvas.Pt.new(stem, cy), r, -WIDGET_HALF_PI, WIDGET_HALF_PI, pen)
+    } else {
+        wfill_circle(mut c, cx, cy, r * 0.6, ink)
     }
-    let mark_r = std.f32.max(inner * 0.58 * logo_scale, 2.0)
-    let mark_ink = if dark { color_rgb(0xf5f5f5u32) } else { color_rgb(0x1a1a1au32) }
-    wdraw_provider_mark(mut c, name, cx, cy, mark_r, mark_ink)
+}
+
+/// A gauge's rings around the provider's initial. Where an image fits, `wusage_gauge_view` shows
+/// the real logo instead.
+pub fn paint_usage_gauge(mut c: ui.canvas.Ctx, size: f32, name: str, rings: Vec<UsageRing>, dark: bool) {
+    wpaint_usage_rings(mut c, size, rings, dark)
+    let half = size * 0.5
+    let ink = color_rgb(if dark { 0xf5f5f5u32 } else { 0x1a1a1au32 })
+    wdraw_monogram(mut c, name, half, half, half * usage_ring_logo_scale(rings.len()) * 0.6, ink)
 }
 
 pub fn paint_media_art(mut c: ui.canvas.Ctx, w: f32, h: f32, title: str, seed: u32) {
@@ -974,223 +1182,334 @@ pub fn paint_media_art(mut c: ui.canvas.Ctx, w: f32, h: f32, title: str, seed: u
 }
 
 // ---------------------------------------------------------------------------
-// Weather views
+// Shared text, glyph and button pieces
 // ---------------------------------------------------------------------------
 
-pub fn draw_weather_pill(pal: Palette, props: WeatherProps, mut v: ui.View<WidgetMsg>) {
-    let pill_st = v.style(ui.Style {
+/// Advance width of one character in ems, from `text_width` in widgets.rs.
+priv fn wchar_em(ch: u32) -> f32 {
+    if ch == ' ' || ch == '.' || ch == ',' || ch == ':' || ch == '!' || ch == 'i' || ch == 'l' || ch == 'I' || ch == '1' { return 0.34 }
+    if ch == 0xB0u32 || ch == '-' || ch == 0x2013u32 || ch == '/' { return 0.42 }
+    if ch == 'm' || ch == 'w' || ch == 'M' || ch == 'W' || ch == '%' || ch == 0x2014u32 { return 0.86 }
+    if ch >= 'A' && ch <= 'Z' { return 0.68 }
+    if ch >= '0' && ch <= '9' { return 0.58 }
+    // Full-width scripts and emoji take a whole em.
+    if ch >= 0x2E80u32 { return 1.0 }
+    0.55
+}
+
+/// Estimated width of `text` on one line, in points.
+priv fn wtext_width(text: str, size_pt: f32, semibold: bool) -> f32 {
+    let sum: f32 = 0.0
+    for ch in text.chars() { sum += wchar_em(ch) }
+    sum * size_pt * if semibold { 1.08 } else { 1.02 }
+}
+
+/// `text` without line breaks or tabs.
+priv fn wsingle_line(text: str) -> str {
+    text.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+}
+
+/// Cuts `text` to `max_w` estimated points on one line, ending in `…`. It works in whole
+/// characters, so a cut never splits a UTF-8 sequence.
+priv fn wtruncate(text: str, size_pt: f32, semibold: bool, max_w: f32) -> str {
+    let clean = wsingle_line(text)
+    if wtext_width(clean, size_pt, semibold) <= max_w { return clean }
+    let unit = size_pt * if semibold { 1.08 } else { 1.02 }
+    let room = max_w - unit * 0.8
+    let kept = ""
+    let used: f32 = 0.0
+    for ch in clean.chars() {
+        let next = used + wchar_em(ch) * unit
+        if next > room { break }
+        kept.push_char(ch)
+        used = next
+    }
+    "${kept.trim_end()}…"
+}
+
+/// Like `wtruncate`, but corrects the estimate with one real measurement of the whole text.
+priv fn wfit_text<M>(mut v: ui.View<M>, text: str, font: ui.Font, max_w: f32) -> str {
+    let clean = wsingle_line(text)
+    let real = v.measure_text(clean, font)
+    if real <= max_w { return clean }
+    let semibold = font.face == ui.FACE_SEMIBOLD
+    let guess = wtext_width(clean, font.size_pt, semibold)
+    wtruncate(clean, font.size_pt, semibold, std.f32.min(max_w * guess / real, guess - 0.5))
+}
+
+/// One line of text in a box `h` points high. Keep `h` below 2.2 font sizes: taller boxes wrap.
+priv fn wtext<M>(mut v: ui.View<M>, key: str, text: str, w: ui.Sizing, h: f32, font: ui.Font, ink: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text_box(key, text, w, .Fixed(h), st)
+}
+
+/// A decorative Segoe Fluent Icons symbol.
+priv fn wglyph<M>(mut v: ui.View<M>, key: str, glyph: str, size_pt: f32, ink: ui.Color) {
+    let side = std.f32.ceil(size_pt * 1.3)
+    wtext(mut v, key, glyph, .Fixed(side), side, ui.Font { align: .Center, ..icon_font(size_pt) }, ink)
+    v.decorative()
+}
+
+/// A square button with one centered symbol. `style` gives its fills, border, radius and ink.
+priv fn wicon_button<M>(mut v: ui.View<M>, key: str, glyph: str, label: str, side: f32, size_pt: f32, style: ui.Style, move msg: M) {
+    // The padding keeps the text box one line high, which also centers the symbol.
+    let pad_y = std.f32.max((side - size_pt * 1.5) * 0.5, 0.0)
+    let st = v.style(ui.Style {
+        font: ui.Font { align: .Center, ..icon_font(size_pt) },
+        pad: ui.Insets.xy(0.0, pad_y),
+        ..style
+    })
+    v.button_box(key, glyph, .Fixed(side), .Fixed(side), st, move msg)
+    v.describe_click_label(label)
+}
+
+priv fn wquiet_style(pal: Palette, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(color_rgba(if pal.dark { 0xffffffu32 } else { 0x000000u32 }, if pal.dark { 0.09 } else { 0.06 })),
+        pressed_bg: .Some(color_rgba(if pal.dark { 0xffffffu32 } else { 0x000000u32 }, if pal.dark { 0.06 } else { 0.04 })),
+        color: .Some(pal.fg),
+        radius,
+    }
+}
+
+/// The chrome shared by the three widget pills.
+priv fn wpill_style(pal: Palette) -> ui.Style {
+    ui.Style {
         bg: .Some(pal.card),
         hover_bg: .Some(pal.card_hover),
         pressed_bg: .Some(pal.card_pressed),
         border: .Some(pal.border),
         border_w: 1.0,
         radius: 8.0,
-        pad: ui.Insets.xy(8.0, 4.0),
         color: .Some(pal.fg),
-    })
-    let text_st = v.style(ui.Style { color: .Some(pal.fg) })
-    let temp = compact_temp(props.data.temp)
-    v.row("wdg-weather-pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: pill_st }) { mut v =>
-        if props.has_data {
-            let code = props.data.weather_code
-            let day = props.data.is_day
-            v.canvas_static("wdg-weather-pill-art", ui.Size { w: 22.0, h: 22.0 }, { mut c =>
-                weather_icon_paint(mut c, code, day, 22.0)
-            })
-            v.text("wdg-weather-pill-temp", if temp.is_empty() { "--°" } else { temp }, text_st)
-            if !props.data.condition.is_empty() {
-                v.text("wdg-weather-pill-cond", clip_text(props.data.condition, 18u64), text_st)
-            }
-        } else {
-            v.text("wdg-weather-pill-empty", "Weather", text_st)
-        }
+    }
+}
+
+priv fn wpanel_style(pal: Palette) -> ui.Style {
+    let (_, edge) = pill_surface_colors(pal.dark)
+    ui.Style { bg: .Some(pal.bg), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true }
+}
+
+// ---------------------------------------------------------------------------
+// Weather views
+// ---------------------------------------------------------------------------
+
+/// The pill's text: the temperature without its unit letter, or a dash without a source.
+priv fn wweather_pill_text(props: WeatherProps) -> str {
+    if props.has_data { wweather_temp(props.data) } else { "—" }
+}
+
+priv fn wweather_temp(data: WeatherData) -> str {
+    let temp = compact_temp(data.temp)
+    if !temp.is_empty() && temp != "--°" { return temp }
+    let whole = std.f32.round(std.f32.clamp(data.temp_val, -200.0, 200.0)).to_i64()
+    "${whole}°"
+}
+
+pub fn draw_weather_pill(pal: Palette, props: WeatherProps, mut v: ui.View<WidgetMsg>) {
+    let pill_st = v.style(wpill_style(pal))
+    // Without a source the pill shows a plain cloud.
+    let code = if props.has_data { props.data.weather_code } else { 3u64 }
+    let day = !props.has_data || props.data.is_day
+    let text = wweather_pill_text(props)
+    v.row("wdg-weather-pill", ui.Box { w: .Hug, h: .Fixed(38.0), gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.xy(9.0, 0.0), style: pill_st }) { mut v =>
+        v.canvas_static("wdg-weather-pill-art", ui.Size { w: 20.0, h: 20.0 }, { mut c => weather_icon_paint(mut c, code, day, 20.0) })
+        wtext(mut v, "wdg-weather-pill-temp", text, .Hug, 18.0, ui.Font.sized(13.0, ui.FACE_SEMIBOLD), pal.fg)
     }
     v.on_click(WidgetMsg.WeatherClick)
+    v.describe_click_label("Weather")
+}
+
+const WEATHER_PAD: f32 = 16.0
+const WEATHER_CARD_W: f32 = 348.0
+const WEATHER_GAP: f32 = 10.0
+const WEATHER_HOURLY_H: f32 = 178.0
+const WEATHER_DAY_H: f32 = 34.0
+const WEATHER_TILE_H: f32 = 64.0
+
+/// The detail tiles that have something to show: 0 humidity, 1 wind, 2 UV, 3 daylight.
+priv fn wweather_tiles(data: WeatherData) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !data.humidity.is_empty() { out.push(0u64) }
+    if !data.wind.is_empty() { out.push(1u64) }
+    if data.has_uv { out.push(2u64) }
+    if !data.sunrise.is_empty() && !data.sunset.is_empty() { out.push(3u64) }
+    out
+}
+
+/// The hours shown: up to six from the next twelve, evenly spaced. The panel cannot scroll sideways.
+priv fn wweather_hours(count: u64) -> Vec<u64> {
+    let near = std.num.min<u64>(count, 12u64)
+    let step = if near > 6u64 { 2u64 } else { 1u64 }
+    let out: Vec<u64> = []
+    for i in 0..near {
+        if i % step == 0u64 { out.push(i) }
+    }
+    out
+}
+
+priv fn wweather_day_count(data: WeatherData) -> u64 {
+    std.num.min<u64>(data.days.len(), 6u64)
+}
+
+/// Height of the whole weather panel; its sky is painted to exactly this size.
+priv fn wweather_height(props: WeatherProps) -> f32 {
+    if !props.has_data { return 46.0 + 200.0 + 26.0 }
+    let h: f32 = 46.0 + 114.0
+    if !props.data.hourly.is_empty() { h += WEATHER_GAP + WEATHER_HOURLY_H }
+    let days = wweather_day_count(props.data)
+    if days > 0u64 { h += WEATHER_GAP + 44.0 + WEATHER_DAY_H * days.to_f32() }
+    let rows = (wweather_tiles(props.data).len() + 1u64) / 2u64
+    if rows > 0u64 { h += WEATHER_GAP + WEATHER_TILE_H * rows.to_f32() + 8.0 * (rows - 1u64).to_f32() }
+    h + 26.0
+}
+
+priv fn wwhite(alpha: f32) -> ui.Color { color_rgba(0xffffffu32, alpha) }
+
+priv fn wglass_style() -> ui.Style {
+    ui.Style { bg: .Some(color_rgba(0x091224u32, 0.267)), border: .Some(wwhite(0.165)), border_w: 1.0, radius: 12.0 }
+}
+
+priv fn wglass_button_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(wwhite(0.14)),
+        hover_bg: .Some(wwhite(0.24)),
+        pressed_bg: .Some(wwhite(0.18)),
+        border: .Some(wwhite(0.22)),
+        border_w: 1.0,
+        radius: 14.0,
+        color: .Some(wwhite(1.0)),
+    }
 }
 
 pub fn draw_weather_flyout(pal: Palette, props: WeatherProps, mut v: ui.View<WidgetMsg>) {
-    let data = props.data
-    let card_st = v.style(ui.Style {
-        bg: .Some(pal.bg),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 12.0,
-        pad: ui.Insets.all(10.0),
-    })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(pal.muted) })
-    let small_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(pal.muted) })
-    let glass_st = v.style(ui.Style {
-        bg: .Some(color_rgba(0x091224u32, 0.32)),
-        border: .Some(color_rgba(0xffffffu32, 0.16)),
-        border_w: 1.0,
-        radius: 12.0,
-        pad: ui.Insets.all(10.0),
-    })
-    let white_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(color_rgb(0xffffffu32)) })
-    let white_muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(color_rgba(0xffffffu32, 0.74)) })
-    let hero_title_st = v.style(ui.Style { font: ui.Font.sized(44.0, ui.FACE_LIGHT), color: .Some(color_rgb(0xffffffu32)) })
-    let btn_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        radius: 8.0,
-        pad: ui.Insets.xy(8.0, 4.0),
-        color: .Some(pal.fg),
-    })
-
-    v.col("wdg-weather-flyout", ui.Box { w: .Fixed(WEATHER_WIDTH), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
-        v.row("wdg-weather-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("wdg-weather-title", "Weather", title_st)
-            v.row("wdg-weather-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.button_styled("wdg-weather-refresh", "Refresh", btn_st, WidgetMsg.WeatherRefresh)
-                if !props.hide_close {
-                    v.button_styled("wdg-weather-close", "Close", btn_st, WidgetMsg.WeatherClose)
+    let code = if props.has_data { props.data.weather_code } else { 2u64 }
+    let day = !props.has_data || props.data.is_day
+    let height = wweather_height(props)
+    let (_, edge) = pill_surface_colors(pal.dark)
+    let panel_st = v.style(ui.Style { bg: .Some(color_rgb(sky_mid_hex(mood_for(code, day)))), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.stack("wdg-weather-flyout", ui.Box { w: .Fixed(WEATHER_WIDTH), h: .Fixed(height), style: panel_st }) { mut v =>
+        v.canvas_static("wdg-weather-sky", ui.Size { w: WEATHER_WIDTH, h: height }, { mut c =>
+            paint_weather_sky(mut c, code, day, WEATHER_WIDTH, height)
+        })
+        v.col("wdg-weather-body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(WEATHER_PAD, 0.0) }) { mut v =>
+            wweather_header(props, mut v)
+            if props.has_data {
+                wweather_hero(props.data, mut v)
+                if !props.data.hourly.is_empty() {
+                    v.spacer("wdg-weather-gap-hourly", .Fill, .Fixed(WEATHER_GAP))
+                    wweather_hourly(props.data, mut v)
                 }
+                if !props.data.days.is_empty() {
+                    v.spacer("wdg-weather-gap-daily", .Fill, .Fixed(WEATHER_GAP))
+                    wweather_daily(props.data, mut v)
+                }
+                if weather_has_details(props.data) {
+                    v.spacer("wdg-weather-gap-details", .Fill, .Fixed(WEATHER_GAP))
+                    wweather_details(props.data, mut v)
+                }
+            } else {
+                wweather_empty(mut v)
+            }
+            let small = ui.Font.sized(10.5, ui.FACE_REGULAR)
+            v.row("wdg-weather-foot", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center }) { mut v =>
+                wtext(mut v, "wdg-weather-source", if props.has_data { "Open-Meteo" } else { " " }, .Fill, 14.0, small, wwhite(0.64))
+                let when = if !props.has_data { " " } else if day { "Daytime" } else { "Night" }
+                wtext(mut v, "wdg-weather-when", when, .Hug, 14.0, small, wwhite(0.64))
             }
         }
-        if !props.has_data {
-            v.col("wdg-weather-empty", ui.Box { w: .Fill, h: .Fixed(160.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
-                v.text("wdg-weather-empty-t", "Weather unavailable", title_st)
-                v.text("wdg-weather-empty-s", "Connect a Weather provider or check your network.", muted_st)
+    }
+}
+
+priv fn wweather_header(props: WeatherProps, mut v: ui.View<WidgetMsg>) {
+    v.row("wdg-weather-head", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
+        wglyph(mut v, "wdg-weather-pin", "\u{E707}", 14.0, wwhite(0.92))
+        wtext(mut v, "wdg-weather-title", "Weather", .Fill, 22.0, ui.Font.sized(16.5, ui.FACE_SEMIBOLD), wwhite(1.0))
+        v.describe_heading()
+        wicon_button(mut v, "wdg-weather-refresh", "\u{E72C}", "Refresh weather", 28.0, 12.0, wglass_button_style(), WidgetMsg.WeatherRefresh)
+        wicon_button(mut v, "wdg-weather-open", "\u{E8A7}", "Open Weather", 28.0, 12.0, wglass_button_style(), WidgetMsg.WeatherOpenApp)
+        if weather_flyout_has_close(props) {
+            wicon_button(mut v, "wdg-weather-close", "\u{E8BB}", "Close", 28.0, 10.0, wglass_button_style(), WidgetMsg.WeatherClose)
+        }
+    }
+}
+
+priv fn wweather_empty(mut v: ui.View<WidgetMsg>) {
+    let glass_st = v.style(wglass_style())
+    let text_st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(wwhite(0.84)) })
+    v.col("wdg-weather-empty", ui.Box { w: .Fill, h: .Fixed(200.0), gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(24.0, 16.0), style: glass_st }) { mut v =>
+        wglyph(mut v, "wdg-weather-empty-icon", "\u{E706}", 30.0, color_rgb(0xfde047u32))
+        wtext(mut v, "wdg-weather-empty-title", "Weather", .Fill, 22.0, ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), wwhite(1.0))
+        v.text_box("wdg-weather-empty-text", "Enable a live Weather tile in Start to see current conditions, hourly trends, and the 6-day forecast here.", .Fill, .Hug, text_st)
+    }
+}
+
+priv fn wweather_hero(data: WeatherData, mut v: ui.View<WidgetMsg>) {
+    let code = data.weather_code
+    let day = data.is_day
+    v.row("wdg-weather-hero", ui.Box { w: .Fill, h: .Fixed(114.0), gap: 8.0, align: .Center }) { mut v =>
+        v.col("wdg-weather-hero-left", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+            wtext(mut v, "wdg-weather-big", wweather_temp(data), .Fill, 62.0, ui.Font.sized(52.0, ui.FACE_LIGHT), wwhite(1.0))
+            let high = compact_temp(data.high)
+            let low = compact_temp(data.low)
+            let range = if high.is_empty() && low.is_empty() { data.range.clone() } else { "↑ $high   ↓ $low" }
+            if !range.is_empty() {
+                wtext(mut v, "wdg-weather-range", range, .Fill, 17.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), wwhite(0.84))
             }
-        } else {
-            let code = data.weather_code
-            let is_day = data.is_day
-            v.col("wdg-weather-hero", ui.Box { w: .Fill, h: .Fixed(114.0), style: glass_st, justify: .SpaceBetween }) { mut v =>
-                v.stack("wdg-weather-hero-stack", ui.Box { w: .Fill, h: .Fixed(114.0) }) { mut v =>
-                    v.canvas_static("wdg-weather-sky", ui.Size { w: WEATHER_WIDTH - 20.0, h: 114.0 }, { mut c =>
-                        paint_weather_sky(mut c, code, is_day, WEATHER_WIDTH - 20.0, 114.0)
-                    })
-                    v.row("wdg-weather-hero-content", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0) }) }) { mut v =>
-                        v.col("wdg-weather-hero-left", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                            let big_temp = compact_temp(data.temp)
-                            v.text("wdg-weather-big", if big_temp.is_empty() { "--°" } else { big_temp }, hero_title_st)
-                            let sub = if !data.high.is_empty() || !data.low.is_empty() {
-                                "↑ ${data.high}   ↓ ${data.low}"
-                            } else {
-                                data.range.clone()
-                            }
-                            v.text("wdg-weather-sub", if sub.is_empty() { "Current conditions" } else { sub }, white_st)
-                            if !data.feels_like.is_empty() {
-                                v.text("wdg-weather-feels", "Feels like ${data.feels_like}", white_muted_st)
-                            }
-                        }
-                        v.col("wdg-weather-hero-right", ui.Box { w: .Fixed(120.0), h: .Fill, gap: 2.0, align: .End, justify: .Center }) { mut v =>
-                            let icon_size: f32 = 52.0
-                            v.canvas_static("wdg-weather-hero-icon", ui.Size { w: icon_size, h: icon_size }, { mut c =>
-                                weather_icon_paint(mut c, code, is_day, icon_size)
-                            })
-                            if !data.condition.is_empty() {
-                                v.text("wdg-weather-cond", clip_text(data.condition, 20u64), white_st)
-                            }
-                        }
+            if !data.feels_like.is_empty() {
+                wtext(mut v, "wdg-weather-feels", "Feels like ${data.feels_like}", .Fill, 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), wwhite(0.74))
+            }
+        }
+        v.col("wdg-weather-hero-right", ui.Box { w: .Fixed(140.0), h: .Hug, gap: 4.0, align: .End }) { mut v =>
+            v.canvas_static("wdg-weather-hero-icon", ui.Size { w: 56.0, h: 56.0 }, { mut c => weather_icon_paint(mut c, code, day, 56.0) })
+            if !data.condition.is_empty() {
+                let font = ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Right)
+                let label = wfit_text(mut v, data.condition, font, 138.0)
+                wtext(mut v, "wdg-weather-condition", label, .Fixed(140.0), 19.0, font, wwhite(1.0))
+            }
+        }
+    }
+}
+
+priv fn wweather_hourly(data: WeatherData, mut v: ui.View<WidgetMsg>) {
+    let hours = wweather_hours(data.hourly.len())
+    let temps: Vec<f32> = []
+    for i in hours { temps.push(data.hourly[i].temp_val) }
+    let slots_w = WEATHER_CARD_W - 24.0
+    let slot_w = slots_w / std.f32.max(hours.len().to_f32(), 1.0)
+    let card_st = v.style(wglass_style())
+    v.col("wdg-weather-hourly", ui.Box { w: .Fill, h: .Fixed(WEATHER_HOURLY_H), style: card_st }) { mut v =>
+        v.row("wdg-weather-summary-row", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            let summary = wfit_text(mut v, weather_summary(data), font, WEATHER_CARD_W - 30.0)
+            wtext(mut v, "wdg-weather-summary", summary, .Fill, 16.0, font, wwhite(0.92))
+        }
+        v.rect("wdg-weather-hourly-rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(wwhite(0.12)) }) })
+        v.col("wdg-weather-hourly-grid", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.row("wdg-weather-hourly-top", ui.Box { w: .Fill, h: .Fixed(66.0) }) { mut v =>
+                for k in 0..hours.len() {
+                    let hour = data.hourly[hours[k]]
+                    let code = hour.weather_code
+                    let day = hour.is_day
+                    v.col_at("wdg-weather-hour", k, ui.Box { w: .Fixed(slot_w), h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                        wtext(mut v, "time", hour.time, .Fill, 14.0, ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), wwhite(0.74))
+                        v.canvas_static("icon", ui.Size { w: 24.0, h: 24.0 }, { mut c => weather_icon_paint(mut c, code, day, 24.0) })
+                        wtext(mut v, "temp", compact_temp(hour.temp), .Fill, 18.0, ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center), wwhite(1.0))
                     }
                 }
             }
-            if data.hourly.len() > 0u64 {
-                let summary = weather_summary(data)
-                let n = std.num.min<u64>(data.hourly.len(), 12u64)
-                let temps: Vec<f32> = []
-                for i in 0..n { temps.push(data.hourly[i].temp_val) }
-                let slot_w: f32 = 56.0
-                let curve_w = slot_w * n.to_f32()
-                v.col("wdg-weather-hourly-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: v.style(ui.Style {
-                    bg: .Some(color_rgba(0x091224u32, 0.55)),
-                    border: .Some(color_rgba(0xffffffu32, 0.14)),
-                    border_w: 1.0,
-                    radius: 12.0,
-                    pad: ui.Insets.all(10.0),
-                }) }) { mut v =>
-                    v.text("wdg-weather-summary", clip_text(summary, 58u64), white_st)
-                    v.scroll("wdg-weather-hourly-scroll", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        v.col("wdg-weather-hourly-inner", ui.Box { w: .Fixed(curve_w), h: .Hug, gap: 4.0 }) { mut v =>
-                            v.row("wdg-weather-hourly-top", ui.Box { w: .Fill, h: .Fixed(62.0), gap: 0.0 }) { mut v =>
-                                for i in 0..n {
-                                    let h = data.hourly[i]
-                                    let h_code = h.weather_code
-                                    let h_day = h.is_day
-                                    v.col_at("wdg-weather-hour", i, ui.Box { w: .Fixed(slot_w), h: .Fixed(62.0), gap: 3.0, align: .Center, justify: .Center }) { mut v =>
-                                        v.text("wdg-weather-hour-time", h.time, white_muted_st)
-                                        v.canvas_static("wdg-weather-hour-icon", ui.Size { w: 24.0, h: 24.0 }, { mut c =>
-                                            weather_icon_paint(mut c, h_code, h_day, 24.0)
-                                        })
-                                        v.text("wdg-weather-hour-temp", h.temp, white_st)
-                                    }
-                                }
-                            }
-                            v.canvas_static("wdg-weather-curve", ui.Size { w: curve_w, h: 30.0 }, { mut c =>
-                                paint_temp_curve(mut c, temps, curve_w, 30.0)
-                            })
-                            v.row("wdg-weather-hourly-bot", ui.Box { w: .Fill, h: .Fixed(20.0) }) { mut v =>
-                                for i in 0..n {
-                                    let h = data.hourly[i]
-                                    let pct = if h.has_precip { h.precip_prob } else { 0u32 }
-                                    let pct_label = "${pct}%"
-                                    v.col_at("wdg-weather-precip", i, ui.Box { w: .Fixed(slot_w), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
-                                        v.text("wdg-weather-precip-t", if pct >= 15u32 { pct_label } else { " " }, white_muted_st)
-                                    }
-                                }
-                            }
+            v.canvas_static("wdg-weather-curve", ui.Size { w: slots_w, h: 32.0 }, { mut c => paint_temp_curve(mut c, temps, slots_w, 32.0) })
+            v.row("wdg-weather-hourly-rain", ui.Box { w: .Fill, h: .Fixed(20.0) }) { mut v =>
+                for k in 0..hours.len() {
+                    let hour = data.hourly[hours[k]]
+                    let wet = hour.precip_prob >= 30u32
+                    v.row_at("wdg-weather-rain", k, ui.Box { w: .Fixed(slot_w), h: .Fill, gap: 3.0, align: .Center, justify: .Center }) { mut v =>
+                        if hour.has_precip {
+                            v.canvas_static("drop", ui.Size { w: 11.0, h: 11.0 }, { mut c => wdraw_droplet(mut c, 11.0, wet) })
+                            let ink = if wet { color_rgb(0x93c5fdu32) } else { wwhite(0.68) }
+                            wtext(mut v, "chance", "${hour.precip_prob}%", .Hug, 14.0, ui.Font.sized(10.5, ui.FACE_MEDIUM), ink)
                         }
-                    }
-                }
-            }
-            if data.days.len() > 0u64 {
-                let days_n = std.num.min<u64>(data.days.len(), 5u64)
-                let week_min = data.days[0].low_val
-                let week_max = data.days[0].high_val
-                for i in 1..days_n {
-                    if data.days[i].low_val < week_min { week_min = data.days[i].low_val }
-                    if data.days[i].high_val > week_max { week_max = data.days[i].high_val }
-                }
-                v.col("wdg-weather-daily", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: v.style(ui.Style {
-                    bg: .Some(color_rgba(0x091224u32, 0.55)),
-                    border: .Some(color_rgba(0xffffffu32, 0.14)),
-                    border_w: 1.0,
-                    radius: 12.0,
-                    pad: ui.Insets.all(10.0),
-                }) }) { mut v =>
-                    let head = "${days_n}-Day Forecast"
-                    v.text("wdg-weather-daily-title", head, white_st)
-                    for i in 0..days_n {
-                        let d = data.days[i]
-                        let d_code = d.weather_code
-                        let d_low = d.low_val
-                        let d_high = d.high_val
-                        let cur: Option<f32> = if i == 0u64 { .Some(data.temp_val) } else { .None }
-                        let fahrenheit = data.fahrenheit
-                        let has_precip = d.has_precip && d.precip_prob >= 15u32
-                        let pct_label = "${d.precip_prob}%"
-                        v.row_at("wdg-weather-day", i, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
-                            v.text("wdg-weather-day-label", clip_text(d.label, 4u64), white_st)
-                            v.canvas_static("wdg-weather-day-icon", ui.Size { w: 22.0, h: 22.0 }, { mut c =>
-                                weather_icon_paint(mut c, d_code, true, 22.0)
-                            })
-                            if has_precip {
-                                v.text("wdg-weather-day-precip", pct_label, white_muted_st)
-                            }
-                            v.text("wdg-weather-day-low", d.low, white_muted_st)
-                            v.canvas_static("wdg-weather-day-bar", ui.Size { w: 108.0, h: 12.0 }, { mut c =>
-                                paint_temp_range(mut c, d_low, d_high, week_min, week_max, cur, fahrenheit, 108.0, 12.0)
-                            })
-                            v.text("wdg-weather-day-high", d.high, white_st)
-                        }
-                    }
-                }
-            }
-            if weather_has_details(data) {
-                v.col("wdg-weather-details", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    if !data.humidity.is_empty() {
-                        weather_detail_tile(pal, "Humidity", data.humidity, mut v)
-                    }
-                    if !data.wind.is_empty() {
-                        weather_detail_tile(pal, "Wind", data.wind, mut v)
-                    }
-                    if data.has_uv {
-                        weather_detail_tile(pal, "UV Index", uv_text(data.uv_index), mut v)
-                    }
-                    if !data.sunrise.is_empty() && !data.sunset.is_empty() {
-                        weather_detail_tile(pal, "Daylight", "↑ ${data.sunrise}  ↓ ${data.sunset}", mut v)
                     }
                 }
             }
@@ -1198,20 +1517,141 @@ pub fn draw_weather_flyout(pal: Palette, props: WeatherProps, mut v: ui.View<Wid
     }
 }
 
-priv fn weather_detail_tile(pal: Palette, label: str, value: str, mut v: ui.View<WidgetMsg>) {
-    let st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 7.0),
-    })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.muted) })
-    let val_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(pal.fg) })
-    v.row("wdg-weather-detail-$label", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, style: st }) { mut v =>
-        v.text("wdg-weather-detail-label", label, title_st)
-        v.text("wdg-weather-detail-value", value, val_st)
+priv fn wweather_daily(data: WeatherData, mut v: ui.View<WidgetMsg>) {
+    let count = wweather_day_count(data)
+    let week_min = data.days[0].low_val
+    let week_max = data.days[0].high_val
+    for i in 1..count {
+        if data.days[i].low_val < week_min { week_min = data.days[i].low_val }
+        if data.days[i].high_val > week_max { week_max = data.days[i].high_val }
     }
+    let fahrenheit = data.fahrenheit
+    let card_st = v.style(wglass_style())
+    let rule_st = v.style(ui.Style { bg: .Some(wwhite(0.10)) })
+    v.col("wdg-weather-daily", ui.Box { w: .Fill, h: .Fixed(44.0 + WEATHER_DAY_H * count.to_f32()), style: card_st }) { mut v =>
+        v.row("wdg-weather-daily-head", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            wglyph(mut v, "wdg-weather-calendar", "\u{E787}", 11.0, wwhite(0.74))
+            wtext(mut v, "wdg-weather-daily-title", "${count}-Day Forecast", .Fill, 16.0, ui.Font.sized(11.5, ui.FACE_SEMIBOLD), wwhite(0.80))
+        }
+        for i in 0..count {
+            let item = data.days[i]
+            let code = item.weather_code
+            let low = item.low_val
+            let high = item.high_val
+            let now: Option<f32> = if i == 0u64 { .Some(data.temp_val) } else { .None }
+            let chance = if item.has_precip && item.precip_prob >= 15u32 { "${item.precip_prob}%" } else { " " }
+            v.col_at("wdg-weather-day", i, ui.Box { w: .Fill, h: .Fixed(WEATHER_DAY_H), pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+                v.row("cells", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    wtext(mut v, "label", item.label, .Fixed(56.0), 17.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), wwhite(1.0))
+                    v.canvas_static("icon", ui.Size { w: 22.0, h: 22.0 }, { mut c => weather_icon_paint(mut c, code, true, 22.0) })
+                    wtext(mut v, "chance", chance, .Fixed(34.0), 14.0, ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Right), color_rgb(0x7dd3fcu32))
+                    wtext(mut v, "low", compact_temp(item.low), .Fixed(38.0), 17.0, ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Right), wwhite(0.72))
+                    v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+                    v.canvas_static("range", ui.Size { w: 114.0, h: 12.0 }, { mut c =>
+                        paint_temp_range(mut c, low, high, week_min, week_max, now, fahrenheit, 114.0, 12.0)
+                    })
+                    wtext(mut v, "high", compact_temp(item.high), .Fill, 17.0, ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Right), wwhite(1.0))
+                }
+            }
+        }
+    }
+}
+
+priv fn wweather_details(data: WeatherData, mut v: ui.View<WidgetMsg>) {
+    let tiles = wweather_tiles(data)
+    let rows = (tiles.len() + 1u64) / 2u64
+    v.col("wdg-weather-details", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        for r in 0..rows {
+            v.row_at("wdg-weather-details-row", r, ui.Box { w: .Fill, h: .Fixed(WEATHER_TILE_H), gap: 8.0 }) { mut v =>
+                for c in 0..2u64 {
+                    let at = r * 2u64 + c
+                    if at < tiles.len() { wweather_tile(data, tiles[at], mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn wweather_tile(data: WeatherData, kind: u64, mut v: ui.View<WidgetMsg>) {
+    let tile_st = v.style(wglass_style())
+    let bar_w = (WEATHER_CARD_W - 8.0) * 0.5 - 26.0
+    v.col_at("wdg-weather-tile", kind, ui.Box { w: .Fixed((WEATHER_CARD_W - 8.0) * 0.5), h: .Fill, gap: 2.0, justify: .Center, pad: ui.Insets.xy(13.0, 0.0), style: tile_st }) { mut v =>
+        let label = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        let quiet = wwhite(0.72)
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(15.0), gap: 5.0, align: .Center }) { mut v =>
+            if kind == 0u64 {
+                v.canvas_static("drop", ui.Size { w: 11.0, h: 11.0 }, { mut c => wdraw_droplet(mut c, 11.0, true) })
+                wtext(mut v, "label", "Humidity", .Fill, 15.0, label, quiet)
+            } else if kind == 1u64 {
+                wglyph(mut v, "glyph", "\u{E9CA}", 11.0, color_rgb(0x99f6e4u32))
+                wtext(mut v, "label", "Wind", .Fill, 15.0, label, quiet)
+            } else if kind == 2u64 {
+                wglyph(mut v, "glyph", "\u{E706}", 11.0, color_rgb(0xfde047u32))
+                wtext(mut v, "label", "UV index", .Fill, 15.0, label, quiet)
+            } else {
+                wglyph(mut v, "glyph", "\u{E706}", 11.0, color_rgb(0xfdba74u32))
+                wtext(mut v, "label", "Daylight", .Fill, 15.0, label, quiet)
+            }
+        }
+        if kind == 0u64 {
+            wtext(mut v, "value", data.humidity, .Fill, 22.0, ui.Font.sized(18.0, ui.FACE_SEMIBOLD), wwhite(1.0))
+            let share = std.f32.clamp(wleading_number(data.humidity) / 100.0, 0.0, 1.0)
+            v.canvas_static("bar", ui.Size { w: bar_w, h: 4.0 }, { mut c => wpaint_level(mut c, bar_w, share, color_rgb(0x7dd3fcu32)) })
+        } else if kind == 1u64 {
+            let font = ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+            let wind = wfit_text(mut v, data.wind, font, bar_w)
+            wtext(mut v, "value", wind, .Fill, 24.0, font, wwhite(1.0))
+        } else if kind == 2u64 {
+            let uv = data.uv_index
+            let ink = wuv_color(uv)
+            v.row("value-row", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
+                wtext(mut v, "value", "$uv", .Hug, 22.0, ui.Font.sized(18.0, ui.FACE_SEMIBOLD), wwhite(1.0))
+                wtext(mut v, "level", uv_text(uv), .Fill, 17.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), ink)
+            }
+            let share = std.f32.clamp(uv.to_f32() / 11.0, 0.0, 1.0)
+            v.canvas_static("bar", ui.Size { w: bar_w, h: 4.0 }, { mut c => wpaint_level(mut c, bar_w, share, ink) })
+        } else {
+            wdaylight_row("sunrise", "Sunrise", data.sunrise, wwhite(1.0), mut v)
+            wdaylight_row("sunset", "Sunset", data.sunset, color_rgb(0xfed7aau32), mut v)
+        }
+    }
+}
+
+priv fn wdaylight_row(key: str, label: str, value: str, ink: ui.Color, mut v: ui.View<WidgetMsg>) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(15.0), align: .Center }) { mut v =>
+        wtext(mut v, "name", label, .Fill, 15.0, ui.Font.sized(11.5, ui.FACE_REGULAR), wwhite(0.72))
+        wtext(mut v, "time", value, .Hug, 15.0, ui.Font.sized(12.5, ui.FACE_SEMIBOLD), ink)
+    }
+}
+
+/// A thin rounded level bar, 3.5 points high.
+priv fn wpaint_level(mut c: ui.canvas.Ctx, w: f32, share: f32, ink: ui.Color) {
+    let from: f32 = 1.75
+    let to = std.f32.max(w - 1.75, from + 0.1)
+    c.line(ui.canvas.Pt.new(from, 2.0), ui.canvas.Pt.new(to, 2.0), ws(3.5, wwhite(0.18)))
+    if share > 0.0 {
+        c.line(ui.canvas.Pt.new(from, 2.0), ui.canvas.Pt.new(std.f32.max(from + (to - from) * share, from + 0.1), 2.0), ws(3.5, ink))
+    }
+}
+
+/// The whole number at the start of `text`, so `"65%"` gives 65.
+priv fn wleading_number(text: str) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { break }
+        sum = sum * 10.0 + (b - '0').to_f32()
+    }
+    sum
+}
+
+priv fn wuv_color(uv: u32) -> ui.Color {
+    if uv <= 2u32 { return color_rgb(0x86efacu32) }
+    if uv <= 5u32 { return color_rgb(0xfde047u32) }
+    if uv <= 7u32 { return color_rgb(0xfdba74u32) }
+    if uv <= 10u32 { return color_rgb(0xfca5a5u32) }
+    color_rgb(0xd8b4feu32)
 }
 
 priv fn weather_has_details(data: WeatherData) -> bool {
@@ -1276,225 +1716,309 @@ pub fn weather_flyout_has_close(props: WeatherProps) -> bool {
 // AI Usage views
 // ---------------------------------------------------------------------------
 
+/// The provider's logo for the current theme; the light one stands in when no dark one is loaded.
+priv fn usage_logo(p: UsageProvider, dark: bool) -> ui.ImageId {
+    if dark && !p.icon_dark.is_none() { p.icon_dark } else { p.icon }
+}
+
+/// The first letter of a provider's name, shown only while its logo is missing.
+priv fn usage_monogram(name: str) -> str {
+    for ch in name.trim().chars() {
+        return std.text.upper(std.text.from_scalar(ch))
+    }
+    "?"
+}
+
+/// A provider's gauge: smooth rings below, its logo centered on top. Without rings the logo fills
+/// the box. Any view can use it, whatever its message type.
+pub fn wusage_gauge_view<M>(mut v: ui.View<M>, key: str, size: f32, p: UsageProvider, rings: Vec<UsageRing>, dark: bool) {
+    let count = std.num.min<u64>(rings.len(), 3u64)
+    let logo = usage_logo(p, dark)
+    let logo_sz = size * usage_ring_logo_scale(count)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        if count > 0u64 {
+            v.canvas_static("rings", ui.Size { w: size, h: size }, { mut c => wpaint_usage_rings(mut c, size, rings, dark) })
+        }
+        v.row("center", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+            if logo.is_none() {
+                let font_pt = std.f32.clamp(logo_sz * 0.72, 7.0, 15.0)
+                let ink = color_rgb(if dark { 0xf5f5f5u32 } else { 0x1a1a1au32 })
+                wtext(mut v, "letter", usage_monogram(p.name), .Fixed(size), font_pt * 1.4, ui.Font.aligned(font_pt, ui.FACE_SEMIBOLD, .Center), ink)
+                v.decorative()
+            } else {
+                v.image("logo", ui.Size { w: logo_sz, h: logo_sz }, logo)
+            }
+        }
+    }
+}
+
+/// The window the taskbar pick means for provider `index`: the pick itself, or 0 for the default.
+priv fn usage_pick_for(props: UsageProps, index: u64) -> u64 {
+    if props.selected_provider == index { props.selected_window } else { 0u64 }
+}
+
 pub fn draw_usage_pill(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg>) {
-    let pill_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 8.0,
-        pad: ui.Insets.xy(6.0, 4.0),
-        color: .Some(pal.fg),
-    })
-    let txt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
-    v.row("wdg-usage-pill", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
-        if props.data.providers.len() == 0u64 {
-            v.text("wdg-usage-empty", "AI Usage", txt_st)
-        } else {
-            let cap = std.num.min<u64>(props.data.providers.len(), 6u64)
-            for i in 0..cap {
-                let p = props.data.providers[i]
-                let name = p.name
-                let style = props.style
-                let left = props.left
-                let elapsed = props.data.elapsed_seconds
-                let sel = props.selected_window
-                let rings = usage_rings_for(p, left, style, sel, elapsed)
-                let size: f32 = if style == UsagePillStyle.Concentric { 30.0 } else if style == UsagePillStyle.Percent { 24.0 } else { 28.0 }
-                let rings_copy = rings.clone()
-                let dark = pal.dark
-                v.canvas_static("wdg-usage-pill-gauge-$i", ui.Size { w: size, h: size }, { mut c =>
-                    paint_usage_gauge(mut c, size, name, rings_copy, dark)
-                })
+    let pill_st = v.style(wpill_style(pal))
+    let dark = pal.dark
+    let style = props.style
+    let (pitch, gauge) = match style {
+        .Rings => (32.0f32, 26.0f32)
+        .Concentric => (34.0f32, 28.0f32)
+        .Percent => (60.0f32, 16.0f32)
+    }
+    v.row("wdg-usage-pill", ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, justify: .Center, pad: ui.Insets.xy(4.0, 0.0), style: pill_st }) { mut v =>
+        let count = std.num.min<u64>(props.data.providers.len(), 6u64)
+        if count == 0u64 {
+            v.row("wdg-usage-empty", ui.Box { w: .Fixed(46.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                wtext(mut v, "text", if props.data.loading { "AI …" } else { "AI" }, .Hug, 17.0, ui.Font.sized(12.5, ui.FACE_SEMIBOLD), pal.fg)
+            }
+        }
+        for i in 0..count {
+            let p = props.data.providers[i]
+            let rings = usage_rings_for(p, props.left, style, usage_pick_for(props, i), props.data.elapsed_seconds)
+            v.row_at("wdg-usage-cell", i, ui.Box { w: .Fixed(pitch), h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
                 if style == UsagePillStyle.Percent {
-                    let pct = if rings.len() > 0u64 { rings[0].pct } else { 0u32 }
-                    let label = "${pct}%"
-                    v.text("wdg-usage-pill-pct-$i", label, txt_st)
+                    let none: Vec<UsageRing> = []
+                    wusage_gauge_view(mut v, "gauge", gauge, p, none, dark)
+                    let label = if rings.is_empty() { "—" } else { "${rings[0].pct}%" }
+                    wtext(mut v, "percent", label, .Hug, 17.0, ui.Font.sized(12.5, ui.FACE_SEMIBOLD), pal.fg)
+                } else {
+                    wusage_gauge_view(mut v, "gauge", gauge, p, rings, dark)
                 }
             }
         }
     }
     v.on_click(WidgetMsg.UsageClick)
+    v.describe_click_label("AI usage")
 }
 
-pub fn draw_usage_flyout(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg>) {
-    let data = props.data
-    let card_st = v.style(ui.Style {
-        bg: .Some(pal.bg),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 12.0,
-        pad: ui.Insets.all(10.0),
-    })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
-    let provider_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
-    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(pal.fg) })
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.muted) })
-    let btn_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 4.0),
-        color: .Some(pal.fg),
-    })
-    let card_provider_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 8.0,
-        pad: ui.Insets.xy(10.0, 8.0),
-    })
-    let selected_st = v.style(ui.Style {
-        bg: .Some(pal.card_hover),
-        border: .Some(pal.accent),
-        border_w: 1.2,
-        radius: 6.0,
-        pad: ui.Insets.xy(6.0, 4.0),
-    })
-    let menu_st = v.style(ui.Style {
-        bg: .Some(pal.bg),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 8.0,
-        pad: ui.Insets.all(8.0),
-    })
-    let menu_item_st = v.style(ui.Style {
-        bg: .Some(pal.surface_alt),
-        hover_bg: .Some(pal.card_hover),
-        radius: 5.0,
-        pad: ui.Insets.xy(8.0, 5.0),
-        color: .Some(pal.fg),
-    })
-    let menu_active_st = v.style(ui.Style {
-        bg: .Some(pal.accent),
-        hover_bg: .Some(pal.accent),
-        radius: 5.0,
-        pad: ui.Insets.xy(8.0, 5.0),
-        color: .Some(pal.accent_fg),
-    })
+const USAGE_CARD_W: f32 = 364.0
 
-    let stamp = if data.loading {
+priv fn wusage_caption() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
+priv fn wusage_body() -> ui.Font { ui.Font.sized(14.0, ui.FACE_REGULAR) }
+priv fn wusage_strong() -> ui.Font { ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }
+
+pub fn draw_usage_flyout(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg>) {
+    let panel_st = v.style(wpanel_style(pal))
+    let stamp = if props.data.loading {
         "Refreshing…"
-    } else if data.failed {
+    } else if props.data.failed {
         "Refresh failed"
-    } else if !data.updated.is_empty() {
-        "Updated ${data.updated}"
+    } else if !props.data.updated.is_empty() {
+        "Updated ${props.data.updated}"
     } else {
         "No readings"
     }
-
-    v.col("wdg-usage-flyout", ui.Box { w: .Fixed(USAGE_WIDTH), h: .Hug, gap: 8.0, style: card_st }) { mut v =>
-        v.row("wdg-usage-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("wdg-usage-title", "AI Usage", title_st)
-            v.row("wdg-usage-head-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.button_styled("wdg-usage-view", if props.view_menu_open { "View ^" } else { "View v" }, btn_st, WidgetMsg.UsageViewToggle)
-                v.button_styled("wdg-usage-refresh", "Refresh", btn_st, WidgetMsg.UsageRefresh)
-                v.button_styled("wdg-usage-close", "Close", btn_st, WidgetMsg.UsageClose)
+    v.col("wdg-usage-flyout", ui.Box { w: .Fixed(USAGE_WIDTH), h: .Fill, style: panel_st }) { mut v =>
+        v.row("wdg-usage-head", ui.Box { w: .Fill, h: .Fixed(56.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, right: 12.0 } }) { mut v =>
+            wtext(mut v, "wdg-usage-title", "AI Usage", .Fill, 28.0, ui.Font.sized(20.0, ui.FACE_SEMIBOLD), pal.fg)
+            v.describe_heading()
+            let view_st = v.style(wquiet_style(pal, 4.0))
+            v.row("wdg-usage-view", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: view_st }) { mut v =>
+                wtext(mut v, "text", "View", .Hug, 20.0, wusage_body(), pal.fg)
+                wglyph(mut v, "chevron", if props.view_menu_open { "\u{E70E}" } else { "\u{E70D}" }, 12.0, pal.muted)
             }
+            v.on_click(WidgetMsg.UsageViewToggle)
+            v.describe_click_label("View")
+            wicon_button(mut v, "wdg-usage-close", "\u{E8BB}", "Close", 32.0, 10.0, wquiet_style(pal, 4.0), WidgetMsg.UsageClose)
         }
-        if props.view_menu_open {
-            v.col("wdg-usage-menu", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: menu_st }) { mut v =>
-                v.text("wdg-usage-menu-cap", "View", muted_st)
-                v.row("wdg-usage-menu-mode", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    v.button_styled("wdg-usage-used", "Show used", if !props.left { menu_active_st } else { menu_item_st }, WidgetMsg.UsageShowUsed)
-                    v.button_styled("wdg-usage-left", "Show left", if props.left { menu_active_st } else { menu_item_st }, WidgetMsg.UsageShowLeft)
+        v.stack("wdg-usage-content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if props.data.providers.is_empty() {
+                v.row("wdg-usage-none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
+                    let note = if props.data.loading { "Reading usage…" } else { "No provider data available" }
+                    wtext(mut v, "wdg-usage-empty-msg", note, .Fill, 20.0, wusage_body(), pal.muted)
                 }
-                v.text("wdg-usage-menu-cap2", "On the taskbar", muted_st)
-                v.row("wdg-usage-menu-style", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    v.button_styled("wdg-usage-rings", "Selected limit", if props.style == UsagePillStyle.Rings { menu_active_st } else { menu_item_st }, WidgetMsg.UsagePillRings)
-                    v.button_styled("wdg-usage-multi", "All limits", if props.style == UsagePillStyle.Concentric { menu_active_st } else { menu_item_st }, WidgetMsg.UsagePillMulti)
-                    v.button_styled("wdg-usage-percent", "Percentage", if props.style == UsagePillStyle.Percent { menu_active_st } else { menu_item_st }, WidgetMsg.UsagePillPercent)
+            } else {
+                v.scroll("wdg-usage-list", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+                    for i in 0..props.data.providers.len() { wusage_card(pal, props, i, mut v) }
                 }
             }
-        }
-        if data.providers.len() == 0u64 {
-            let msg = if data.loading { "Reading usage…" } else { "No provider data available" }
-            v.text("wdg-usage-empty-msg", msg, body_st)
-        } else {
-            v.scroll("wdg-usage-list", ui.Box { w: .Fill, h: .Fixed(400.0), gap: 8.0 }) { mut v =>
-                for pi in 0..data.providers.len() {
-                    let p = data.providers[pi]
-                    let has_data = p.windows.len() > 0u64
-                    let stale = data.failed || p.status == "stale"
-                    let icon_to_use = if pal.dark && !p.icon_dark.is_none() { p.icon_dark } else { p.icon }
-                    v.col_at("wdg-usage-card", pi, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_provider_st }) { mut v =>
-                        v.row("wdg-usage-provider-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            if !icon_to_use.is_none() {
-                                v.image("wdg-usage-provider-icon", ui.Size { w: 20.0, h: 20.0 }, icon_to_use)
-                            } else {
-                                let rings: Vec<UsageRing> = []
-                                rings.push(UsageRing {})
-                                v.canvas_static("wdg-usage-provider-ring", ui.Size { w: 20.0, h: 20.0 }, { mut c =>
-                                    paint_usage_gauge(mut c, 20.0, p.name, rings, pal.dark)
-                                })
-                            }
-                            v.text("wdg-usage-provider-name", p.name, provider_st)
-                            if !has_data || stale {
-                                let status = if !has_data { usage_status_label(p.status) } else { "Stale" }
-                                v.text("wdg-usage-provider-status", status, muted_st)
-                            }
-                        }
-                        if !has_data {
-                            if !p.reason.is_empty() {
-                                v.text("wdg-usage-provider-reason", clip_text(p.reason, 64u64), muted_st)
-                            }
-                        } else {
-                            for wi in 0..p.windows.len() {
-                                let w = p.windows[wi]
-                                let pct = usage_percent(w.used, props.left)
-                                let total = usage_total_for_name(w.name)
-                                let target: Option<u32> = if w.has_remaining {
-                                    usage_even_pace_percent(total, .Some(w.remaining_seconds), data.elapsed_seconds, props.left)
-                                } else { .None }
-                                let is_selected = props.selected_provider == pi && props.selected_window == wi + 1u64
-                                let reset = usage_reset_label(w.used, w.remaining_seconds, w.has_remaining, w.reset_local, data.elapsed_seconds)
-                                let pct_label = "${pct}%"
-                                let mode_label = if props.left { "left" } else { "used" }
-                                let card_style = if is_selected && p.windows.len() > 1u64 { selected_st } else { v.style(ui.Style { pad: ui.Insets.xy(4.0, 2.0) }) }
-                                v.col_at("wdg-usage-window", wi, ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_style }) { mut v =>
-                                    v.row("wdg-usage-window-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                        v.text("wdg-usage-window-name", w.name, body_st)
-                                        v.row("wdg-usage-window-pct-row", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                                            let tier_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(usage_color(w.used, pal.dark)) })
-                                            v.text("wdg-usage-window-pct", pct_label, tier_st)
-                                            v.text("wdg-usage-window-mode", mode_label, muted_st)
-                                        }
-                                    }
-                                    let used = w.used
-                                    let left = props.left
-                                    let dark = pal.dark
-                                    v.canvas_static("wdg-usage-bar", ui.Size { w: 304.0, h: 16.0 }, { mut c =>
-                                        paint_usage_bar(mut c, 304.0, 16.0, used, left, target, dark)
-                                    })
-                                    v.row("wdg-usage-window-foot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                                        v.text("wdg-usage-window-reset", reset, muted_st)
-                                        if !w.pace.is_empty() {
-                                            let note = usage_pace_note(w.pace)
-                                            if !note.is_empty() {
-                                                v.text("wdg-usage-window-pace", note, muted_st)
-                                            }
-                                        }
-                                    }
-                                }
-                                if p.windows.len() > 1u64 {
-                                    v.on_click(WidgetMsg.UsageSelectProviderWindow(pi, wi + 1u64))
-                                }
-                            }
-                        }
-                    }
+            if props.view_menu_open {
+                v.row("wdg-usage-menu-row", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { right: 16.0 } }) { mut v =>
+                    wusage_view_menu(pal, props, mut v)
                 }
             }
         }
-        v.row("wdg-usage-footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("wdg-usage-stamp", stamp, muted_st)
-            v.button_styled("wdg-usage-footer-refresh", "Refresh", btn_st, WidgetMsg.UsageRefresh)
+        v.rect("wdg-usage-foot-rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(pal.border) }) })
+        let foot_st = v.style(ui.Style { bg: .Some(color_rgba(0x000000u32, if pal.dark { 0.12 } else { 0.03 })) })
+        v.row("wdg-usage-footer", ui.Box { w: .Fill, h: .Fixed(47.0), align: .Center, pad: ui.Insets { left: 16.0, right: 16.0 }, style: foot_st }) { mut v =>
+            wtext(mut v, "wdg-usage-stamp", stamp, .Fill, 16.0, wusage_caption(), pal.muted)
+            if props.data.loading {
+                v.row("wdg-usage-refreshing", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                    wglyph(mut v, "glyph", "\u{E72C}", 16.0, ui.Color.with_alpha(pal.fg, 0.36))
+                }
+            } else {
+                wicon_button(mut v, "wdg-usage-footer-refresh", "\u{E72C}", "Refresh", 32.0, 16.0, wquiet_style(pal, 4.0), WidgetMsg.UsageRefresh)
+            }
         }
     }
 }
 
-priv fn usage_status_label(status: str) -> str {
+priv fn wusage_menu_item(pal: Palette, key: str, label: str, on: bool, move msg: WidgetMsg, mut v: ui.View<WidgetMsg>) {
+    let item_st = v.style(wquiet_style(pal, 4.0))
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: item_st }) { mut v =>
+        wglyph(mut v, "bullet", if on { "\u{E915}" } else { " " }, 12.0, pal.fg)
+        wtext(mut v, "text", label, .Fill, 20.0, wusage_body(), pal.fg)
+    }
+    v.on_click(move msg)
+    v.describe_radio(on)
+}
+
+/// The View menu, laid over the list. It is opaque, because the list scrolls under it.
+priv fn wusage_view_menu(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg>) {
+    let (_, edge) = pill_surface_colors(pal.dark)
+    let menu_st = v.style(ui.Style {
+        bg: .Some(color_rgb(if pal.dark { 0x2c2c2cu32 } else { 0xfcfcfcu32 })),
+        border: .Some(edge),
+        border_w: 1.0,
+        radius: 8.0,
+        shadow_blur: 12.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.26,
+    })
+    v.col("wdg-usage-menu", ui.Box { w: .Fixed(216.0), h: .Hug, gap: 2.0, pad: ui.Insets.all(4.0), style: menu_st }) { mut v =>
+        wusage_menu_item(pal, "wdg-usage-used", "Show used", !props.left, WidgetMsg.UsageShowUsed, mut v)
+        wusage_menu_item(pal, "wdg-usage-left", "Show left", props.left, WidgetMsg.UsageShowLeft, mut v)
+        v.rect("wdg-usage-menu-rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(pal.border) }) })
+        v.row("wdg-usage-menu-caption", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            wtext(mut v, "text", "On the taskbar", .Fill, 16.0, wusage_caption(), pal.muted)
+        }
+        wusage_menu_item(pal, "wdg-usage-rings", "Selected limit", props.style == UsagePillStyle.Rings, WidgetMsg.UsagePillRings, mut v)
+        wusage_menu_item(pal, "wdg-usage-multi", "All limits", props.style == UsagePillStyle.Concentric, WidgetMsg.UsagePillMulti, mut v)
+        wusage_menu_item(pal, "wdg-usage-percent", "Percentage", props.style == UsagePillStyle.Percent, WidgetMsg.UsagePillPercent, mut v)
+    }
+}
+
+priv fn wusage_card(pal: Palette, props: UsageProps, index: u64, mut v: ui.View<WidgetMsg>) {
+    let p = props.data.providers[index]
+    let empty = p.windows.is_empty()
+    let stale = props.data.failed || std.text.lower(p.status) == "stale"
+    let card_st = v.style(ui.Style { bg: .Some(pal.card), border: .Some(pal.border), border_w: 1.0, radius: 4.0 })
+    v.col_at("wdg-usage-card", index, ui.Box { w: .Fixed(USAGE_CARD_W), h: .Hug, pad: ui.Insets { bottom: 4.0 }, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(if empty { 40.0 } else { 44.0 }), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            let none: Vec<UsageRing> = []
+            wusage_gauge_view(mut v, "logo", 20.0, p, none, pal.dark)
+            wtext(mut v, "name", p.name, .Fill, 20.0, wusage_strong(), if empty { pal.muted } else { pal.fg })
+            if empty || stale {
+                let status = if empty { usage_status_label(p.status) } else { "Stale" }
+                let urgent = status == "Stale" || status == "Sign in" || status == "Update"
+                wtext(mut v, "status", status, .Hug, 16.0, wusage_caption(), if urgent { pal.warning } else { pal.muted })
+            }
+        }
+        if empty {
+            let lines = wwrap_words(p.reason, 44u64, 2u64)
+            for i in 0..lines.len() {
+                v.row_at("reason", i, ui.Box { w: .Fill, h: .Fixed(16.0), pad: ui.Insets { left: 48.0, right: 16.0 } }) { mut v =>
+                    wtext(mut v, "text", lines[i], .Fill, 16.0, wusage_caption(), pal.muted)
+                }
+            }
+            if !lines.is_empty() { v.spacer("end", .Fill, .Fixed(8.0)) }
+        }
+        for i in 0..p.windows.len() { wusage_limit(pal, props, index, i, mut v) }
+    }
+}
+
+/// One limit of a provider: name and percentage, its bar, then the reset time and pace.
+priv fn wusage_limit(pal: Palette, props: UsageProps, provider: u64, index: u64, mut v: ui.View<WidgetMsg>) {
+    let p = props.data.providers[provider]
+    let limit = p.windows[index]
+    let elapsed = props.data.elapsed_seconds
+    let multi = p.windows.len() > 1u64
+    let pct = usage_percent(limit.used, props.left)
+    let target: Option<u32> = if limit.has_remaining {
+        usage_even_pace_percent(usage_total_for_name(limit.name), .Some(limit.remaining_seconds), elapsed, props.left)
+    } else { .None }
+    let tier = usage_tier(limit.used)
+    let alert = if tier == 2u8 { pal.danger } else { pal.warning }
+    let bar_w = USAGE_CARD_W - 32.0
+    let track = if pal.dark { color_rgba(0xffffffu32, 0.545) } else { color_rgba(0x000000u32, 0.446) }
+    let fill = if tier == 0u8 { pal.accent } else { alert }
+    let tick = ui.Color.with_alpha(pal.fg, 0.79)
+    let row_st = v.style(if multi { wquiet_style(pal, 4.0) } else { ui.Style {} })
+    // The row is inset by 4 points and its contents by 16, both counted from the card's edge.
+    v.row_at("limit", index, ui.Box { w: .Fill, h: .Fixed(60.0), pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0 }, style: row_st }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+                let name = wfit_text(mut v, limit.name, wusage_body(), 190.0)
+                wtext(mut v, "name", name, .Hug, 20.0, wusage_body(), pal.fg)
+                if multi && props.style == UsagePillStyle.Concentric {
+                    let tag = usage_ring_tag(p, index)
+                    if !tag.is_empty() { wtext(mut v, "ring", tag, .Hug, 16.0, wusage_caption(), pal.muted) }
+                } else if multi && usage_selected_window_index(p, usage_pick_for(props, provider)) == .Some(index) {
+                    wglyph(mut v, "shown", "\u{E840}", 12.0, pal.accent)
+                }
+                v.spacer("space", .Fill, .Fixed(1.0))
+                wtext(mut v, "percent", "${pct}%", .Hug, 20.0, wusage_strong(), if tier == 0u8 { pal.fg } else { alert })
+                wtext(mut v, "mode", if props.left { "left" } else { "used" }, .Hug, 16.0, wusage_caption(), pal.muted)
+            }
+            v.canvas_static("bar", ui.Size { w: bar_w, h: 13.0 }, { mut c => wpaint_bar(mut c, bar_w, 13.0, pct, target, track, fill, tick) })
+            v.row("bottom", ui.Box { w: .Fill, h: .Fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
+                let reset = usage_reset_label(limit.used, limit.remaining_seconds, limit.has_remaining, limit.reset_local, elapsed)
+                wtext(mut v, "reset", reset, .Fill, 16.0, wusage_caption(), pal.muted)
+                let pace = usage_pace_note(limit.pace)
+                if !pace.is_empty() {
+                    let ink = if pace == "Fast pace" { pal.warning } else if pace == "Exhausted" { pal.danger } else { pal.muted }
+                    wtext(mut v, "pace", pace, .Hug, 16.0, wusage_caption(), ink)
+                }
+            }
+        }
+        if multi {
+            v.on_click(WidgetMsg.UsageSelectProviderWindow(provider, index + 1u64))
+            v.describe_click_label("Show ${limit.name} on the taskbar")
+        }
+    }
+}
+
+/// Which ring of the concentric gauge shows window `index`.
+priv fn usage_ring_tag(p: UsageProvider, index: u64) -> str {
+    let order = usage_window_order(p)
+    let count = std.num.min<u64>(order.len(), 3u64)
+    for slot in 0..count {
+        if order[slot] == index {
+            if slot == 0u64 { return "Outer ring" }
+            return if slot == 1u64 && count == 3u64 { "Middle ring" } else { "Inner ring" }
+        }
+    }
+    ""
+}
+
+/// Breaks `text` between words into lines of at most `max_chars` characters.
+priv fn wwrap_words(text: str, max_chars: u64, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let line_n = 0u64
+    let word = ""
+    let word_n = 0u64
+    let padded = "$text "
+    for ch in padded.chars() {
+        if ch > 32u32 {
+            word.push_char(ch)
+            word_n += 1u64
+            continue
+        }
+        if word_n == 0u64 { continue }
+        if line_n > 0u64 && line_n + 1u64 + word_n > max_chars {
+            out.push(line.clone())
+            line = ""
+            line_n = 0u64
+            if out.len() >= max_lines { return out }
+        }
+        if line_n == 0u64 {
+            line = word.clone()
+            line_n = word_n
+        } else {
+            line = "$line $word"
+            line_n += 1u64 + word_n
+        }
+        word = ""
+        word_n = 0u64
+    }
+    if line_n > 0u64 { out.push(line.clone()) }
+    out
+}
+
+priv fn usage_status_label(raw: str) -> str {
+    let status = std.text.ascii_lower_str(raw)
     if status == "sign in" { return "Sign in" }
     if status == "update" { return "Update" }
     if status == "not installed" { return "Not installed" }
@@ -1504,7 +2028,7 @@ priv fn usage_status_label(status: str) -> str {
 }
 
 priv fn usage_pace_note(pace: str) -> str {
-    let p = pace.trim()
+    let p = std.text.ascii_lower_str(pace.trim())
     if p.is_empty() || p == "unknown" || p == "lasts until reset" || p == "on track" || p == "on pace" || p == "ok" {
         return ""
     }
@@ -1514,16 +2038,13 @@ priv fn usage_pace_note(pace: str) -> str {
     if p == "exhausted" || p == "limit reached" {
         return "Exhausted"
     }
-    p
+    pace.trim()
 }
 
+/// How long the named limit runs in seconds, or 0 when its name does not say.
 pub fn usage_total_for_name(name: str) -> u64 {
-    if name == "Monthly" || name == "monthly" { return 30u64 * 86400u64 }
-    if name == "Weekly" || name == "Weekly (All)" || name == "weekly" { return 7u64 * 86400u64 }
-    if name == "Daily" || name == "daily" { return 86400u64 }
-    if name == "5h Session" || name == "5h session" { return 5u64 * 3600u64 }
-    // Default to the 5-hour session window; duration unknown resets are handled by remaining == None.
-    5u64 * 3600u64
+    let w = core.AiWindow { name: name.clone() }
+    w.duration_seconds() ?? 0u64
 }
 
 pub fn usage_default_provider_names() -> Vec<str> {
@@ -1541,131 +2062,183 @@ pub fn usage_default_provider_names() -> Vec<str> {
 // Now Playing views
 // ---------------------------------------------------------------------------
 
-pub fn draw_media_pill(pal: Palette, props: MediaProps, mut v: ui.View<WidgetMsg>) {
-    let data = props.data
-    let pill_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 8.0,
-        pad: ui.Insets.xy(8.0, 4.0),
-        color: .Some(pal.fg),
+/// Rounded album art, or a music note on a quiet square while there is none.
+pub fn wmedia_art_view<M>(mut v: ui.View<M>, key: str, size: f32, radius: f32, art: ui.ImageId, pal: Palette) {
+    let frame_st = v.style(ui.Style {
+        bg: .Some(color_rgba(if pal.dark { 0xffffffu32 } else { 0x000000u32 }, 0.08)),
+        radius,
+        clip_children: true,
     })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(pal.muted) })
-    let ctl_st = v.style(ui.Style {
-        bg: .Some(pal.surface_alt),
-        hover_bg: .Some(pal.card_hover),
-        radius: 6.0,
-        pad: ui.Insets.xy(6.0, 3.0),
-        color: .Some(pal.fg),
-    })
-    v.row("wdg-media-pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: pill_st }) { mut v =>
-        if data.art.is_none() {
-            let title = data.title
-            v.canvas_static("wdg-media-pill-art", ui.Size { w: 22.0, h: 22.0 }, { mut c =>
-                paint_media_art(mut c, 22.0, 22.0, title, 0u32)
-            })
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: frame_st }) { mut v =>
+        if art.is_none() {
+            wglyph(mut v, "note", "\u{EC4F}", std.f32.max(size * 0.38, 14.0), pal.muted)
         } else {
-            v.image("wdg-media-pill-art-img", ui.Size { w: 22.0, h: 22.0 }, data.art)
+            v.image("cover", ui.Size { w: size, h: size }, art)
         }
-        if data.has_track {
-            v.col("wdg-media-pill-text", ui.Box { w: .Fixed(110.0), h: .Hug, gap: 0.0 }) { mut v =>
-                v.text("wdg-media-pill-title", clip_text(data.title, 18u64), title_st)
-                if !data.artist.is_empty() {
-                    v.text("wdg-media-pill-artist", clip_text(data.artist, 18u64), sub_st)
-                }
+    }
+}
+
+/// The track's title over its artist, each on exactly one line, in a clipped column `width` wide.
+pub fn wmedia_text_view<M>(mut v: ui.View<M>, key: str, title: str, artist: str, width: f32, pal: Palette) {
+    let clip_st = v.style(ui.Style { clip_children: true })
+    let title_font = ui.Font { line_height: 15.0, ..ui.Font.sized(12.0, ui.FACE_SEMIBOLD) }
+    let artist_font = ui.Font { line_height: 13.0, ..ui.Font.sized(11.0, ui.FACE_REGULAR) }
+    v.col(key, ui.Box { w: .Fixed(width), h: .Fixed(30.0), gap: 0.0, justify: .Center, style: clip_st }) { mut v =>
+        let top = wfit_text(mut v, title, title_font, width - 1.0)
+        v.row("title-line", ui.Box { w: .Fixed(width), h: .Fixed(16.0), style: clip_st }) { mut v =>
+            wtext(mut v, "title", top, .Fill, 16.0, title_font, pal.fg)
+        }
+        if !artist.is_empty() {
+            let below = wfit_text(mut v, artist, artist_font, width - 1.0)
+            v.row("artist-line", ui.Box { w: .Fixed(width), h: .Fixed(14.0), style: clip_st }) { mut v =>
+                wtext(mut v, "artist", below, .Fill, 14.0, artist_font, pal.muted)
             }
-            v.button_styled("wdg-media-pill-prev", "|<", ctl_st, WidgetMsg.MediaPrev)
-            v.button_styled("wdg-media-pill-play", if data.playing { "||" } else { ">" }, ctl_st, WidgetMsg.MediaPlayPause)
-            v.button_styled("wdg-media-pill-next", ">|", ctl_st, WidgetMsg.MediaNext)
+        }
+    }
+}
+
+priv fn wplay_glyph(playing: bool) -> str { if playing { "\u{E769}" } else { "\u{E768}" } }
+priv fn wplay_label(playing: bool) -> str { if playing { "Pause" } else { "Play" } }
+
+pub fn draw_media_pill(pal: Palette, props: MediaProps, mut v: ui.View<WidgetMsg>) {
+    let pill_st = v.style(wpill_style(pal))
+    v.row("wdg-media-pill", ui.Box { w: .Hug, h: .Fixed(38.0), gap: 7.0, align: .Center, pad: ui.Insets { left: 5.0, right: 5.0 }, style: pill_st }) { mut v =>
+        wmedia_art_view(mut v, "wdg-media-pill-art", 28.0, 5.0, props.data.art, pal)
+        if props.data.has_track {
+            let wide = std.f32.max(wtext_width(props.data.title, 12.0, true), wtext_width(props.data.artist, 11.0, false))
+            wmedia_text_view(mut v, "wdg-media-pill-text", props.data.title, props.data.artist, std.f32.clamp(std.f32.ceil(wide) + 4.0, 48.0, 116.0), pal)
+            v.row("wdg-media-pill-controls", ui.Box { w: .Hug, h: .Fixed(26.0), gap: 2.0, align: .Center }) { mut v =>
+                wicon_button(mut v, "wdg-media-pill-play", wplay_glyph(props.data.playing), wplay_label(props.data.playing), 26.0, 12.0, wquiet_style(pal, 6.0), WidgetMsg.MediaPlayPause)
+                wicon_button(mut v, "wdg-media-pill-next", "\u{E893}", "Next track", 26.0, 12.0, wquiet_style(pal, 6.0), WidgetMsg.MediaNext)
+            }
         } else {
-            v.text("wdg-media-pill-empty", "Now Playing", title_st)
+            wtext(mut v, "wdg-media-pill-empty", "Now Playing", .Hug, 16.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pal.fg)
+            v.spacer("wdg-media-pill-end", .Fixed(1.0), .Fixed(1.0))
         }
     }
     v.on_click(WidgetMsg.MediaClick)
+    v.describe_click_label("Now playing")
+}
+
+const MEDIA_HEIGHT: f32 = 280.0
+const MEDIA_SEEK_W: f32 = 296.0
+
+/// The seek bar: a 4 pt track, its accent fill and a round thumb.
+priv fn wpaint_seek(mut c: ui.canvas.Ctx, w: f32, h: f32, progress: f32, seekable: bool, pal: Palette) {
+    let cy = h * 0.5
+    let inset: f32 = 6.0
+    let from = ui.canvas.Pt.new(inset, cy)
+    let at = inset + (w - inset * 2.0) * progress
+    c.line(from, ui.canvas.Pt.new(w - inset, cy), ws(4.0, ui.Color.with_alpha(pal.muted, 0.25)))
+    if !seekable { return }
+    if progress > 0.0 { c.line(from, ui.canvas.Pt.new(at, cy), ws(4.0, pal.accent)) }
+    wfill_circle(mut c, at, cy, 6.0, color_rgb(if pal.dark { 0x454545u32 } else { 0xffffffu32 }))
+    wfill_circle(mut c, at, cy, 4.0, pal.accent)
+}
+
+/// Where a press at `x` lands on the seek bar, from 0 to 1.
+priv fn wseek_ratio(x: f32, left: f32, width: f32) -> f32 {
+    let run = width - 12.0
+    if !(run > 0.0) { return 0.0 }
+    std.f32.clamp((x - left - 6.0) / run, 0.0, 1.0)
 }
 
 pub fn draw_media_flyout(pal: Palette, props: MediaProps, mut v: ui.View<WidgetMsg>) {
-    let data = props.data
-    let card_st = v.style(ui.Style {
-        bg: .Some(pal.bg),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 12.0,
-        pad: ui.Insets.all(12.0),
-    })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(pal.fg) })
-    let artist_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(pal.muted) })
-    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.muted) })
-    let btn_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 8.0),
-        color: .Some(pal.fg),
-    })
-    let main_btn_st = v.style(ui.Style {
-        bg: .Some(pal.accent),
-        hover_bg: .Some(pal.accent),
-        pressed_bg: .Some(pal.accent),
-        radius: 20.0,
-        pad: ui.Insets.xy(16.0, 10.0),
-        color: .Some(pal.accent_fg),
-    })
-    let close_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 4.0),
-        color: .Some(pal.fg),
-    })
-    let title = data.title
+    let panel_st = v.style(wpanel_style(pal))
+    v.col("wdg-media-flyout", ui.Box { w: .Fixed(MEDIA_WIDTH), h: .Fixed(MEDIA_HEIGHT), justify: .SpaceBetween, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 14.0 }, style: panel_st }) { mut v =>
+        v.row("wdg-media-head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 4.0 } }) { mut v =>
+            wtext(mut v, "wdg-media-head-title", "Now Playing", .Fill, 16.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pal.muted)
+            v.describe_heading()
+            wicon_button(mut v, "wdg-media-close", "\u{E8BB}", "Close", 28.0, 10.0, wquiet_style(pal, 4.0), WidgetMsg.MediaClose)
+        }
+        if props.data.has_track {
+            wmedia_track(pal, props.data, mut v)
+            wmedia_seek(pal, props.data, mut v)
+            wmedia_controls(pal, props.data.playing, mut v)
+        } else {
+            v.col("wdg-media-none", ui.Box { w: .Fill, h: .Fixed(210.0), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                wglyph(mut v, "wdg-media-none-icon", "\u{E8D6}", 33.0, pal.accent)
+                wtext(mut v, "wdg-media-none-text", "Nothing playing", .Fill, 20.0, ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center), pal.muted)
+            }
+        }
+    }
+}
+
+/// Large cover, title, artist, album and source. A click shows the player.
+priv fn wmedia_track(pal: Palette, data: MediaData, mut v: ui.View<WidgetMsg>) {
+    let card_st = v.style(wquiet_style(pal, 8.0))
+    let clip_st = v.style(ui.Style { clip_children: true })
+    // 296 wide, less 8 of padding on both sides, the 96 cover and a gap of 14.
+    let text_w: f32 = 170.0
+    v.row("wdg-media-main", ui.Box { w: .Fill, h: .Fixed(112.0), gap: 14.0, align: .Center, pad: ui.Insets.all(8.0), style: card_st }) { mut v =>
+        wmedia_art_view(mut v, "wdg-media-art", 96.0, 6.0, data.art, pal)
+        v.col("wdg-media-meta", ui.Box { w: .Fixed(text_w), h: .Fixed(96.0), gap: 2.0, justify: .Center, style: clip_st }) { mut v =>
+            v.row("wdg-media-title-row", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 4.0, align: .Center, style: clip_st }) { mut v =>
+                let font = ui.Font { line_height: 22.0, ..ui.Font.sized(17.0, ui.FACE_SEMIBOLD) }
+                let title = wfit_text(mut v, data.title, font, text_w - 20.0)
+                wtext(mut v, "wdg-media-title", title, .Fill, 22.0, font, pal.fg)
+                wglyph(mut v, "wdg-media-open", "\u{E8A7}", 11.0, pal.muted)
+            }
+            if !data.artist.is_empty() {
+                let font = ui.Font { line_height: 18.0, ..ui.Font.sized(13.0, ui.FACE_REGULAR) }
+                let artist = wfit_text(mut v, data.artist, font, text_w - 1.0)
+                wtext(mut v, "wdg-media-artist", artist, .Fill, 18.0, font, pal.muted)
+            }
+            if !data.album.is_empty() {
+                let font = ui.Font { line_height: 15.0, ..ui.Font.sized(11.5, ui.FACE_REGULAR) }
+                let album = wfit_text(mut v, data.album, font, text_w - 1.0)
+                wtext(mut v, "wdg-media-album", album, .Fill, 16.0, font, pal.muted)
+            }
+            if !data.source.is_empty() {
+                let badge_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(pal.fg, 0.12)), radius: 5.0, clip_children: true })
+                v.spacer("wdg-media-badge-gap", .Fill, .Fixed(3.0))
+                v.row("wdg-media-badge", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: badge_st }) { mut v =>
+                    let font = ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                    let source = wfit_text(mut v, data.source, font, text_w - 18.0)
+                    wtext(mut v, "wdg-media-source", source, .Hug, 15.0, font, pal.fg)
+                }
+            }
+        }
+    }
+    v.on_click(WidgetMsg.MediaSourceClick)
+    v.describe_click_label("Show player")
+}
+
+priv fn wmedia_seek(pal: Palette, data: MediaData, mut v: ui.View<WidgetMsg>) {
     let progress = std.f32.clamp(data.progress, 0.0, 1.0)
-    v.col("wdg-media-flyout", ui.Box { w: .Fixed(MEDIA_WIDTH), h: .Hug, gap: 10.0, style: card_st }) { mut v =>
-        v.row("wdg-media-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("wdg-media-head-title", "Now Playing", title_st)
-            v.button_styled("wdg-media-close", "Close", close_st, WidgetMsg.MediaClose)
-        }
-        v.row("wdg-media-main", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-            if data.art.is_none() {
-                v.canvas_static("wdg-media-art", ui.Size { w: 92.0, h: 92.0 }, { mut c =>
-                    paint_media_art(mut c, 92.0, 92.0, title, 1u32)
-                })
-            } else {
-                v.image("wdg-media-art-img", ui.Size { w: 92.0, h: 92.0 }, data.art)
-            }
-            v.col("wdg-media-meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                v.text("wdg-media-title", if data.has_track { clip_text(data.title, 28u64) } else { "Nothing playing" }, title_st)
-                if !data.artist.is_empty() {
-                    v.text("wdg-media-artist", clip_text(data.artist, 30u64), artist_st)
-                }
-                if !data.album.is_empty() {
-                    v.text("wdg-media-album", clip_text(data.album, 32u64), muted_st)
-                }
-                if !data.source.is_empty() {
-                    v.text("wdg-media-source", data.source, muted_st)
+    // Sources without a timeline report no duration; there is nothing to seek in then.
+    let seekable = !data.duration.is_empty()
+    v.col("wdg-media-progress", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 2.0 }) { mut v =>
+        v.canvas_static("wdg-media-progress-bar", ui.Size { w: MEDIA_SEEK_W, h: 18.0 }, { mut c => wpaint_seek(mut c, MEDIA_SEEK_W, 18.0, progress, seekable, pal) })
+        if seekable {
+            v.on_drag { ev =>
+                match ev.kind {
+                    .End => .Some(WidgetMsg.MediaSeek(wseek_ratio(ev.x, ev.rect.x, ev.rect.w)))
+                    _ => .None
                 }
             }
+            v.describe_range(progress, 0.0, 1.0, true, true)
         }
-        v.col("wdg-media-progress", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-            let dark = pal.dark
-            v.canvas_static("wdg-media-progress-bar", ui.Size { w: MEDIA_WIDTH - 24.0, h: 14.0 }, { mut c =>
-                paint_usage_bar(mut c, MEDIA_WIDTH - 24.0, 14.0, std.f32.round(progress * 100.0).to_u32(), false, .None, dark)
-            })
-            v.row("wdg-media-times", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
-                v.text("wdg-media-pos", data.position, muted_st)
-                v.text("wdg-media-dur", data.duration, muted_st)
-            }
+        v.row("wdg-media-times", ui.Box { w: .Fill, h: .Fixed(14.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            wtext(mut v, "wdg-media-pos", if seekable { data.position.clone() } else { " " }, .Fill, 14.0, ui.Font.sized(11.0, ui.FACE_MEDIUM), pal.muted)
+            wtext(mut v, "wdg-media-dur", if seekable { data.duration.clone() } else { " " }, .Hug, 14.0, ui.Font.sized(11.0, ui.FACE_MEDIUM), pal.muted)
         }
-        v.row("wdg-media-controls", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-            v.button_styled("wdg-media-prev", "Previous", btn_st, WidgetMsg.MediaPrev)
-            v.button_styled("wdg-media-play", if data.playing { "Pause" } else { "Play" }, main_btn_st, WidgetMsg.MediaPlayPause)
-            v.button_styled("wdg-media-next", "Next", btn_st, WidgetMsg.MediaNext)
-        }
+    }
+}
+
+priv fn wmedia_controls(pal: Palette, playing: bool, mut v: ui.View<WidgetMsg>) {
+    let round = wquiet_style(pal, 19.0)
+    let main = ui.Style {
+        bg: .Some(pal.accent),
+        hover_bg: .Some(ui.Color.with_alpha(pal.accent, 0.90)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.accent, 0.80)),
+        color: .Some(pal.accent_fg),
+        radius: 19.0,
+    }
+    v.row("wdg-media-controls", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+        wicon_button(mut v, "wdg-media-prev", "\u{E892}", "Previous track", 38.0, 17.0, round, WidgetMsg.MediaPrev)
+        wicon_button(mut v, "wdg-media-play", wplay_glyph(playing), wplay_label(playing), 38.0, 17.0, main, WidgetMsg.MediaPlayPause)
+        wicon_button(mut v, "wdg-media-next", "\u{E893}", "Next track", 38.0, 17.0, round, WidgetMsg.MediaNext)
     }
 }
 
@@ -1803,12 +2376,154 @@ test "ai_usage_rings_pace_against_the_named_window_length" {
     let p = UsageProvider { name: "Claude", windows }
     let first = usage_rings_for(p, false, UsagePillStyle.Rings, 0u64, 0u64)
     assert first.len() == 1u64
-    assert first[0].pct == 20u32
+    // Without a pick the longest limit is shown, as in the Rust bar.
+    assert first[0].pct == 40u32
     assert first[0].target == .Some(50u32)
+    let session = usage_rings_for(p, false, UsagePillStyle.Rings, 1u64, 0u64)
+    assert session[0].pct == 20u32
+    assert session[0].target == .Some(50u32)
     let weekly = usage_rings_for(p, true, UsagePillStyle.Rings, 2u64, 0u64)
     assert weekly[0].pct == 60u32
     assert weekly[0].target == .Some(50u32)
     let all = usage_rings_for(p, false, UsagePillStyle.Concentric, 0u64, 0u64)
     assert all.len() == 2u64
+    // The longest limit is the outer ring.
+    assert all[0].pct == 40u32 && all[1].pct == 20u32
     assert all[1].target == .Some(50u32)
+}
+
+test "widget discs fill to their radius with an analytic edge" {
+    for r in [0.5f32, 0.9f32, 3.1f32, 6.0f32, 40.0f32] {
+        let (ring, width) = wdisc_ring(r)
+        // The outer edge lies on the radius, and the inner one is past the center.
+        assert std.f32.abs(ring + width * 0.5 - r) < 0.0001
+        assert ring - width * 0.5 < 0.0
+    }
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 20.0, 20.0), 0u64)
+    wfill_circle(mut c, 10.0, 10.0, 0.0, color_rgb(0xffffffu32))
+    assert c.len() == 0u64
+    wfill_circle(mut c, 10.0, 10.0, 6.0, color_rgb(0xffffffu32))
+    // One arc, where a polygon would take a stack of triangles.
+    assert c.len() == 1u64 && c.tri_len() == 0u64
+}
+
+test "weather art fits the canvas budget for every condition" {
+    for code in [0u64, 2u64, 3u64, 45u64, 61u64, 73u64, 95u64] {
+        for day in [true, false] {
+            for size in [16.0f32, 20.0f32, 56.0f32] {
+                let icon = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size, size), 0u64)
+                weather_icon_paint(mut icon, code, day, size)
+                assert icon.len() + icon.tri_len() > 0u64 && icon.dropped() == 0u64
+            }
+            for h in [272.0f32, 640.0f32, 796.0f32] {
+                let sky = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, WEATHER_WIDTH, h), 0u64)
+                paint_weather_sky(mut sky, code, day, WEATHER_WIDTH, h)
+                assert sky.len() > 0u64 && sky.dropped() == 0u64
+            }
+        }
+    }
+}
+
+test "widget text is cut to one line between whole characters" {
+    assert wtruncate("Short", 12.0, true, 200.0) == "Short"
+    assert wtruncate("", 12.0, true, 50.0) == ""
+    assert wtruncate("two\nlines\r\nhere", 12.0, false, 400.0) == "two lines  here"
+    for text in ["Příliš žluťoučký kůň úpěl ďábelské ódy", "夜に駆ける 夜に駆ける 夜に駆ける", "🎵🎶🎵🎶🎵🎶🎵🎶🎵🎶", "A very long track title that never fits"] {
+        let cut = wtruncate(text, 12.0, true, 90.0)
+        assert cut.ends_with("…") && !cut.contains("\n")
+        assert wtext_width(cut, 12.0, true) <= 90.0
+        // What is left is a true prefix, so no character was split.
+        let kept = cut.replace("…", "")
+        assert !kept.is_empty() && text.starts_with(kept)
+    }
+}
+
+test "usage logos follow the theme and fall back to the light one" {
+    let light = ui.ImageId { raw: 1u32 }
+    let dark = ui.ImageId { raw: 2u32 }
+    let both = UsageProvider { name: "Claude", icon: light, icon_dark: dark }
+    assert usage_logo(both, true) == dark
+    assert usage_logo(both, false) == light
+    let one = UsageProvider { name: "Claude", icon: light }
+    assert usage_logo(one, true) == light
+    assert usage_logo(one, false) == light
+    let none = UsageProvider { name: "codex" }
+    assert usage_logo(none, true).is_none() && usage_logo(none, false).is_none()
+    assert usage_monogram(none.name) == "C" && usage_monogram("  ") == "?"
+}
+
+test "usage gauges show the logo image and letters only without one" {
+    let rings: Vec<UsageRing> = []
+    rings.push(UsageRing { pct: 42u32, target: .Some(50u32) })
+    let with_logo = UsageProvider { name: "Claude", icon: ui.ImageId { raw: 7u32 } }
+    let v = ui.View.new<WidgetMsg>(16, 100.0, 100.0)
+    wusage_gauge_view(mut v, "gauge", 28.0, with_logo, rings, true)
+    assert v.decl.images.len() == 1u64 && v.decl.canvases.len() == 1u64
+    let bare = ui.View.new<WidgetMsg>(16, 100.0, 100.0)
+    wusage_gauge_view(mut bare, "gauge", 28.0, UsageProvider { name: "Claude" }, rings, true)
+    assert bare.decl.images.len() == 0u64 && bare.decl.canvases.len() == 1u64
+}
+
+test "usage limits resolve like the Rust bar" {
+    assert usage_total_for_name("Monthly") == 2592000u64
+    assert usage_total_for_name("weekly (all)") == 604800u64
+    assert usage_total_for_name("Gemini Models (weekly)") == 604800u64
+    assert usage_total_for_name("Gemini Models (5h)") == 18000u64
+    assert usage_total_for_name("5h Session") == 18000u64
+    // An unknown length gives no even-pace tick.
+    assert usage_total_for_name("Gemini 3 Pro") == 0u64
+    assert wwrap_words("one two three", 7u64, 2u64).len() == 2u64
+    assert wwrap_words("one two three", 7u64, 1u64)[0] == "one two"
+    assert wwrap_words("  ", 7u64, 2u64).is_empty()
+}
+
+test "weather and media helpers pick what the panels show" {
+    assert wweather_pill_text(WeatherProps {}) == "—"
+    assert wweather_pill_text(WeatherProps { data: WeatherData { temp: "25°C" }, has_data: true }) == "25°"
+    assert wweather_pill_text(WeatherProps { data: WeatherData { temp_val: 24.6 }, has_data: true }) == "25°"
+    assert wweather_hours(24u64).len() == 6u64 && wweather_hours(4u64).len() == 4u64 && wweather_hours(0u64).is_empty()
+    assert wseek_ratio(106.0, 100.0, 212.0) == 0.0
+    assert std.f32.abs(wseek_ratio(206.0, 100.0, 212.0) - 0.5) < 0.0001
+    assert wseek_ratio(900.0, 100.0, 212.0) == 1.0
+    assert wleading_number("65%") == 65.0 && wleading_number("n/a") == 0.0
+}
+
+test "every widget pill and flyout declares without dropping canvas shapes" {
+    let hourly: Vec<WeatherHour> = []
+    let days: Vec<WeatherDay> = []
+    for i in 0..12u64 {
+        hourly.push(WeatherHour { time: "14:00", temp: "21°", temp_val: 18.0 + i.to_f32(), weather_code: 61u64, precip_prob: 40u32, has_precip: true })
+    }
+    for i in 0..6u64 {
+        days.push(WeatherDay { label: "Mon", high: "24°", low: "12°", high_val: 24.0, low_val: 12.0 - i.to_f32(), weather_code: 2u64 })
+    }
+    let windows: Vec<UsageWindow> = []
+    windows.push(UsageWindow { name: "5h Session", used: 20u32, remaining_seconds: 9000u64, has_remaining: true })
+    windows.push(UsageWindow { name: "Weekly", used: 90u32, remaining_seconds: 302400u64, has_remaining: true, pace: "exhausted" })
+    let providers: Vec<UsageProvider> = []
+    providers.push(UsageProvider { name: "Claude", windows, icon: ui.ImageId { raw: 1u32 } })
+    providers.push(UsageProvider { name: "Devin", status: "sign in", reason: "Open Devin and sign in to see how much of the plan is left." })
+    let full = TaskbarWidgetProps {
+        dark: true,
+        weather: WeatherProps {
+            data: WeatherData { temp: "25°C", condition: "Rain", high: "26°", low: "14°", weather_code: 61u64, humidity: "65%", wind: "12 km/h", uv_index: 6u32, has_uv: true, sunrise: "5:12", sunset: "20:58", hourly, days },
+            has_data: true,
+            open: true,
+        },
+        usage: UsageProps { data: UsageData { providers, updated: "09:05" }, open: true, view_menu_open: true },
+        media: MediaProps {
+            data: MediaData { title: "A very long track title that never fits", artist: "An artist with a long name as well", album: "Album", source: "Spotify", playing: true, position: "1:02", duration: "3:45", progress: 0.3, has_track: true },
+            open: true,
+        },
+    }
+    let empty = TaskbarWidgetProps { weather: WeatherProps { open: true }, usage: UsageProps { open: true }, media: MediaProps { open: true } }
+    for props in [full, empty] {
+        let v = ui.View.new<WidgetMsg>(256, 1200.0, 900.0)
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_widget_pills(props, mut v)
+            draw_widget_flyouts(props, mut v)
+        }
+        assert v.decl.len() > 20u64
+        for i in 0..v.decl.canvases.len() { assert v.decl.canvases[i].dropped == 0u32 }
+    }
 }

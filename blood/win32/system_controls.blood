@@ -90,7 +90,11 @@ priv const SC_LOCALE_SLOCALIZEDDISPLAYNAME: u32 = 0x2u32
 priv const SC_LOCALE_SNATIVEDISPLAYNAME: u32 = 0x73u32
 priv const SC_LOCALE_SISO639LANGNAME2: u32 = 0x67u32
 priv const SC_LANG_CZECH: u16 = 5u16
-priv const SC_SIMPLEREGION: i32 = 3i32
+// ERROR == 0, NULLREGION == 1, SIMPLEREGION == 2, COMPLEXREGION == 3
+priv const SC_SIMPLEREGION: i32 = 2i32
+priv const SC_WM_KEYDOWN: u32 = 0x0100u32
+priv const SC_WM_KEYUP: u32 = 0x0101u32
+priv const SC_VK_ESCAPE: u64 = 0x1Bu64
 priv const SC_SWP_KEEP: u32 = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
 priv const SC_ASYNC_MOD_BIT: i32 = 0x8000i32
 
@@ -1221,6 +1225,25 @@ pub fn restore_native_notifications(mut state: NotificationClip) needs {
     state = NotificationClip {}
 }
 
+/// The key that toggles a native flyout together with Win: A for quick settings, N for
+/// notifications.
+pub fn native_flyout_key(kind: i32) -> u16 {
+    if kind == 1i32 { 0x41u16 } else { 0x4Eu16 }
+}
+
+/// Ask an open quick settings (1) or notifications (2) flyout to close. The first try is Escape
+/// where the flyout can take it; `retry` toggles it with its shortcut. The caller keeps the
+/// notification clip until the flyout is gone, so the calendar does not flash up.
+pub fn dismiss_native_flyout(kind: i32, hwnd: u64, retry: bool) needs { User32Win, ShellReplaceApi } {
+    if hwnd == 0u64 { return }
+    if flyout_needs_toggle(kind != 0i32, retry, User32Win.get_foreground_window() == hwnd) {
+        let _ = send_win_chord(native_flyout_key(kind))
+        return
+    }
+    let _ = User32Win.post_message_w(hwnd, SC_WM_KEYDOWN, SC_VK_ESCAPE, 0x00010001i64)
+    let _ = User32Win.post_message_w(hwnd, SC_WM_KEYUP, SC_VK_ESCAPE, 0xC0010001i64)
+}
+
 priv fn sc_window_class_name(hwnd: u64) -> str needs { User32Win } {
     let buf = Vec.filled(80u64, 0u16)
     if User32Win.get_class_name_w(hwnd, mut buf, 80i32) <= 0i32 {
@@ -1365,6 +1388,8 @@ test "accessory visibility and notification clip geometry" {
     assert !quick_owner_name("explorer.exe")
     assert flyout_needs_toggle(true, false, false)
     assert !flyout_needs_toggle(true, false, true)
+    assert native_flyout_key(1i32) == 0x41u16 && native_flyout_key(2i32) == 0x4Eu16
+    assert SC_SIMPLEREGION == 2i32
 }
 
 test "live system controls probes are read-only" {

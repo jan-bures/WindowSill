@@ -14,8 +14,8 @@ priv const HOST_GAP: f32 = 10.0
 priv const HOST_SEARCH_H: f32 = 48.0
 priv const HOST_FOOTER_H: f32 = 52.0
 priv const HOST_HEAD_H: f32 = 30.0
-priv const HOST_RECENT_H: f32 = 44.0
-priv const HOST_RECENT_MAX: u64 = 6u64
+/// `draw_recent_section`: a 28 point heading, a gap and one row of 46 points.
+priv const HOST_RECENT_H: f32 = 84.0
 /// Icons uploaded per turn, so a cold catalog cannot stall a frame.
 priv const HOST_UPLOADS: u64 = 48u64
 priv const HOST_MAX_FILES: u64 = 8u64
@@ -24,6 +24,18 @@ priv const HOST_NOTICE_NS: u64 = 4000000000u64
 /// Longest side of the picture behind the tiles, and the largest file it is read from.
 priv const HOST_IMAGE_SIDE: u32 = 1920u32
 priv const HOST_IMAGE_BYTES: u64 = 67108864u64
+/// Longest side of a provider logo and of the account picture, and the largest file for either.
+priv const HOST_ICON_SIDE: u32 = 96u32
+priv const HOST_ICON_BYTES: u64 = 16777216u64
+// Windows' own flyouts (`src/taskbar/native_flyout.rs`): what `NativeWatch.kind` holds, how often
+// an open one is looked at, when a click or a second attempt to close it counts, how long one may
+// take to appear or go, and how long a click that already closed it cannot open it again.
+priv const HOST_NATIVE_QUICK: i32 = 1i32
+priv const HOST_NATIVE_NOTICES: i32 = 2i32
+priv const HOST_NATIVE_POLL_NS: u64 = 25000000u64
+priv const HOST_NATIVE_SETTLE_NS: u64 = 180000000u64
+priv const HOST_NATIVE_TIMEOUT_NS: u64 = 2500000000u64
+priv const HOST_NATIVE_REOPEN_NS: u64 = 400000000u64
 // Tile menu rows that only the host can carry out. `EditorCmd` has no entry for them, so they
 // travel in `EditorCmd.Open` with a prefix that no tile ID has.
 priv const HOST_SIGN_IN: str = "host:sign-in:"
@@ -32,6 +44,8 @@ priv const HOST_PHOTOS: str = "host:photos:"
 @derive(Copy, Eq)
 pub enum WinId {
     Start
+    /// The phone card, a window of its own beside Start.
+    PhonePanel
     /// The bar of the primary monitor.
     Taskbar
     /// The bar of another monitor, by its `HMONITOR`.
@@ -43,6 +57,8 @@ pub enum WinId {
 pub enum Msg {
     Noop
     PollTick
+    /// Wakes `main` to look at an open Windows flyout. Only sent while there is one.
+    NativeTick
     QueryChanged(str)
     ClearQuery
     TogglePhone
@@ -64,7 +80,8 @@ pub enum Msg {
     Escape
     ToggleEditing
     // Windows
-    StartInfo(f32, f32)
+    /// Width, height and whether Start has the focus.
+    StartInfo(f32, f32, bool)
     StartClosed
     PopupFocus(bool)
     PopupClosed
@@ -91,8 +108,31 @@ pub struct BarImages {
     pub hwnd: u64 = 0u64
     pub groups: Map<str, ui.ImageId> = Map.new()
     pub tray: Map<u64, ui.ImageId> = Map.new()
+    pub ai: Map<str, ui.ImageId> = Map.new()
     pub art: ui.ImageId = ui.ImageId.none()
     pub art_key: u64 = 0u64
+}
+
+/// A Windows flyout opened from the bar. The default is none.
+@derive(Copy)
+pub struct NativeWatch {
+    /// 0 is none, 1 quick settings, 2 notifications.
+    pub kind: i32 = 0i32
+    /// 0 until the flyout has appeared.
+    pub hwnd: u64 = 0u64
+    pub since_ns: u64 = 0u64
+    pub next_ns: u64 = 0u64
+    /// When it was told to close, or 0.
+    pub closing_ns: u64 = 0u64
+    pub retried: bool = false
+    /// Pressed again before it appeared: close it as soon as it does.
+    pub cancelled: bool = false
+    /// The mouse buttons held at the last look.
+    pub buttons: i32 = 0i32
+    /// The monitor whose bar opened it.
+    pub monitor: core.BarMonitor = core.BarMonitor {}
+    /// How the calendar was cut off the notifications, to undo it.
+    pub clip: win32.NotificationClip = win32.NotificationClip {}
 }
 
 priv fn host_zero_pair() -> (u64, u64) { (0u64, 0u64) }
@@ -108,6 +148,8 @@ pub struct AppState {
     pub selected_row: u64 = 0u64
     pub accent_rgb: u32 = 0x0067C0u32
     pub user_name: str = "Account"
+    /// The account picture, uploaded to Start.
+    pub user_avatar: ui.ImageId = ui.ImageId.none()
     pub clock_label: str = "12:00"
     pub start_visible: bool = true
     pub taskbar_enabled: bool = true
@@ -127,8 +169,12 @@ pub struct AppState {
     pub apps_flyout: AppsFlyoutState = AppsFlyoutState.new()
     /// The tile, group or app menu on show. `AppsFlyoutEffect.Cascade` indexes its rows.
     pub menu: Option<ContextMenu> = .None
+    /// The size of the Start card alone, without the phone card beside it.
     pub start_w: f32 = 0.0
     pub start_h: f32 = 0.0
+    pub start_focused: bool = false
+    /// The monitor Start was last opened on; 0 is the primary one.
+    pub start_monitor: u64 = 0u64
     /// Numbers the file queries, so that late answers can be told apart.
     pub generation: u64 = 0u64
     pub files: Vec<WorkerFile> = []
@@ -147,16 +193,27 @@ pub struct AppState {
     pub popup_hwnd: u64 = 0u64
     pub popup_images: Map<str, ui.ImageId> = Map.new()
     pub popup_tray: Map<u64, ui.ImageId> = Map.new()
+    pub popup_ai: Map<str, ui.ImageId> = Map.new()
     pub popup_art: ui.ImageId = ui.ImageId.none()
     pub popup_art_key: u64 = 0u64
     /// `TrayItem.icon_id` to pixels, for windows that open later.
     pub tray_pixels: Map<u64, core.Icon> = Map.new()
+    /// Provider logos by `host_ai_key`, with ":dark" added for the dark theme's version, and
+    /// their images on the primary bar.
+    pub ai_pixels: Map<str, core.Icon> = Map.new()
+    pub ai_images: Map<str, ui.ImageId> = Map.new()
     pub widgets: TaskbarWidgetProps = TaskbarWidgetProps {}
     pub usage_menu: bool = false
     /// Provider row and usage window (0 is all of them) picked in the usage flyout.
     pub usage_pick: (u64, u64) = host_zero_pair()
     pub controls: core.BarControls = core.BarControls {}
     pub popup_focused: bool = false
+    /// The Windows flyout on show, and the one the bar asked for that `main` still has to open.
+    pub native: NativeWatch = NativeWatch {}
+    pub native_want: i32 = 0i32
+    /// The flyout Windows closed under the pointer last, and when.
+    pub native_gone: i32 = 0i32
+    pub native_gone_ns: u64 = 0u64
 
     // Live data
     pub attention: core.AttentionFeed = core.AttentionFeed.new()
@@ -171,17 +228,19 @@ pub struct AppState {
     pub media_icon: Option<core.Icon> = .None
     pub media_key: u64 = 0u64
     pub clock: core.BarClock = core.BarClock {}
+    pub epoch_sec: u64 = 0u64
     pub now_ns: u64 = 0u64
 
     // Work for `main`, which owns the runner, the workers and the shell state.
     pub pending_cmds: Vec<WorkerCmd> = []
     pub pending_icons: Vec<(str, core.Bitmap)> = []
-    /// Uploaded for the phone card on show; freed when the next one arrives.
+    /// Uploaded to the phone window for the card on show; freed when the next one arrives. They
+    /// are valid while `phone_hwnd` is that window.
     pub phone_images: Vec<ui.ImageId> = []
+    pub phone_hwnd: u64 = 0u64
     pub phone_dirty: bool = false
     pub media_dirty: bool = false
     pub place_dirty: bool = false
-    pub resize_start: bool = false
     pub raise_start: bool = false
     pub ticked: bool = false
     pub shell_wanted: bool = false
@@ -210,14 +269,10 @@ priv struct HostLayout {
     apps_h: f32 = 0.0
     footer_y: f32 = 0.0
     recent: bool = false
-    phone: bool = false
-    phone_x: f32 = 0.0
 }
 
 priv fn host_layout(s: AppState) -> HostLayout {
-    let phone = s.board.show_phone && s.start_w >= core.window_client_width(core.MIN_MEDIUM, true)
-    let side: f32 = if phone { core.PHONE_PANEL_W + core.PHONE_GAP } else { 0.0 }
-    let main_w = std.f32.max(s.start_w - 2.0 * HOST_PAD - side, 200.0)
+    let main_w = std.f32.max(s.start_w - 2.0 * HOST_PAD, 200.0)
     let recent = !s.board.recent.is_empty()
     let recent_h: f32 = if recent { HOST_RECENT_H + HOST_GAP } else { 0.0 }
     let chrome = 2.0 * HOST_PAD + HOST_SEARCH_H + HOST_FOOTER_H + 2.0 * HOST_HEAD_H + 5.0 * HOST_GAP
@@ -230,8 +285,6 @@ priv fn host_layout(s: AppState) -> HostLayout {
         apps_h: std.f32.max(body - tiles_h, 80.0),
         footer_y: s.start_h - HOST_PAD - HOST_FOOTER_H,
         recent: recent,
-        phone: phone,
-        phone_x: HOST_PAD + main_w + core.PHONE_GAP,
     }
 }
 
@@ -327,16 +380,52 @@ priv fn host_popup_rect(s: AppState) -> HostRect {
     host_points(m, m.above(host_strip(s, m), center, size.w, size.h))
 }
 
-/// Start sits above the primary bar, or in the middle of the work area without one.
+/// Columns of Start, from the saved settings.
+priv fn host_start_cols(s: AppState) -> u16 {
+    std.num.max(s.prefs.window_cols ?? core.DEFAULT_MEDIUM, core.MIN_MEDIUM)
+}
+
+/// The monitor Start is on.
+priv fn host_start_monitor(s: AppState) -> core.BarMonitor {
+    host_find_monitor(s, s.start_monitor) ?? s.primary
+}
+
+/// The width of Start and, when it is on, the phone card with the gap before it.
+priv fn host_start_span(s: AppState) -> f32 {
+    s.start_w + if s.board.show_phone { core.PHONE_GAP + core.PHONE_PANEL_W } else { 0.0 }
+}
+
+/// The Start card. Start and the phone card are centered together above the bar, or in the work
+/// area without one.
 priv fn host_start_origin(s: AppState) -> HostRect {
-    let m = s.primary
-    if s.taskbar_enabled { return host_points(m, m.start_bounds(host_strip(s, m), s.start_w, s.start_h)) }
+    let m = host_start_monitor(s)
+    let span = host_start_span(s)
+    if s.taskbar_enabled {
+        let both = host_points(m, m.start_bounds(host_strip(s, m), span, s.start_h))
+        return HostRect { x: both.x, y: both.y, w: s.start_w, h: s.start_h }
+    }
     let area = host_points(m, m.work)
     HostRect {
-        x: std.f32.max(area.x + (area.w - s.start_w) / 2.0, area.x),
+        x: std.f32.max(area.x + (area.w - span) / 2.0, area.x),
         y: std.f32.max(area.y + (area.h - s.start_h) / 2.0, area.y),
         w: s.start_w,
         h: s.start_h,
+    }
+}
+
+/// The phone card, to the right of Start.
+priv fn host_phone_rect(s: AppState) -> HostRect {
+    let start = host_start_origin(s)
+    HostRect { x: start.x + s.start_w + core.PHONE_GAP, y: start.y, w: core.PHONE_PANEL_W, h: s.start_h }
+}
+
+/// True while the menu of the phone card's More button is open. It belongs to the phone window.
+/// An app called "Phone Link" has a tile menu with the same title, but that one sets `menu`.
+priv fn host_phone_menu(s: AppState) -> bool {
+    if !s.board.show_phone || s.menu.is_some() { return false }
+    match s.apps_flyout.fly.root {
+        .Some(p) => p.title == "Phone Link"
+        .None => false
     }
 }
 
@@ -413,6 +502,7 @@ priv fn host_use_monitor(mut s: AppState, id: u64) {
 fn draw_window(id: WinId, s: AppState, mut v: ui.View<Msg>) {
     match id {
         .Start => host_draw_start(s, mut v)
+        .PhonePanel => host_draw_phone_panel(s, mut v)
         .Taskbar => host_draw_taskbar(s, s.primary, mut v)
         .SecondaryTaskbar(id) => { if host_find_monitor(s, id) is .Some(m) { host_draw_taskbar(s, m, mut v) } }
         .TaskbarPopup => host_draw_popup(s, mut v)
@@ -421,7 +511,8 @@ fn draw_window(id: WinId, s: AppState, mut v: ui.View<Msg>) {
 
 priv fn host_start_keys(s: AppState, mut v: ui.View<Msg>) {
     // Menus, the letter index, category sheets and confirmations bind their own keys.
-    let busy = s.apps_flyout.fly.root.is_some()
+    // The phone window never has the focus, so Escape for its menu arrives here.
+    let busy = (s.apps_flyout.fly.root.is_some() && !host_phone_menu(s))
         || s.apps_flyout.confirm.is_some()
         || s.apps_flyout.panel.jump.is_some()
         || s.apps_flyout.panel.category.is_some()
@@ -442,20 +533,26 @@ priv fn host_start_keys(s: AppState, mut v: ui.View<Msg>) {
     v.key(.Enter, ui.Mods {}, Msg.ActivateSelection)
 }
 
+/// The surface of a floating card over the window's acrylic (`src/ui.rs::rounded_material`).
+priv fn host_card_style(dark: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if dark { color_rgba(0x2C2C2Cu32, 0.88) } else { color_rgba(0xFCFCFCu32, 0.88) }),
+        border: .Some(if dark { color_rgba(0x757575u32, 0.40) } else { color_rgba(0x000000u32, 0.09) }),
+        border_w: 1.0,
+        radius: 8.0,
+        clip_children: true,
+    }
+}
+
 priv fn host_draw_start(s: AppState, mut v: ui.View<Msg>) {
     let pal = palette(s.board.dark, s.accent_rgb)
     let lay = host_layout(s)
     let ctx = host_flyout_context(s)
-    let status = PhoneStatus {
-        known: s.phone_ready,
-        bluetooth: s.controls.bluetooth,
-        battery: s.taskbar_right.phone_battery,
-    }
     let undo = !s.save_failed && !s.notice.is_empty() && !s.editor.history.is_empty()
-    let root_st = v.style(ui.Style { bg: .Some(pal.bg) })
+    let root_st = v.style(host_card_style(s.board.dark))
     v.stack("start-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         host_start_keys(s, mut v)
-        v.row("start-shell", ui.Box { w: .Fill, h: .Fill, gap: core.PHONE_GAP, pad: ui.Insets.all(HOST_PAD) }) { mut v =>
+        v.row("start-shell", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(HOST_PAD) }) { mut v =>
             v.col("start-main", ui.Box { w: .Fixed(lay.main_w), h: .Fill, gap: HOST_GAP }) { mut v =>
                 draw_search_bar(s, pal, mut v)
                 v.col("start-body", ui.Box { w: .Fill, h: .Fill, gap: HOST_GAP }) { mut v =>
@@ -471,34 +568,47 @@ priv fn host_draw_start(s: AppState, mut v: ui.View<Msg>) {
                         pal,
                         ctx,
                         s.user_name,
-                        .None,
                         host_status(s),
                         s.save_failed,
                         undo,
                         HOST_PAD,
                         lay.footer_y,
                         lay.main_w,
-                    )
-                })
-            }
-            if lay.phone {
-                v.scope("start-phone", { move m => Msg.Apps(move m) }, { mut v =>
-                    draw_phone_companion(
-                        mut v,
-                        pal,
-                        s.apps_flyout,
-                        status,
-                        lay.phone_x,
-                        HOST_PAD,
-                        core.PHONE_PANEL_W,
-                        s.start_h - 2.0 * HOST_PAD,
+                        s.user_avatar,
                     )
                 })
             }
         }
         // The last child of the stack, so menus and sheets cover everything else.
         v.scope("start-overlays", { move m => Msg.Apps(move m) }, { mut v =>
-            draw_apps_overlays(mut v, pal, s.apps_flyout, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h)
+            if host_phone_menu(s) {
+                let own = s.apps_flyout.clone()
+                own.dismiss()
+                draw_apps_overlays(mut v, pal, own, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h)
+            } else {
+                draw_apps_overlays(mut v, pal, s.apps_flyout, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h)
+            }
+        })
+    }
+}
+
+/// The phone window: the card, and the menu of its More button.
+priv fn host_draw_phone_panel(s: AppState, mut v: ui.View<Msg>) {
+    let pal = palette(s.board.dark, s.accent_rgb)
+    let ctx = host_flyout_context(s)
+    let status = PhoneStatus {
+        known: s.phone_ready,
+        bluetooth: s.controls.bluetooth,
+        battery: s.taskbar_right.phone_battery,
+    }
+    let menu = AppsFlyoutState.new()
+    if host_phone_menu(s) { menu.fly = s.apps_flyout.fly.clone() }
+    v.stack("phone-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scope("phone-card", { move m => Msg.Apps(move m) }, { mut v =>
+            draw_phone_companion(mut v, pal, s.apps_flyout, status, 0.0, 0.0, core.PHONE_PANEL_W, s.start_h)
+        })
+        v.scope("phone-overlays", { move m => Msg.Apps(move m) }, { mut v =>
+            draw_apps_overlays(mut v, pal, menu, ctx, s.apps.view_of(), s.app_images, core.PHONE_PANEL_W, s.start_h)
         })
     }
 }
@@ -536,11 +646,12 @@ priv fn host_draw_home(s: AppState, pal: Palette, lay: HostLayout, mut v: ui.Vie
         }
         v.scroll("tiles-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.scope("tiles", { move m => Msg.Tiles(move m) }, { mut v =>
-                draw_tile_board(mut v, pal, s.board, s.apps.view_of(), s.app_images, s.editor, s.attention, s.now_ns)
+                let clock = TileClock { bar: s.clock, epoch: s.epoch_sec }
+                draw_tile_board_live(mut v, pal, s.board, s.apps.view_of(), s.app_images, s.editor, s.attention, s.live_tiles, clock, s.now_ns)
             })
         }
     }
-    if lay.recent { host_draw_recent(s, pal, mut v) }
+    if lay.recent { draw_recent_section(s, pal, mut v) }
     v.row("apps-head", ui.Box { w: .Fill, h: .Fixed(HOST_HEAD_H), gap: 6.0, align: .Center }) { mut v =>
         v.text("apps-title", "All apps", heading_st)
         v.spacer("apps-head-gap", .Fill, .Fixed(1.0))
@@ -551,31 +662,6 @@ priv fn host_draw_home(s: AppState, pal: Palette, lay: HostLayout, mut v: ui.Vie
     v.scope("apps", { move m => Msg.Apps(move m) }, { mut v =>
         draw_apps_panel(mut v, pal, s.apps_flyout, s.apps.view_of(), s.app_images)
     })
-}
-
-priv fn host_draw_recent(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
-    let label_st = v.style(ui.Style { color: .Some(pal.fg), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let item_st = v.style(ui.Style {
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 6.0),
-    })
-    v.row("recent", ui.Box { w: .Fill, h: .Fixed(HOST_RECENT_H), gap: 6.0, align: .Center }) { mut v =>
-        let shown: u64 = 0u64
-        for r in s.board.recent {
-            if shown >= HOST_RECENT_MAX { break }
-            let .Some(i) = find_app_by_key(s.apps.view_of(), r.key) else { continue }
-            shown += 1u64
-            v.row_at("recent-app", i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: item_st }) { mut v =>
-                if s.app_images.get_view(r.key) is .Some(img) {
-                    v.image("recent-icon", ui.Size { w: 20.0, h: 20.0 }, img.to_owned())
-                }
-                v.text_box("recent-name", s.apps[i].source.name, .Fill, .Hug, label_st)
-            }
-            v.on_click(Msg.LaunchApp(i))
-        }
-    }
 }
 
 priv fn host_draw_results(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
@@ -630,17 +716,17 @@ priv fn host_bar_state(s: AppState, m: core.BarMonitor) -> (TaskbarRightState, T
         st.group_icons = own.groups.clone()
         st.tray_icons = own.tray.clone()
         widgets.media.data.art = own.art
+        host_usage_icons(mut widgets, own.ai)
     }
     (st, widgets)
 }
 
 priv fn host_draw_taskbar(s: AppState, m: core.BarMonitor, mut v: ui.View<Msg>) {
-    let pal = palette(s.board.dark, s.accent_rgb)
-    let bar_st = v.style(ui.Style { bg: .Some(pal.bg) })
     let w = host_bar_rect(s, m).w
     let id = m.id
     let (st, widgets) = host_bar_state(s, m)
-    v.row("taskbar-root", ui.Box { w: .Fill, h: .Fill, style: bar_st }) { mut v =>
+    // No background: only the pills on the bar are visible, and the wallpaper between them.
+    v.row("taskbar-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         // Start, the grouped apps, weather, AI usage, media, tray and clock, in saved order.
         v.scope("bar", { move msg => Msg.BarRight(id, move msg) }, { mut v =>
             draw_taskbar_right(st, widgets, s.apps.view_of(), w, mut v)
@@ -655,6 +741,7 @@ priv fn host_draw_popup(s: AppState, mut v: ui.View<Msg>) {
     st.tray_icons = s.popup_tray.clone()
     let widgets = s.widgets.clone()
     widgets.media.data.art = s.popup_art
+    host_usage_icons(mut widgets, s.popup_ai)
     v.stack("popup-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.key(.Escape, ui.Mods {}, Msg.Right(TaskbarRightMsg.Dismiss))
         v.scope("flyout", { move m => Msg.Right(move m) }, { mut v =>
@@ -670,10 +757,11 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         WinId.Start,
         "WindowSill",
         ui.app.WindowSpec {
-            kind: ui.app.WindowKind.Standard {
-                initial_size: ui.app.Size { w: s.start_w, h: s.start_h },
-                initial_origin: .Some(ui.app.Point { x: at.x, y: at.y }),
-                min: .Some(ui.app.Size { w: core.window_client_width(core.MIN_MEDIUM, false), h: core.MIN_HEIGHT }),
+            // A panel has no title bar. It is as wide as Start alone; the phone card is a window.
+            kind: ui.app.WindowKind.FloatingPanel {
+                size: ui.app.Size { w: s.start_w, h: s.start_h },
+                origin: .Some(ui.app.Point { x: at.x, y: at.y }),
+                focus: ui.PanelFocus.Activating,
                 close: if s.taskbar_enabled { ui.app.ClosePolicy.Hide } else { ui.app.ClosePolicy.Close },
                 visible: s.start_visible,
             },
@@ -681,10 +769,28 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
             capacity: 4096u64,
         },
     )
-    sh.on_change({ info => Msg.StartInfo(info.w, info.h) })
+    sh.on_change({ info => Msg.StartInfo(info.w, info.h, info.focused) })
+    // Still about the Start window: `on_close` belongs to the last declared one.
+    if s.taskbar_enabled { sh.on_close(Msg.StartClosed) }
+    if s.board.show_phone {
+        // It stays declared while Start is hidden, so that it keeps its images.
+        let side = host_phone_rect(s)
+        sh.window_with(
+            WinId.PhonePanel,
+            "WindowSill Phone",
+            ui.app.WindowSpec {
+                kind: ui.app.WindowKind.FloatingPanel {
+                    size: ui.app.Size { w: side.w, h: side.h },
+                    origin: .Some(ui.app.Point { x: side.x, y: side.y }),
+                    focus: ui.PanelFocus.NonActivating,
+                    visible: s.start_visible,
+                },
+                theme,
+                capacity: 1024u64,
+            },
+        )
+    }
     if s.taskbar_enabled {
-        // Still about the Start window: `on_close` belongs to the last declared one.
-        sh.on_close(Msg.StartClosed)
         let bar = host_bar_rect(s, s.primary)
         sh.window_with(
             WinId.Taskbar,
@@ -736,6 +842,9 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         }
     }
     sh.every("poll", std.time.millis(1000i64), Msg.PollTick)
+    if s.native.kind != 0i32 || s.native_want != 0i32 {
+        sh.every("native-watch", std.time.millis(30i64), Msg.NativeTick)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -919,7 +1028,9 @@ priv fn host_finish_loading(mut s: AppState) needs { std.sys.Fs, win32.Ole32 } {
 // ---------------------------------------------------------------------------
 
 priv fn host_refresh_clock(mut s: AppState) needs { std.sys.Clock, win32.Kernel32Time } {
-    let .Some(t) = core.time(core.store_now(), true) else { return }
+    let now = core.store_now()
+    s.epoch_sec = now
+    let .Some(t) = core.time(now, true) else { return }
     s.clock = core.BarClock { hour: t.hour, minute: t.minute, day: t.day, month: t.month, year: t.year }
     s.taskbar_right.clock = s.clock
     s.taskbar_right.right.seconds = t.second
@@ -1018,6 +1129,25 @@ priv fn host_popup_is(s: AppState, kind: core.TaskbarSurface) -> bool {
     }
 }
 
+/// The logo of a usage provider in `ai_pixels`, or "" (`gauges.rs::mark`).
+priv fn host_ai_key(provider: str) -> str {
+    let name = std.text.ascii_lower_str(provider)
+    let known: [str; 6] = ["claude", "codex", "antigravity", "opencode", "devin", "grok"]
+    for key in known {
+        if name.starts_with(key) { return key.clone() }
+    }
+    ""
+}
+
+/// Give the providers their logos. `images` belongs to the window that draws `widgets`.
+priv fn host_usage_icons(mut widgets: TaskbarWidgetProps, images: Map<str, ui.ImageId>) {
+    for i in 0..widgets.usage.data.providers.len() {
+        let key = host_ai_key(widgets.usage.data.providers[i].name)
+        widgets.usage.data.providers[i].icon = images.lookup(key) ?? ui.ImageId.none()
+        widgets.usage.data.providers[i].icon_dark = images.lookup("${key}:dark") ?? ui.ImageId.none()
+    }
+}
+
 /// Rebuild what the bar and its flyouts show. Drawing has no clock, so this runs on each tick.
 priv fn host_refresh_widgets(mut s: AppState) {
     s.weather = .None
@@ -1048,6 +1178,7 @@ priv fn host_refresh_widgets(mut s: AppState) {
         },
         media: MediaProps { data: host_media_data(s), open: host_popup_is(s, core.TaskbarSurface.NowPlaying) },
     }
+    host_usage_icons(mut s.widgets, s.ai_images)
 }
 
 // ---------------------------------------------------------------------------
@@ -1111,7 +1242,13 @@ priv fn host_live_requests(s: AppState) -> Map<core.AdapterBinding, core.TileDem
         }
     }
     if !s.taskbar_enabled { return requests }
-    if s.taskbar_right.prefs.layout.contains(core.TaskbarModule.Weather) { host_request_bar(mut requests, s, "Weather") }
+    if s.taskbar_right.prefs.layout.contains(core.TaskbarModule.Weather) {
+        if host_bar_tile(s, "Weather").is_some() {
+            host_request_bar(mut requests, s, "Weather")
+        } else {
+            core.tile_request(mut requests, core.AdapterBinding.Weather("taskbar"), core.TileDetail.Compact, true, .None)
+        }
+    }
     if s.taskbar_right.prefs.layout.contains(core.TaskbarModule.NowPlaying) {
         core.tile_request(mut requests, core.AdapterBinding.NowPlaying("taskbar"), core.TileDetail.Compact, true, .None)
         host_request_bar(mut requests, s, "Spotify")
@@ -1509,8 +1646,15 @@ priv fn host_apps(mut s: AppState, move msg: AppsFlyoutMsg) needs {
 } {
     // Any other flyout replaces the tile menu whose rows `Cascade` counts.
     if msg is .OpenFlyout(_, _, _) { s.menu = .None }
+    let hovered = msg is .HoverRecent(_, _, _)
     let ctx = host_flyout_context(s)
     let effect = s.apps_flyout.apply(move msg, s.apps.view_of(), ctx)
+    if hovered {
+        // The preview is wider than the phone window. Start draws it, at its right edge, so the
+        // row's place becomes one in Start.
+        let row = s.apps_flyout.recent.clone()
+        if row is .Some(at) { s.apps_flyout.recent = .Some((at.0, s.start_w + HOST_PAD, at.2)) }
+    }
     match move effect {
         .Nothing => {}
         .Launch(i) => host_launch_app(mut s, i)
@@ -1547,8 +1691,11 @@ priv fn host_toggle_start(mut s: AppState) {
         host_hide_start(mut s)
         return
     }
+    s.start_monitor = s.taskbar_right.monitor.id
     s.start_visible = true
     s.raise_start = true
+    // A change of the Windows theme takes the acrylic away. Each opening puts it back.
+    s.chrome_applied = false
 }
 
 priv fn host_toggle_theme(mut s: AppState) {
@@ -1679,13 +1826,13 @@ priv fn host_right_effect(mut s: AppState, move effect: TaskbarRightEffect, mut 
         .Command(c) => { if worker_command(c) is .Some(w) { s.pending_cmds.push(w.clone()) } }
         .OpenNative(which) => {
             // Explorer opens its own flyouts for these shortcuts: Win+A, B, Space and N.
-            let vk = match which {
-                .QuickSettings => 0x41u16
-                .Overflow => 0x42u16
-                .Input => 0x20u16
-                .Notifications => 0x4Eu16
+            // `main` opens the two that it then has to watch.
+            match which {
+                .QuickSettings => s.native_want = HOST_NATIVE_QUICK
+                .Notifications => s.native_want = HOST_NATIVE_NOTICES
+                .Overflow => { let _ = win32.send_win_chord(0x42u16) }
+                .Input => { let _ = win32.send_win_chord(0x20u16) }
             }
-            let _ = win32.send_win_chord(vk)
         }
         .SettingsUri(uri) => host_open_uri(mut s, uri)
         .Widget(m) => host_widget(mut s, m)
@@ -1718,9 +1865,12 @@ priv fn host_right(mut s: AppState, move msg: TaskbarRightMsg, mut cmds: ui.Cmds
 // Update
 // ---------------------------------------------------------------------------
 
-/// Escape steps back once: rename, drag, search, folder, edit mode, then Start itself.
-priv fn host_escape(mut s: AppState) {
-    if s.editor.renaming {
+/// Escape steps back once: phone menu, rename, drag, search, folder, edit mode, then Start itself.
+/// True for that last step.
+priv fn host_escape(mut s: AppState) -> bool {
+    if host_phone_menu(s) {
+        s.apps_flyout.dismiss()
+    } else if s.editor.renaming {
         s.editor.cancel_rename()
     } else if s.editor.drag.is_some() {
         s.editor.drag = .None
@@ -1732,15 +1882,32 @@ priv fn host_escape(mut s: AppState) {
         s.editor.set_editing(false)
     } else {
         host_hide_start(mut s)
+        return true
     }
+    false
 }
 
-/// The user or `main` resized Start.
+/// Start closes when another app or a flyout of the bar takes the focus. The bar and the phone card
+/// never take it, and a dialog of this app keeps Start open.
+priv fn host_start_focus(mut s: AppState, on: bool) needs { win32.User32Win, win32.Kernel32 } {
+    if on == s.start_focused { return }
+    s.start_focused = on
+    if on || !s.taskbar_enabled || !s.start_visible { return }
+    if s.taskbar_right.popup.is_none() {
+        let pid: u32 = 0u32
+        let fg = win32.User32Win.get_foreground_window()
+        if fg != 0u64 { let _ = win32.User32Win.get_window_thread_process_id(fg, mut pid) }
+        if pid == win32.Kernel32.get_current_process_id() { return }
+    }
+    host_hide_start(mut s)
+}
+
+/// Start has a new size.
 priv fn host_start_resized(mut s: AppState, w: f32, h: f32) {
     if w < 1.0 || h < 1.0 || (w == s.start_w && h == s.start_h) { return }
-    let (saved_w, saved_h) = s.prefs.window_size()
-    let cols = core.nearest_medium(w, s.board.show_phone)
-    if cols != core.nearest_medium(saved_w, s.board.show_phone) || std.f32.round(h) != std.f32.round(saved_h) {
+    let (_, saved_h) = s.prefs.window_size()
+    let cols = core.nearest_medium(w, false)
+    if cols != host_start_cols(s) || std.f32.round(h) != std.f32.round(saved_h) {
         s.prefs.window_cols = .Some(cols)
         s.prefs.window_height = .Some(h)
         s.dirty_prefs = true
@@ -1766,7 +1933,8 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
 } {
     s.now_ns = std.sys.Clock.now()
     match move msg {
-        .Noop => {}
+        // `main` does the work of a native tick after this turn.
+        .Noop | .NativeTick => {}
         .PollTick => {
             s.ticked = true
             s.battery = win32.read_battery()
@@ -1784,9 +1952,9 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .QueryChanged(q) => host_set_query(mut s, q)
         .ClearQuery => host_set_query(mut s, "")
         .TogglePhone => {
+            if host_phone_menu(s) { s.apps_flyout.dismiss() }
             s.board.show_phone = !s.board.show_phone
             s.dirty_prefs = true
-            s.resize_start = true
             // The bar shows the phone too, so there it keeps the source running.
             s.pending_cmds.push(WorkerCmd.WatchPhone(s.board.show_phone || s.taskbar_enabled))
         }
@@ -1839,12 +2007,16 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
                 cmds.send(move pick)
             }
         }
-        .Escape => host_escape(mut s)
+        // Without a bar, Start is the app and has no close button.
+        .Escape => { if host_escape(mut s) && !s.taskbar_enabled { cmds.quit() } }
         .ToggleEditing => {
             let on = !s.editor.editing
             s.editor.set_editing(on)
         }
-        .StartInfo(w, h) => host_start_resized(mut s, w, h)
+        .StartInfo(w, h, focused) => {
+            host_start_resized(mut s, w, h)
+            host_start_focus(mut s, focused)
+        }
         .StartClosed => host_hide_start(mut s)
         .PopupFocus(on) => {
             // A panel may report itself before it gets the focus, so only a loss closes it.
@@ -2189,10 +2361,30 @@ priv fn host_fill_tray(
         if images.contains(key) { continue }
         let .Some(icon) = pixels.lookup(key) else { continue }
         let .Some(img) = host_upload(mut runner, id, icon) else { continue }
-        images.insert(key, img)
+        images.insert(key.clone(), img)
         changed = true
     }
     if changed { runner.invalidate(id) }
+}
+
+/// Upload the provider logos a window lacks. True when there were any.
+priv fn host_fill_ai(
+    mut runner: ui.app.Runner<WinId, Msg>,
+    id: WinId,
+    mut images: Map<str, ui.ImageId>,
+    pixels: Map<str, core.Icon>,
+) -> bool needs { ui.WindowHost } {
+    if images.len() >= pixels.len() { return false }
+    let changed = false
+    for key in pixels.keys() {
+        if images.contains(key) { continue }
+        let .Some(icon) = pixels.lookup(key) else { continue }
+        let .Some(img) = host_upload(mut runner, id, icon) else { continue }
+        images.insert(key.clone(), img)
+        changed = true
+    }
+    if changed { runner.invalidate(id) }
+    changed
 }
 
 /// Give a window the current cover. True when it changed.
@@ -2225,9 +2417,9 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
             more = true
         }
         host_fill_tray(mut runner, WinId.Taskbar, mut s.taskbar_right.tray_icons, s.tray_pixels)
-        if host_fill_art(mut runner, WinId.Taskbar, mut s.media_art, mut s.media_art_key, s.media_key, s.media_icon) {
-            host_refresh_widgets(mut s)
-        }
+        let logos = host_fill_ai(mut runner, WinId.Taskbar, mut s.ai_images, s.ai_pixels)
+        let art = host_fill_art(mut runner, WinId.Taskbar, mut s.media_art, mut s.media_art_key, s.media_key, s.media_icon)
+        if logos || art { host_refresh_widgets(mut s) }
     }
 
     let popup = runner.window_handle(WinId.TaskbarPopup)
@@ -2235,6 +2427,7 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
         s.popup_hwnd = popup
         s.popup_images = Map.new()
         s.popup_tray = Map.new()
+        s.popup_ai = Map.new()
         s.popup_art = ui.ImageId.none()
         s.popup_art_key = 0u64
     }
@@ -2244,6 +2437,7 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
             more = true
         }
         host_fill_tray(mut runner, WinId.TaskbarPopup, mut s.popup_tray, s.tray_pixels)
+        let _ = host_fill_ai(mut runner, WinId.TaskbarPopup, mut s.popup_ai, s.ai_pixels)
         let _ = host_fill_art(mut runner, WinId.TaskbarPopup, mut s.popup_art, mut s.popup_art_key, s.media_key, s.media_icon)
     }
 
@@ -2257,6 +2451,7 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
         let groups = s.bar_groups.lookup(m.id) ?? []
         if host_fill_groups(mut runner, id, mut own.groups, groups.view_of(), s.apps.view_of()) { more = true }
         host_fill_tray(mut runner, id, mut own.tray, s.tray_pixels)
+        let _ = host_fill_ai(mut runner, id, mut own.ai, s.ai_pixels)
         let _ = host_fill_art(mut runner, id, mut own.art, mut own.art_key, s.media_key, s.media_icon)
         bars.insert(m.id, own)
     }
@@ -2284,11 +2479,116 @@ priv fn host_load_tile_image(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppSt
     true
 }
 
+/// `icon` in one color, with its own transparency.
+priv fn host_tinted(icon: core.Icon, level: u8) -> core.Icon {
+    let out = icon.clone()
+    for i in 0..out.rgba.len() {
+        if i % 4u64 != 3u64 { out.rgba[i] = level }
+    }
+    out
+}
+
+/// Read the provider logos. They are installed in `assets\\ai` beside the program; the other
+/// places are for a build that runs from the repository.
+priv fn host_load_logos(mut s: AppState) needs { std.sys.Fs, win32.Kernel32Geo } {
+    let dirs: Vec<str> = []
+    if win32.exe_dir() is .Some(base) {
+        dirs.push("$base\\assets\\ai")
+        dirs.push("$base\\..\\assets\\ai")
+        dirs.push("$base\\app\\assets\\ai")
+    }
+    dirs.push("blood\\app\\assets\\ai")
+    dirs.push("assets\\ai")
+    let names: [str; 7] = ["claude", "codex", "antigravity", "opencode_light", "opencode_dark", "devin", "grok"]
+    for name in names {
+        for dir in dirs {
+            let raw = std.sys.Fs.read_regular_bounded("$dir\\$name.png", HOST_ICON_BYTES) catch { _ => continue }
+            let .Some(icon) = core.photo_decode_bytes(raw.view_of(), HOST_ICON_SIDE) else { continue }
+            if name == "opencode_light" {
+                s.ai_pixels.insert("opencode", icon)
+            } else if name == "opencode_dark" {
+                s.ai_pixels.insert("opencode:dark", icon)
+            } else if name == "codex" || name == "devin" || name == "grok" {
+                // One-color marks take the color of the text (`gauges.rs::raster`).
+                s.ai_pixels.insert(name.clone(), host_tinted(icon, 0x1Au8))
+                s.ai_pixels.insert("$name:dark", host_tinted(icon, 0xF5u8))
+            } else {
+                s.ai_pixels.insert(name.clone(), icon)
+            }
+            break
+        }
+    }
+}
+
+/// The number at the end of a file name such as "{…}-Image192.jpg", or 0.
+priv fn host_picture_side(name: str) -> u64 {
+    let end = std.text.rfind(name, ".") catch { NotFound => return 0u64 }
+    let side: u64 = 0u64
+    let unit: u64 = 1u64
+    let i = end
+    while i > 0u64 && unit <= 10000u64 {
+        i -= 1u64
+        let c = name.byte(i)
+        if c < 48u8 || c > 57u8 { break }
+        side += (c - 48u8).to_u64() * unit
+        unit *= 10u64
+    }
+    side
+}
+
+/// The newest account picture in `dir`. Windows writes one picture in many sizes at once, so of
+/// those the one closest to 192 pixels is taken.
+priv fn host_picture_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<str> = .None
+    let newest = 0i64
+    let off: u64 = 0u64
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => [] }
+    for e in entries {
+        let low = std.text.ascii_lower_str(e.name)
+        if !low.ends_with(".png") && !low.ends_with(".jpg") && !low.ends_with(".jpeg") && !low.ends_with(".bmp") { continue }
+        let path = "$dir\\${e.name}"
+        let st = std.sys.Fs.stat(path) catch { _ => continue }
+        if !(st.kind is .File) { continue }
+        let side = host_picture_side(e.name)
+        let away = if side > 192u64 { side - 192u64 } else { 192u64 - side }
+        let same = st.modified.ns - newest
+        // Ten seconds apart is another picture.
+        let better = best.is_none() || same > 10000000000i64 || (same > -10000000000i64 && away < off)
+        if !better { continue }
+        best = .Some(path)
+        newest = st.modified.ns
+        off = away
+    }
+    best
+}
+
+/// Give Start the user's account picture. Without one the footer shows initials
+/// (`native/windows.cpp::fm_user_info`).
+priv fn host_load_avatar(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs {
+    std.sys.Fs, std.sys.Env, ui.WindowHost, win32.PowrProf, win32.Kernel32Sys, win32.Kernel32Mem
+} {
+    let dirs: Vec<str> = []
+    let sid = win32.user_sid()
+    if !sid.is_empty() {
+        if std.sys.Env.var("PUBLIC") is .Some(base) { dirs.push("$base\\AccountPictures\\$sid") }
+    }
+    if std.sys.Env.var("APPDATA") is .Some(base) { dirs.push("$base\\Microsoft\\Windows\\AccountPictures") }
+    for dir in dirs {
+        let .Some(path) = host_picture_in(dir) else { continue }
+        let raw = std.sys.Fs.read_regular_bounded(path, HOST_ICON_BYTES) catch { _ => continue }
+        let .Some(icon) = core.photo_decode_bytes(raw.view_of(), HOST_ICON_SIDE) else { continue }
+        let .Some(img) = host_upload(mut runner, WinId.Start, icon) else { continue }
+        s.user_avatar = img
+        runner.invalidate(WinId.Start)
+        return
+    }
+}
+
 priv fn host_phone_icon(mut runner: ui.app.Runner<WinId, Msg>, icon: core.PhoneIcon, mut used: Vec<ui.ImageId>) -> Option<PhoneIcon> needs { ui.WindowHost } {
-    let .Some(image) = host_upload(mut runner, WinId.Start, icon.pixels) else { return .None }
+    let .Some(image) = host_upload(mut runner, WinId.PhonePanel, icon.pixels) else { return .None }
     used.push(image)
     let dark: Option<ui.ImageId> = .None
-    if icon.dark_icon is .Some(d) { dark = host_upload(mut runner, WinId.Start, d) }
+    if icon.dark_icon is .Some(d) { dark = host_upload(mut runner, WinId.PhonePanel, d) }
     if dark is .Some(img) { used.push(img) }
     .Some(PhoneIcon { image: image, dark_image: dark, mono: icon.is_mono, needs_backing: icon.needs_backing })
 }
@@ -2297,8 +2597,9 @@ priv fn host_phone_icon(mut runner: ui.app.Runner<WinId, Msg>, icon: core.PhoneI
 priv fn host_build_phone(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs { ui.WindowHost } {
     s.apps_flyout.recent = .None
     s.apps_flyout.phone_card = .None
-    for img in s.phone_images { host_free_image(mut runner, WinId.Start, img) }
+    for img in s.phone_images { host_free_image(mut runner, WinId.PhonePanel, img) }
     s.phone_images = []
+    runner.invalidate(WinId.PhonePanel)
     if !s.phone_ready { return }
     let c = s.phone_card.clone()
     let used: Vec<ui.ImageId> = []
@@ -2381,14 +2682,147 @@ priv fn host_place_bars(runner: ui.app.Runner<WinId, Msg>, s: AppState) needs { 
     }
 }
 
-/// Start opens on the monitor whose Start button was pressed.
-priv fn host_start_follow(s: AppState, hwnd: u64) needs { win32.User32Win } {
-    if !s.taskbar_enabled || hwnd == 0u64 || s.taskbar_right.monitors.len() < 2u64 { return }
-    let m = s.taskbar_right.monitor
-    if win32.User32Win.monitor_from_window(hwnd, win32.MONITOR_DEFAULTTONEAREST) == m.id { return }
-    let at = m.start_bounds(host_strip(s, m), s.start_w, s.start_h)
+/// Put Start and the phone card on the monitor whose Start button was pressed, in pixels for the
+/// same reason as `host_place_bars`.
+priv fn host_place_start(runner: ui.app.Runner<WinId, Msg>, s: AppState) needs { win32.User32Win } {
+    if !s.taskbar_enabled || !s.start_visible || s.taskbar_right.monitors.len() < 2u64 { return }
+    let m = host_start_monitor(s)
+    let at = m.start_bounds(host_strip(s, m), host_start_span(s), s.start_h)
+    host_move_card(runner.window_handle(WinId.Start), at.x, at.y)
+    host_move_card(runner.window_handle(WinId.PhonePanel), at.x + m.px(s.start_w + core.PHONE_GAP), at.y)
+}
+
+priv fn host_move_card(hwnd: u64, x: i32, y: i32) needs { win32.User32Win } {
+    if hwnd == 0u64 { return }
+    let have = win32.Rect {}
+    if win32.User32Win.get_window_rect(hwnd, mut have) == 0i32 || (have.left == x && have.top == y) { return }
     let flags = win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE
-    let _ = win32.User32Win.set_window_pos(hwnd, 0u64, at.x, at.y, 0i32, 0i32, flags)
+    let _ = win32.User32Win.set_window_pos(hwnd, 0u64, x, y, 0i32, 0i32, flags)
+}
+
+// ---------------------------------------------------------------------------
+// Windows' own flyouts (port of `src/taskbar/native_flyout.rs`)
+// ---------------------------------------------------------------------------
+
+/// Light the bar's button of an open flyout.
+priv fn host_native_light(mut s: AppState, kind: i32) {
+    s.taskbar_right.right.native_quick_open = kind == HOST_NATIVE_QUICK
+    s.taskbar_right.right.native_notifications_open = kind == HOST_NATIVE_NOTICES
+}
+
+/// Forget the flyout and give Windows its notifications back in one piece.
+priv fn host_native_end(mut s: AppState) needs { win32.User32Win, win32.SystemControlsApi } {
+    win32.restore_native_notifications(mut s.native.clip)
+    s.native = NativeWatch {}
+    host_native_light(mut s, 0i32)
+}
+
+/// Close the flyout. `host_native_poll` waits until it is gone before it undoes the clip.
+priv fn host_native_close(mut s: AppState) needs { win32.User32Win, win32.ShellReplaceApi } {
+    s.native.closing_ns = s.now_ns
+    s.native.retried = false
+    host_native_light(mut s, 0i32)
+    win32.dismiss_native_flyout(s.native.kind, s.native.hwnd, false)
+}
+
+/// The bar's button of a flyout was pressed: open it, or close it when it is open.
+priv fn host_native_toggle(mut s: AppState, kind: i32) needs {
+    win32.User32Win, win32.DwmEx, win32.Kernel32, win32.Kernel32Sys, win32.SystemControlsApi,
+    win32.SystemControlsCom, win32.Ole32, win32.ComCall, win32.ShellReplaceApi, std.Unsafe
+} {
+    let rect = win32.Rect {}
+    if s.native.kind == kind {
+        if s.native.closing_ns != 0u64 { return }
+        if s.native.hwnd == 0u64 {
+            s.native.cancelled = !s.native.cancelled
+        } else if win32.native_flyout_state(kind, s.native.hwnd, mut rect, false, true) != 0u64 {
+            host_native_close(mut s)
+        } else {
+            // This very click closed it before the poll could tell.
+            host_native_end(mut s)
+        }
+        return
+    }
+    if s.native.kind != 0i32 { host_native_end(mut s) }
+    // Windows closes a flyout when the button goes down, and this runs when it comes up.
+    let gone = s.native_gone
+    s.native_gone = 0i32
+    if gone == kind && s.now_ns < s.native_gone_ns + HOST_NATIVE_REOPEN_NS { return }
+    // One opened with the keyboard is not watched yet.
+    let open = win32.native_flyout_state(kind, 0u64, mut rect, false, true)
+    s.native = NativeWatch { kind: kind, hwnd: open, since_ns: s.now_ns, monitor: s.taskbar_right.monitor }
+    if open != 0u64 {
+        host_native_close(mut s)
+    } else if !win32.send_win_chord(win32.native_flyout_key(kind)) {
+        host_native_end(mut s)
+    }
+}
+
+/// Look at the watched flyout: cut the calendar off new notifications, and tidy up after one that
+/// has closed or never came.
+priv fn host_native_poll(mut s: AppState) needs {
+    win32.User32Win, win32.DwmEx, win32.Kernel32, win32.Kernel32Sys, win32.SystemControlsApi,
+    win32.SystemControlsCom, win32.Ole32, win32.ComCall, win32.ShellReplaceApi, std.Unsafe
+} {
+    let now = s.now_ns
+    let kind = s.native.kind
+    if kind == 0i32 || now < s.native.next_ns { return }
+    s.native.next_ns = now + HOST_NATIVE_POLL_NS
+    let m = s.native.monitor
+    let bar = host_strip(s, m)
+    let opening = s.native.hwnd == 0u64
+    let closing = s.native.closing_ns
+    let point = win32.Point {}
+    let _ = win32.User32Win.get_cursor_pos(mut point)
+    let on_bar = bar.contains(point.x, point.y)
+
+    let rect = win32.Rect {}
+    let hwnd = win32.native_flyout_state(kind, s.native.hwnd, mut rect, opening && !s.native.cancelled, true)
+    if hwnd == 0u64 {
+        if opening && now < s.native.since_ns + HOST_NATIVE_TIMEOUT_NS { return }
+        if !opening && closing == 0u64 && on_bar {
+            s.native_gone = kind
+            s.native_gone_ns = now
+        }
+        host_native_end(mut s)
+        return
+    }
+    if kind == HOST_NATIVE_NOTICES && closing == 0u64 {
+        // Fails until the flyout has laid itself out. The next look tries again.
+        let seen = rect
+        if win32.clip_native_notifications(
+            mut s.native.clip,
+            hwnd,
+            m.bounds.right,
+            bar.y,
+            m.work.y,
+            m.dpi.to_i32(),
+            mut seen,
+            true,
+        ) { rect = seen }
+    }
+    if closing != 0u64 {
+        if now >= closing + HOST_NATIVE_TIMEOUT_NS {
+            host_native_end(mut s)
+        } else if !s.native.retried && now >= closing + HOST_NATIVE_SETTLE_NS {
+            s.native.retried = true
+            win32.dismiss_native_flyout(kind, hwnd, true)
+        }
+        return
+    }
+    let held = win32.flyout_buttons()
+    let pressed = held & (~s.native.buttons)
+    s.native.buttons = held
+    if opening {
+        s.native.hwnd = hwnd
+        s.native.since_ns = now
+        if s.native.cancelled { host_native_close(mut s) } else { host_native_light(mut s, kind) }
+        return
+    }
+    // The bar takes no focus, so a click there or on the cut-off part does not close the flyout.
+    // Left clicks on the bar have their own meaning.
+    let outside = !host_bar_box(rect).contains(point.x, point.y) && (!on_bar || (pressed & 2i32) != 0i32)
+    if pressed != 0i32 && outside && now >= s.native.since_ns + HOST_NATIVE_SETTLE_NS { host_native_close(mut s) }
 }
 
 // ---------------------------------------------------------------------------
@@ -2443,17 +2877,6 @@ priv fn host_run_task(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState, ta
             }
         }
         .SignIn(id) => host_sign_in(mut s, id)
-    }
-}
-
-/// Fit Start to its columns after the phone panel was shown or hidden.
-priv fn host_fit_start(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs { ui.WindowHost } {
-    s.resize_start = false
-    let cols = core.nearest_medium(s.start_w, !s.board.show_phone)
-    let w = core.window_client_width(cols, s.board.show_phone)
-    let h = s.start_h
-    let _ = runner.with_window(WinId.Start) { mut win =>
-        win.set_logical_size(std.f32.round(w).to_u32(), std.f32.round(h).to_u32())
     }
 }
 
@@ -2668,8 +3091,8 @@ pub fn main() -> u8 {
             state.taskbar_right.can_replace_shell = !start_only && !no_replace
             state.shell_wanted = known && state.taskbar_right.can_replace_shell && state.taskbar_right.prefs.replace_shell
 
-            let (start_w, start_h) = state.prefs.window_size()
-            state.start_w = start_w
+            let (_, start_h) = state.prefs.window_size()
+            state.start_w = core.window_client_width(host_start_cols(state), false)
             state.start_h = start_h
             let screens = win32.enumerate_monitors()
             host_set_monitors(mut state, screens.view_of())
@@ -2678,6 +3101,10 @@ pub fn main() -> u8 {
             host_refresh_widgets(mut state)
 
             let runner = ui.app.Runner.open<WinId, Msg>()
+            // Symbols are drawn with the icon font of Windows 11.
+            let fonts = ui.app.FontSet.new()
+            fonts.add(ICON_FONT_FACE, "Segoe Fluent Icons")
+            runner.set_fonts(move fonts)
             if state.taskbar_enabled { runner.set_quit_policy(ui.app.QuitPolicy.Explicit) }
 
             // The workers wake this loop through the Start window, so it opens first.
@@ -2689,6 +3116,9 @@ pub fn main() -> u8 {
                 runner.close()
                 return 0u8
             }
+
+            host_load_avatar(mut runner, mut state)
+            host_load_logos(mut state)
 
             let hwnd = runner.window_handle(WinId.Start)
             let setup = worker_setup(hwnd, state.apps.view_of(), state.prefs.keys(), state.prefs.path)
@@ -2722,7 +3152,8 @@ pub fn main() -> u8 {
                 let shell = win32.ShellReplaceState { interactive: true }
                 let armed = false
                 let autohides = false
-                // Bars that already have their DWM frame. A bar on a new monitor gets it later.
+                // Cards that already have their acrylic and round corners. The flyout and the phone
+                // card open later, each time as a new window.
                 let framed: Vec<u64> = []
                 while alive {
                     state.now_ns = std.sys.Clock.now()
@@ -2730,17 +3161,20 @@ pub fn main() -> u8 {
                     let bar_hwnd = runner.window_handle(WinId.Taskbar)
 
                     if !state.chrome_applied {
-                        win32.apply_window_chrome(start_hwnd, state.board.dark, 2u32, true)
                         framed = []
                         state.chrome_applied = true
                     }
-                    let bars: Vec<u64> = [bar_hwnd]
-                    for m in state.secondary_monitors { bars.push(runner.window_handle(WinId.SecondaryTaskbar(m.id))) }
-                    framed.retain { h => bars.contains(h) }
-                    for bar in bars {
-                        if bar == 0u64 || framed.contains(bar) { continue }
-                        win32.apply_window_chrome(bar, state.board.dark, 1u32, true)
-                        framed.push(bar)
+                    // Never the bars: without a backdrop, their empty parts stay fully transparent.
+                    let cards: Vec<u64> = [
+                        start_hwnd,
+                        runner.window_handle(WinId.PhonePanel),
+                        runner.window_handle(WinId.TaskbarPopup),
+                    ]
+                    framed.retain { h => cards.contains(h) }
+                    for card in cards {
+                        if card == 0u64 || framed.contains(card) { continue }
+                        win32.apply_window_chrome(card, state.board.dark, 2u32, true)
+                        framed.push(card)
                     }
 
                     // Worker results.
@@ -2752,6 +3186,13 @@ pub fn main() -> u8 {
                         runner.invalidate_all()
                     }
                     if host_flush_icons(mut runner, mut state) { runner.wake_now() }
+                    let phone_hwnd = runner.window_handle(WinId.PhonePanel)
+                    if phone_hwnd != state.phone_hwnd {
+                        // A window that was closed took its images along.
+                        state.phone_hwnd = phone_hwnd
+                        state.phone_images = []
+                        state.phone_dirty = true
+                    }
                     if state.phone_dirty {
                         state.phone_dirty = false
                         host_build_phone(mut runner, mut state)
@@ -2808,22 +3249,36 @@ pub fn main() -> u8 {
                         let found = win32.enumerate_monitors()
                         host_set_monitors(mut state, found.view_of())
                     }
-                    if state.resize_start { host_fit_start(mut runner, mut state) }
                     if state.place_dirty { host_place_windows(mut runner, mut state) }
                     host_place_bars(runner, state)
 
                     alive = runner.next(mut state, declare_shell, draw_window, update)
+                    host_place_start(runner, state)
                     if state.raise_start {
                         state.raise_start = false
-                        let raised = runner.window_handle(WinId.Start)
-                        host_start_follow(state, raised)
-                        let _ = win32.User32Win.set_foreground_window(raised)
+                        let _ = win32.User32Win.set_foreground_window(runner.window_handle(WinId.Start))
                     }
+
+                    // Windows' own flyouts.
+                    if state.native_want != 0i32 || state.native.kind != 0i32 {
+                        let lit = state.native.kind
+                        state.now_ns = std.sys.Clock.now()
+                        let want = state.native_want
+                        state.native_want = 0i32
+                        if want != 0i32 { host_native_toggle(mut state, want) }
+                        host_native_poll(mut state)
+                        if lit != state.native.kind || state.native.since_ns == state.now_ns { runner.invalidate_all() }
+                    }
+
+                    // Without a bar the app ends with Start, also when the phone card is still open.
+                    if !state.taskbar_enabled && runner.window_handle(WinId.Start) == 0u64 { alive = false }
                 }
 
                 // Explorer comes back before anything that could fail or wait. The guard process
                 // does the same when this one crashes.
                 if armed { host_release_shell(mut shell, autohides) }
+                // Never leave the notifications of Windows clipped.
+                host_native_end(mut state)
                 host_flush_prefs(mut state)
                 let stop_event = workers.stop_event
                 Workers.stop(move workers)

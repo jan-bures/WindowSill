@@ -70,6 +70,10 @@ priv const TB_TOKEN_ADJUST_AND_QUERY: u32 = 0x00000028u32
 priv const TB_SE_PRIVILEGE_ENABLED: u32 = 0x00000002u32
 priv const TB_EXPLORER_AUMID: str = "Microsoft.Windows.Explorer"
 pub const WM_CLOSE: u32 = 0x0010u32
+priv const TB_GW_OWNER: u32 = 4u32
+priv const TB_GA_ROOT: u32 = 2u32
+priv const TB_GA_ROOTOWNER: u32 = 3u32
+priv const TB_TOKEN_QUERY: u32 = 0x00000008u32
 
 @repr(C) @derive(Copy)
 pub struct AppBarData {
@@ -205,6 +209,17 @@ pub shareable extern service User32Win {
     fn get_dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
     fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
     fn get_cursor_pos(mut pt: Point) -> i32 = "GetCursorPos"
+    // Activation. `get_current_thread_id` is a kernel32 export; it lives here so that
+    // `focus_or_toggle_window` keeps its `needs` and its callers do not change.
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn is_hung_app_window(hwnd: u64) -> i32 = "IsHungAppWindow"
+    fn get_ancestor(hwnd: u64, flags: u32) -> u64 = "GetAncestor"
+    fn get_last_active_popup(hwnd: u64) -> u64 = "GetLastActivePopup"
+    fn show_window_async(hwnd: u64, cmd: i32) -> i32 = "ShowWindowAsync"
+    fn bring_window_to_top(hwnd: u64) -> i32 = "BringWindowToTop"
+    fn attach_thread_input(from: u32, to: u32, attach: i32) -> i32 = "AttachThreadInput"
+    fn switch_to_this_window(hwnd: u64, alt_tab: i32) = "SwitchToThisWindow"
+    fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
 }
 
 pub shareable extern service Shell32Bar {
@@ -260,6 +275,9 @@ pub shareable extern service PowrProf {
     ) -> i32 = "AdjustTokenPrivileges"
     fn power_last_error() -> u32 = "GetLastError"
     fn power_close_handle(h: u64) -> i32 = "CloseHandle"
+    // For `user_sid`, which reads the same process token.
+    fn power_token_information(token: u64, kind: i32, @ptr mut out: [u64], bytes: u32, mut needed: u32) -> i32 = "GetTokenInformation"
+    fn power_sid_to_string(sid: u64, mut text: u64) -> i32 = "ConvertSidToStringSidW"
 }
 
 pub shareable extern service DwmEx {
@@ -447,6 +465,28 @@ pub fn suspend_sleep() -> bool needs { PowrProf } {
     ok
 }
 
+/// The signed-in user's security ID, such as "S-1-5-21-…", or "". Windows names the folder of
+/// that user's account pictures after it.
+pub fn user_sid() -> str needs { PowrProf, Kernel32Sys, Kernel32Mem } {
+    let token: u64 = 0u64
+    if PowrProf.power_open_token(PowrProf.power_current_process(), TB_TOKEN_QUERY, mut token) == 0i32 { return "" }
+    defer { let _ = PowrProf.power_close_handle(token) }
+    // TOKEN_USER starts with the address of the SID, which lies in the same buffer.
+    let buf = Vec.filled(128u64, 0u64)
+    let needed: u32 = 0u32
+    // TokenUser == 1
+    if PowrProf.power_token_information(token, 1i32, mut buf, 1024u32, mut needed) == 0i32 { return "" }
+    let text: u64 = 0u64
+    if PowrProf.power_sid_to_string(buf[0], mut text) == 0i32 || text == 0u64 { return "" }
+    defer { let _ = Kernel32Mem.local_free(text) }
+    // 255 units at most, so the buffer always ends in a NUL.
+    let units = std.num.min(Kernel32Sys.wide_len(text), 255i32)
+    if units <= 0i32 { return "" }
+    let out = Vec.filled(256u64, 0u16)
+    Kernel32Sys.read_u16s(mut out, text, units.to_u64() * 2u64)
+    from_utf16(out)
+}
+
 /// Compute aspect-preserving DWM thumbnail fit rectangle (`native/dwm_preview.cpp::tb_dwm_fit_rect`).
 pub fn dwm_fit_rect(sw: i32, sh: i32, slot: Rect) -> Option<Rect> {
     let w = (slot.right - slot.left).to_i64()
@@ -591,17 +631,58 @@ priv fn tb_is_folder_window(cls: str, exe_path: str) -> bool {
     cls == "CabinetWClass" && ends_with_ci(exe_path, "\\explorer.exe")
 }
 
+/// True when `hwnd`, or a dialog it owns, is in the foreground (`native/taskbar.cpp::is_window_active`).
+priv fn tb_window_active(hwnd: u64) -> bool needs { User32Win } {
+    let fg = User32Win.get_foreground_window()
+    if fg == 0u64 || hwnd == 0u64 { return false }
+    fg == hwnd
+        || User32Win.get_ancestor(fg, TB_GA_ROOT) == hwnd
+        || User32Win.get_ancestor(fg, TB_GA_ROOTOWNER) == hwnd
+        || User32Win.get_window(fg, TB_GW_OWNER) == hwnd
+}
+
+/// Bring `target` to the foreground. The bar never activates, so Windows may refuse the plain
+/// request. Then the input queues are joined for one more try, and `SwitchToThisWindow` is last.
+priv fn tb_force_foreground(target: u64) needs { User32Win } {
+    if User32Win.set_foreground_window(target) != 0i32 { return }
+    let fg = User32Win.get_foreground_window()
+    let unused: u32 = 0u32
+    let me = User32Win.get_current_thread_id()
+    let fg_thread = if fg != 0u64 { User32Win.get_window_thread_process_id(fg, mut unused) } else { 0u32 }
+    let to_thread = User32Win.get_window_thread_process_id(target, mut unused)
+    // Joining the queue of a hung window would hang the bar too.
+    let safe = User32Win.is_hung_app_window(target) == 0i32 && (fg == 0u64 || User32Win.is_hung_app_window(fg) == 0i32)
+    if safe {
+        let joined_fg = fg_thread != 0u32 && fg_thread != me && User32Win.attach_thread_input(me, fg_thread, 1i32) != 0i32
+        let joined_to = to_thread != 0u32
+            && to_thread != me
+            && to_thread != fg_thread
+            && User32Win.attach_thread_input(me, to_thread, 1i32) != 0i32
+        let _ = User32Win.bring_window_to_top(target)
+        let _ = User32Win.set_foreground_window(target)
+        if joined_to { let _ = User32Win.attach_thread_input(me, to_thread, 0i32) }
+        if joined_fg { let _ = User32Win.attach_thread_input(me, fg_thread, 0i32) }
+    }
+    if User32Win.get_foreground_window() != target { User32Win.switch_to_this_window(target, 1i32) }
+}
+
 /// Activate or restore a top-level desktop window, or minimize it if already foreground.
 pub fn focus_or_toggle_window(hwnd: u64, allow_minimize: bool) needs { User32Win } {
-    if hwnd == 0u64 { return }
+    if hwnd == 0u64 || User32Win.is_window(hwnd) == 0i32 { return }
     if User32Win.is_iconic(hwnd) != 0i32 {
-        let _ = User32Win.show_window(hwnd, SW_RESTORE)
-        let _ = User32Win.set_foreground_window(hwnd)
-    } else if allow_minimize && User32Win.get_foreground_window() == hwnd {
-        let _ = User32Win.show_window(hwnd, SW_MINIMIZE)
-    } else {
-        let _ = User32Win.set_foreground_window(hwnd)
+        // Asynchronous, so that a busy app cannot block the bar.
+        let _ = User32Win.show_window_async(hwnd, SW_RESTORE)
+        tb_force_foreground(hwnd)
+        return
     }
+    if allow_minimize && tb_window_active(hwnd) {
+        let _ = User32Win.show_window_async(hwnd, SW_MINIMIZE)
+        return
+    }
+    // A window blocked by its own dialog hands the activation to that dialog.
+    let popup = User32Win.get_last_active_popup(hwnd)
+    let blocked = popup != 0u64 && popup != hwnd && User32Win.is_window_visible(popup) != 0i32
+    tb_force_foreground(if blocked { popup } else { hwnd })
 }
 
 /// Request a window to close cleanly via `WM_CLOSE`.
@@ -657,6 +738,22 @@ test "taskbar monitor, window enumeration, dwm fit, and jumplist hash" {
             assert mon.is_some()
             let _bat = read_battery()
             let _wins = enumerate_taskbar_windows()
+        }
+    }
+}
+
+test "focusing a missing window is harmless" {
+    provide { std.Unsafe } {
+        provide { User32Win, PowrProf, Kernel32Sys, Kernel32Mem } {
+            assert !tb_window_active(0u64)
+            let before = User32Win.get_foreground_window()
+            focus_or_toggle_window(0u64, true)
+            focus_or_toggle_window(0u64, false)
+            // No window has this handle.
+            assert User32Win.is_window(0x7FFFFFF1u64) == 0i32
+            focus_or_toggle_window(0x7FFFFFF1u64, true)
+            assert before == 0u64 || !tb_window_active(0x7FFFFFF1u64)
+            assert user_sid().starts_with("S-1-")
         }
     }
 }

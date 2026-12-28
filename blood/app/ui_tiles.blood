@@ -1,12 +1,10 @@
 namespace windowsill
 
 // Pinned tile board: 1:1 port of `src/ui/tiles.rs` using Blood `ui.View<TilesMsg>`.
-// Covers the 4 tile sizes, 4 `TileStyle` modes, rich live tile faces, folder preview
-// grids and inline expanded trays, unread badges (`core.Mark`), group headers with
-// inline rename, and drag insertion highlights.
+// Every tile is drawn at its own grid coordinates (`EditorState.sections`), so the board looks
+// the same as in Rust: no gaps beside a Large tile, and an open folder's tray between its rows.
 
 pub const TILE_RADIUS: f32 = 7.0
-// Fixed block heights, so `board_height` knows the board's size without measuring it.
 pub const BOARD_PAD: f32 = 14.0
 pub const BOARD_EMPTY_H: f32 = 120.0
 pub const BOARD_INSERT_H: f32 = 3.0
@@ -247,10 +245,6 @@ priv fn group_renaming(editor: EditorState, g: core.TileGroup) -> bool {
     editor.renaming && opt_str_eq(editor.editing_group, g.id)
 }
 
-priv fn group_header_height(editor: EditorState, g: core.TileGroup) -> f32 {
-    if group_renaming(editor, g) { BOARD_FIELD_H } else { GROUP_HEADER }
-}
-
 /// The open folder when it belongs to `g`.
 priv fn open_folder_in(editor: EditorState, g: core.TileGroup) -> Option<core.FolderTile> {
     for ii in 0..g.items.len() {
@@ -262,49 +256,33 @@ priv fn open_folder_in(editor: EditorState, g: core.TileGroup) -> Option<core.Fo
     .None
 }
 
+/// The board's width in points: its columns without the last gap.
+pub fn board_grid_width(board: core.BoardState) -> f32 {
+    board.columns.to_f32() * core.STEP - core.GAP
+}
+
+/// An open folder's name and its tiles. An empty folder keeps one row.
 pub fn folder_tray_height(folder: core.FolderTile, cols: u16) -> f32 {
-    let h: f32 = 2.0 * TRAY_PAD + BOARD_FIELD_H
-    let rows = pack_app_rows(folder.children.clone(), cols)
-    if rows.is_empty() { return h + TRAY_GAP + TRAY_EMPTY_H }
-    for ri in 0..rows.len() {
-        let row_h: f32 = 0.0
-        for k in 0..rows[ri].len() {
-            row_h = std.f32.max(row_h, folder.children[rows[ri][k]].layout.size.pixels().1)
-        }
-        h += TRAY_GAP + row_h
-    }
-    h
+    let grid = placements_of_folder(folder, cols)
+    CONTENT + core.span_px(std.num.max(section_rows(grid.view_of()), 1u16))
 }
 
 /// Where `draw_tile_board` puts each top-level tile, in board points, and the board's height.
 pub fn tile_board_layout(board: core.BoardState, editor: EditorState) -> (Vec<EditorFocusRect>, f32) {
     let rects: Vec<EditorFocusRect> = []
-    let y: f32 = BOARD_PAD
-    for gi in 0..board.groups.len() {
-        let g = board.groups[gi].clone()
-        if gi > 0u64 { y += GROUP_GAP }
-        let top = y
-        if show_group_header(editor, g) { y += group_header_height(editor, g) + core.GAP }
-        let rows = pack_item_rows(g.items.clone(), board.columns)
-        for ri in 0..rows.len() {
-            if drag_insert_in_row(editor, rows[ri].view_of()) { y += BOARD_INSERT_H + core.GAP }
-            let x: f32 = BOARD_PAD
-            let row_h: f32 = 0.0
-            for k in 0..rows[ri].len() {
-                let p = g.items[rows[ri][k]].layout_ref().to_owned()
-                let (w, h) = p.size.pixels()
-                rects.push(EditorFocusRect { id: p.instance_id.clone(), x: x, y: y, w: w, h: h })
-                x += w + core.GAP
-                row_h = std.f32.max(row_h, h)
-            }
-            y += row_h + core.GAP
+    let h: f32 = 2.0 * BOARD_PAD
+    let sections = editor.sections(board)
+    for si in 0..sections.len() {
+        let sec = sections[si].clone()
+        for p in sec.grid {
+            let rect = EditorFocusRect.new(p, BOARD_PAD + sec.y(p.anchor_y))
+            rect.x += BOARD_PAD
+            rects.push(rect)
         }
-        if open_folder_in(editor, g) is .Some(f) { y += folder_tray_height(f, board.columns) + core.GAP }
-        // The gap follows every block but the last.
-        if y > top { y -= core.GAP }
+        h = 2.0 * BOARD_PAD + sec.bottom
     }
-    if board.groups.is_empty() { y += BOARD_EMPTY_H }
-    (move rects, y + BOARD_PAD)
+    if board.groups.is_empty() { h += BOARD_EMPTY_H }
+    (move rects, h)
 }
 
 /// The full height of the tile board. A scroll view needs it: `.Fill` there has no height to fill.
@@ -366,8 +344,158 @@ pub fn tile_drag_msg(editor: EditorState, targets: [EditorFocusRect], id: str, d
     .Some(TilesMsg.DragMove(d.x, d.y))
 }
 
+// Placed drawing ------------------------------------------------------------
+//
+// Everything on a tile sits at fixed coordinates, as in Rust. `ui` lays a stack's children over
+// each other at its corner, so a child gets its place from the padding of a wrapper around it.
+
+/// Opens the wrapper that moves its only child to (`x`, `y`) of the open stack.
+priv fn open_at<M>(mut v: ui.View<M>, key: str, x: f32, y: f32) -> ui.Group {
+    let pos_st = v.style(ui.Style {
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true },
+        blocks_input: false,
+    })
+    v.open_col(key, ui.Box { w: .Hug, h: .Hug, style: pos_st })
+}
+
+/// A plain box at (`x`, `y`), such as a dot, a rule or a border.
+pub fn put_box<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let at = open_at(mut v, key, x, y)
+    v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: style })
+    v.end(move at)
+}
+
+pub fn put_image<M>(mut v: ui.View<M>, key: str, x: f32, y: f32, side: f32, image: ui.ImageId) {
+    let at = open_at(mut v, key, x, y)
+    v.image("image", ui.Size { w: side, h: side }, image)
+    v.end(move at)
+}
+
+priv fn put_text_box<M>(mut v: ui.View<M>, key: str, text: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, ink: ui.Color) {
+    let clip_st = v.style(ui.Style { clip_children: true })
+    let text_st = v.style(ui.Style { color: .Some(ink), font: font })
+    let at = open_at(mut v, key, x, y)
+    let clip = v.open_stack("clip", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip_st })
+    v.text_box("text", text, .Fixed(w), .Fixed(h), text_st)
+    v.end(move clip)
+    v.end(move at)
+}
+
+/// One line of text at (`x`, `y`) that never wraps and never leaves its `w` points. The box is
+/// shorter than `ui` needs before it wraps text (2.2 times the font size).
+pub fn put_line<M>(mut v: ui.View<M>, key: str, text: str, x: f32, y: f32, w: f32, size: f32, face: u8, align: ui.TextAlign, ink: ui.Color) {
+    if w <= 0.0 || text.is_empty() { return }
+    put_text_box(mut v, key, fit_line(text, size, w), x, y, w, std.f32.ceil(size * 1.4), ui.Font.aligned(size, face, align), ink)
+}
+
+/// Up to two lines of text at (`x`, `y`). A third line is clipped.
+pub fn put_two_lines<M>(mut v: ui.View<M>, key: str, text: str, x: f32, y: f32, w: f32, size: f32, face: u8, ink: ui.Color) {
+    if w <= 0.0 || text.is_empty() { return }
+    if text_units(text) * size <= w {
+        put_line(mut v, key, text, x, y, w, size, face, ui.TextAlign.Left, ink)
+        return
+    }
+    let room = fit_line(text, size, w * 1.85)
+    put_text_box(mut v, key, room, x, y, w, std.f32.ceil(size * 2.75), ui.Font.sized(size, face), ink)
+}
+
+/// One Segoe Fluent symbol in a `size`-point square whose corner is (`x`, `y`).
+pub fn put_glyph<M>(mut v: ui.View<M>, key: str, glyph: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(ink), font: icon_font(size), text_align: .Some(ui.TextAlign.Center) })
+    let at = open_at(mut v, key, x, y)
+    v.text_box("glyph", glyph, .Fixed(size), .Fixed(size), st)
+    v.end(move at)
+}
+
+/// The width of `text` in ems, from rough Segoe UI advances.
+pub fn text_units(text: str) -> f32 {
+    let units: f32 = 0.0
+    for c in text.chars() { units += char_units(c.to_u64().to_u32()) }
+    units
+}
+
+priv fn char_units(cp: u32) -> f32 {
+    if cp >= 0x2E80u32 { return 1.0 }
+    if cp >= 0x41u32 && cp <= 0x5Au32 && cp != 0x4Du32 && cp != 0x57u32 && cp != 0x49u32 { return 0.63 }
+    match cp {
+        // Space ! ' , . : ; | · and I i j l
+        0x20u32 | 0x21u32 | 0x27u32 | 0x2Cu32 | 0x2Eu32 | 0x3Au32 | 0x3Bu32 | 0x7Cu32 | 0xB7u32 => 0.27
+        0x49u32 | 0x69u32 | 0x6Au32 | 0x6Cu32 => 0.27
+        // ( ) - [ ] f r t
+        0x28u32 | 0x29u32 | 0x2Du32 | 0x5Bu32 | 0x5Du32 | 0x66u32 | 0x72u32 | 0x74u32 => 0.35
+        // % @ M W m w and the ellipsis
+        0x25u32 | 0x40u32 | 0x4Du32 | 0x57u32 | 0x6Du32 | 0x77u32 | 0x2026u32 => 0.88
+        _ => 0.55
+    }
+}
+
+/// `text`, or its start and an ellipsis when it is wider than `w` points. `ui` clips text but has
+/// no ellipsis, so this estimates the width; what it gets wrong is still clipped.
+pub fn fit_line(text: str, size: f32, w: f32) -> str {
+    let room = w / size
+    if text_units(text) <= room { return text.clone() }
+    let out = ""
+    let used: f32 = 0.88
+    for c in text.chars() {
+        let cp = c.to_u64().to_u32()
+        used += char_units(cp)
+        if used > room { break }
+        std.text.push_scalar(mut out, cp)
+    }
+    "${out.trim()}…"
+}
+
 // Public entry points -------------------------------------------------------
 
+/// What the live faces need to know about the time. `now_ns` counts from an arbitrary point, so
+/// it cannot tell the date.
+@derive(Copy)
+pub struct TileClock {
+    /// Local wall time. The default, year 1, means it is not known.
+    pub bar: core.BarClock = core.BarClock {}
+    /// Seconds since 1970 in UTC, or 0 when not known.
+    pub epoch: u64 = 0u64
+}
+
+pub fn TileClock.known(c: TileClock) -> bool { c.bar.year > 1u16 }
+
+pub fn TileClock.weekday(c: TileClock) -> str {
+    if !c.known() { return "Today" }
+    // `CalDay` weeks start on Monday, the names on Sunday.
+    WEEKDAY_NAMES[(c.bar.today().weekday() + 1u64) % 7u64].clone()
+}
+
+/// The local date as `YYYY-MM-DD`, or nothing.
+pub fn TileClock.date(c: TileClock) -> str {
+    if !c.known() { return "" }
+    "${c.bar.year}-${tile_two_digits(c.bar.month.to_u64())}-${tile_two_digits(c.bar.day.to_u64())}"
+}
+
+/// `at` as a local `HH:MM`, or nothing without a clock. Time zones differ by quarter hours, so the
+/// two readings of now give the zone even when they are some minutes apart.
+pub fn TileClock.time_of(c: TileClock, at: u64) -> str {
+    if !c.known() || c.epoch == 0u64 { return "" }
+    let day: u64 = 86400u64
+    let local = c.bar.hour.to_u64() * 3600u64 + c.bar.minute.to_u64() * 60u64
+    let zone = (local + day - c.epoch % day + 450u64) % day / 900u64 * 900u64
+    let minutes = (at + zone) % day / 60u64
+    "${tile_two_digits(minutes / 60u64)}:${tile_two_digits(minutes % 60u64)}"
+}
+
+priv fn tile_two_digits(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+/// What every tile on the board is drawn from.
+@derive(Copy)
+struct TileScene {
+    pal: Palette
+    now_ns: u64
+    clock: TileClock
+}
+
+/// The board without live content: apps with a live tile show their icon.
 pub fn draw_tile_board(
     mut v: ui.View<TilesMsg>,
     pal: Palette,
@@ -378,16 +506,40 @@ pub fn draw_tile_board(
     attention: core.AttentionFeed,
     now_ns: u64,
 ) {
-    let board_st = v.style(ui.Style {
-        bg: .Some(pal.bg),
-        pad: ui.Insets.all(BOARD_PAD),
-    })
+    draw_tile_board_live(mut v, pal, board, apps, images, editor, attention, core.LiveTiles.new(), TileClock {}, now_ns)
+}
+
+/// The board with the content of `live` on its tiles.
+pub fn draw_tile_board_live(
+    mut v: ui.View<TilesMsg>,
+    pal: Palette,
+    board: core.BoardState,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+    editor: EditorState,
+    attention: core.AttentionFeed,
+    live: core.LiveTiles,
+    clock: TileClock,
+    now_ns: u64,
+) {
+    let scene = TileScene { pal: pal, now_ns: now_ns, clock: clock }
+    let board_st = v.style(ui.Style { pad: ui.Insets.all(BOARD_PAD) })
     let height = board_height(board, editor)
     let targets = tile_drop_targets(board, editor)
-    v.col("tile-board", ui.Box { w: .Fill, h: .Fixed(height), gap: GROUP_GAP, style: board_st }) { mut v =>
-        for gi in 0..board.groups.len() {
-            let g = board.groups[gi].clone()
-            draw_group(mut v, pal, board, g, gi, apps, images, editor, attention, now_ns, targets.view_of())
+    let sections = editor.sections(board)
+    v.stack("tile-board", ui.Box { w: .Fill, h: .Fixed(height), style: board_st }) { mut v =>
+        for si in 0..sections.len() {
+            let sec = sections[si].clone()
+            let g = board.groups[sec.index].clone()
+            if show_group_header(editor, g) {
+                draw_group_header(mut v, pal, g, sec.index, sec.header, board_grid_width(board), editor)
+            }
+            draw_group_grid(mut v, scene, board, g, sec, apps, images, editor, attention, live, targets.view_of())
+        }
+        if group_insert_y(editor, sections.view_of()) is .Some(y) {
+            let bar_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 1.5 })
+            put_box(mut v, "group-insertion", 0.0, y, board_grid_width(board), BOARD_INSERT_H, bar_st)
+            v.decorative()
         }
         if board.groups.is_empty() {
             let empty_st = tile_text_style(mut v, pal.muted, 13.0, ui.FACE_REGULAR)
@@ -411,226 +563,322 @@ pub fn draw_tiles(
 
 // Group rendering -----------------------------------------------------------
 
-priv fn draw_group(
+/// The line that shows where a drag would start a new group: above the group it would push down.
+priv fn group_insert_y(editor: EditorState, sections: [EditorSection]) -> Option<f32> {
+    let slot: Option<u64> = .None
+    if editor.group_drag is .Some(d) { slot = .Some(d.slot) }
+    if editor.drag is .Some(d) {
+        if d.insert is .Some(at) { slot = .Some(at) }
+    }
+    let .Some(at) = slot else { return .None }
+    if sections.is_empty() { return .None }
+    if at == 0u64 { return .Some(0.0) }
+    let last = sections.len() - 1u64
+    if at > last { return .Some(sections[last].bottom + GROUP_GAP / 2.0) }
+    .Some(sections[at].header - GROUP_GAP / 2.0)
+}
+
+priv fn draw_group_grid(
     mut v: ui.View<TilesMsg>,
-    pal: Palette,
+    scene: TileScene,
     board: core.BoardState,
     g: core.TileGroup,
-    gi: u64,
+    sec: EditorSection,
     apps: [core.App],
     images: Map<str, ui.ImageId>,
     editor: EditorState,
     attention: core.AttentionFeed,
-    now_ns: u64,
+    live: core.LiveTiles,
     targets: [EditorFocusRect],
 ) {
-    v.col_at("tile-group", gi, ui.Box { w: .Fill, h: .Hug, gap: core.GAP }) { mut v =>
-        if show_group_header(editor.clone(), g.clone()) {
-            draw_group_header(mut v, pal, g.clone(), gi, editor.clone())
-        }
-        let rows = pack_item_rows(g.items.clone(), board.columns)
-        for ri in 0..rows.len() {
-            let row = rows[ri].clone()
-            if drag_insert_in_row(editor.clone(), row.view_of()) {
-                let bar_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 1.5 })
-                v.rect("drag-insert-bar", ui.Box { w: .Fill, h: .Fixed(BOARD_INSERT_H), style: bar_st })
+    let grid_w = board_grid_width(board)
+    let grid_h = std.f32.max(sec.bottom - sec.top, 0.0)
+    let group_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: sec.top, right: 0.0, bottom: 0.0, specified: true },
+        blocks_input: false,
+    })
+    v.col_at("group-pos", sec.index, ui.Box { w: .Hug, h: .Hug, style: group_st }) { mut v =>
+        v.stack_at("group-grid", sec.index, ui.Box { w: .Fixed(grid_w), h: .Fixed(grid_h) }) { mut v =>
+            for pi in 0..sec.grid.len() {
+                let p = sec.grid[pi].clone()
+                for ii in 0..g.items.len() {
+                    if g.items[ii].layout_ref().instance_id != p.instance_id { continue }
+                    let picked = editor.editing && editor.selected_contains(p.instance_id)
+                    let pos_st = v.style(ui.Style {
+                        pad: ui.Insets {
+                            left: p.anchor_x.to_f32() * core.STEP,
+                            top: sec.y(p.anchor_y) - sec.top,
+                            right: 0.0,
+                            bottom: 0.0,
+                            specified: true,
+                        },
+                        blocks_input: false,
+                        opacity: if editor.dimmed(board, p.instance_id) && !picked { 0.42 } else { 1.0 },
+                    })
+                    // Keyed by tile, so that a drag keeps its tile when the order changes.
+                    v.col("tile-pos-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
+                        match g.items[ii] {
+                            .App(tile) => draw_app_tile(mut v, scene, tile, apps, images, editor, attention, live, targets)
+                            .Folder(folder) => draw_folder_tile(mut v, scene, folder, apps, images, editor, attention, targets)
+                        }
+                    }
+                    break
+                }
             }
-            v.row_at("tile-row", ri, ui.Box { w: .Fill, h: .Hug, gap: core.GAP, align: .Start }) { mut v =>
-                for k in 0..row.len() {
-                    let ii = row[k]
-                    let item = g.items[ii].clone()
-                    draw_board_item(mut v, pal, board, item, apps, images, editor.clone(), attention, now_ns, targets)
+            // The open folder's contents, between the rows above and below it.
+            if sec.cut is .Some(cut) {
+                if open_folder_in(editor, g) is .Some(f) {
+                    let tray_st = v.style(ui.Style {
+                        pad: ui.Insets { left: 0.0, top: cut.to_f32() * core.STEP, right: 0.0, bottom: 0.0, specified: true },
+                        blocks_input: false,
+                    })
+                    v.col("tray-pos", ui.Box { w: .Hug, h: .Hug, style: tray_st }) { mut v =>
+                        draw_folder_tray(mut v, scene, board, f, grid_w, sec.tray, apps, images, editor, attention, live, targets)
+                    }
                 }
             }
         }
-        // Expanded inline folder tray.
-        if open_folder_in(editor, g) is .Some(f) {
-            draw_folder_tray(mut v, pal, board, f, apps, images, editor.clone(), attention, now_ns, targets)
-        }
     }
 }
 
-priv fn draw_group_header(mut v: ui.View<TilesMsg>, pal: Palette, g: core.TileGroup, gi: u64, editor: EditorState) {
-    let editing_here = group_renaming(editor, g)
-    let title_st = tile_text_style(mut v, pal.muted, 12.0, ui.FACE_SEMIBOLD)
-    let link_st = v.style(ui.Style {
-        bg: .Some(pal.surface_alt),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        radius: 6.0,
-        pad: ui.Insets.xy(8.0, 4.0),
-        color: .Some(pal.fg),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+/// The field that renames a group or a folder, with a button that keeps the name.
+priv fn draw_name_field(mut v: ui.View<TilesMsg>, pal: Palette, key: str, label: str, text: str, w: f32, h: f32) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        border: .Some(ui.Color.with_alpha(pal.fg, 0.16)),
+        border_w: 1.0,
+        radius: 3.0,
+        clip_children: true,
     })
-    v.row_at("group-header", gi, ui.Box { w: .Fill, h: .Fixed(group_header_height(editor, g)), gap: 8.0, align: .Center }) { mut v =>
-        if editing_here {
-            v.field(
-                "group-rename-field",
-                "Group name",
-                editor.rename_text.clone(),
-                ui.FieldSpec {},
-                { move text => TilesMsg.RenameChanged(text) },
-            )
-            v.button_styled("group-rename-done", "Done", link_st, TilesMsg.CommitRename)
-        } else {
-            let shown = if g.label.trim().is_empty() { "Group ${gi + 1u64}" } else { g.label.clone() }
-            v.text("group-handle", "⋮⋮", title_st)
-            v.text("group-title", shown, title_st)
-            v.spacer("group-gap", .Fill, .Fixed(1.0))
-            if editor.editing {
-                v.button_styled("group-rename-btn", "Rename", link_st, TilesMsg.GroupRenameBegin(g.id.clone()))
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()),
+        pressed_bg: .Some(ui.Color.clear()),
+        border: .Some(ui.Color.clear()),
+        color: .Some(pal.fg),
+        font: ui_font(14.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(10.0, 0.0),
+    })
+    let done_st = tile_glyph_button(mut v, pal, 12.0)
+    v.row("name-box", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, style: box_st }) { mut v =>
+        v.field(
+            key,
+            label,
+            text,
+            ui.FieldSpec { h: .Fixed(h), style: field_st },
+            { move next => TilesMsg.RenameChanged(next) },
+        )
+        v.button_box("name-done", "\u{E73E}", .Fixed(30.0), .Fixed(h - 4.0), done_st, TilesMsg.CommitRename)
+        v.describe_click_label("Done")
+    }
+}
+
+priv fn tile_glyph_button(mut v: ui.View<TilesMsg>, pal: Palette, size: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.055)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
+        radius: 3.0,
+        color: .Some(pal.fg),
+        font: icon_font(size),
+        text_align: .Some(ui.TextAlign.Center),
+        pad: ui.Insets.zero(),
+    })
+}
+
+priv fn draw_group_header(mut v: ui.View<TilesMsg>, pal: Palette, g: core.TileGroup, gi: u64, y: f32, w: f32, editor: EditorState) {
+    let pos_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: y, right: 0.0, bottom: 0.0, specified: true },
+        blocks_input: false,
+    })
+    let hot_st = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.055)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
+        radius: 3.0,
+    })
+    let unnamed = g.label.trim().is_empty()
+    let hot = opt_str_eq(editor.hot_group, g.id)
+    v.col_at("header-pos", gi, ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
+        v.row_at("group-header", gi, ui.Box { w: .Fixed(w), h: .Fixed(GROUP_HEADER), align: .Center }) { mut v =>
+            if group_renaming(editor, g) {
+                draw_name_field(mut v, pal, "group-rename-field", "Group name", editor.rename_text, w - 34.0, GROUP_HEADER)
+            } else {
+                v.stack("group-name", ui.Box { w: .Fixed(w - 34.0), h: .Fixed(GROUP_HEADER), style: hot_st }) { mut v =>
+                    put_line(
+                        mut v,
+                        "group-title",
+                        if unnamed { "Name group" } else { g.label.clone() },
+                        0.0,
+                        3.0,
+                        w - 40.0,
+                        14.0,
+                        ui.FACE_SEMIBOLD,
+                        ui.TextAlign.Left,
+                        if unnamed { pal.muted } else { pal.fg },
+                    )
+                }
+                v.on_click(TilesMsg.GroupRenameBegin(g.id.clone()))
+                v.describe_click_label("Rename group")
+                tiles_on_group_menu(mut v, g.id)
             }
+            v.stack("group-grip", ui.Box { w: .Fixed(34.0), h: .Fixed(GROUP_HEADER), style: hot_st }) { mut v =>
+                if unnamed || hot || editor.editing || editor.group_drag.is_some() {
+                    put_glyph(mut v, "grip-glyph", "\u{E700}", 10.0, 6.0, 14.0, if hot { pal.fg } else { ui.Color.with_alpha(pal.muted, 0.62) })
+                }
+            }
+            v.on_click(TilesMsg.GroupMenu(g.id.clone(), w - 34.0, y + GROUP_HEADER))
+            v.describe_click_label("Group actions")
+            tiles_on_group_menu(mut v, g.id)
         }
     }
-    if !editing_here {
-        v.on_click(TilesMsg.GroupMenu(g.id.clone(), 0.0, 0.0))
+}
+
+/// Sends `GroupMenu` for a secondary press on the node just closed, at the pointer.
+priv fn tiles_on_group_menu(mut v: ui.View<TilesMsg>, id: str) {
+    let target = id.clone()
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Right { .Send(TilesMsg.GroupMenu(target.clone(), e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+// The tile surface ----------------------------------------------------------
+
+/// How a tile's box is painted. The fill runs from `top` down to `bottom`.
+@derive(Copy)
+struct TileSkin {
+    top: ui.Color
+    bottom: ui.Color
+    ink: ui.Color
+    edge: ui.Color
+    hover: ui.Color
+    pressed: ui.Color
+    shadow: f32
+}
+
+/// A slight sheen from the top of `fill` to its bottom. It keeps the opacity of `fill`.
+priv fn tile_skin(fill: ui.Color, ink: ui.Color, edge: ui.Color) -> TileSkin {
+    let white = color_rgb(0xFFFFFFu32)
+    let black = color_rgb(0x000000u32)
+    TileSkin {
+        top: ui.Color.over_srgb(fill, white, 0.05),
+        bottom: ui.Color.over_srgb(fill, black, 0.05),
+        ink: ink,
+        edge: edge,
+        hover: ui.Color.with_alpha(white, 0.09),
+        pressed: ui.Color.with_alpha(black, 0.10),
+        shadow: 0.0,
     }
 }
 
-priv fn draw_board_item(
-    mut v: ui.View<TilesMsg>,
-    pal: Palette,
-    board: core.BoardState,
-    item: core.BoardItem,
-    apps: [core.App],
-    images: Map<str, ui.ImageId>,
-    editor: EditorState,
-    attention: core.AttentionFeed,
-    now_ns: u64,
-    targets: [EditorFocusRect],
-) {
-    match item {
-        .App(tile) => draw_app_tile(mut v, pal, tile, apps, images, editor, attention, now_ns, targets)
-        .Folder(folder) => draw_folder_tile(mut v, pal, folder, apps, images, editor, attention, now_ns, targets)
-    }
-    let _ = board
+priv fn tile_gradient_skin(top: u32, bottom: u32) -> TileSkin {
+    let white = color_rgb(0xFFFFFFu32)
+    let skin = tile_skin(color_rgb(top), white, ui.Color.with_alpha(white, 0.10))
+    skin.top = color_rgb(top)
+    skin.bottom = color_rgb(bottom)
+    skin
 }
 
-// App tile rendering --------------------------------------------------------
+/// The icon color or light surface of a tile, which live content uses in every tile style.
+priv fn tile_own_skin(tile: core.AppTile, app_color: u32) -> TileSkin {
+    if tile.surface == core.TileSurface.Light {
+        return tile_skin(color_rgb(0xFAFAFAu32), color_rgb(0x1A1A1Au32), color_rgba(0x1A1A1Au32, 0.12))
+    }
+    tile_skin(color_rgb(app_color), color_rgb(0xFFFFFFu32), color_rgba(0xFFFFFFu32, 0.10))
+}
 
 pub fn tile_style_fill(tile: core.AppTile, app_color: u32, style: core.TileStyle, pal: Palette) -> (ui.Color, ui.Color) {
-    let fill = match style {
-        .Accent => if tile.surface == core.TileSurface.Light { color_rgb(0xF2F2F2u32) } else { pal.accent }
-        .IconColor => color_rgba(app_color, 0.92)
-        .Transparent => pal.card
-        .BackgroundImage => color_rgba(0x16243Au32, 0.62)
+    let white = color_rgb(0xFFFFFFu32)
+    if tile.surface == core.TileSurface.Light { return (color_rgb(0xFAFAFAu32), color_rgb(0x1A1A1Au32)) }
+    match style {
+        .Accent => (pal.accent, white)
+        .IconColor => (color_rgb(app_color), white)
+        .Transparent => if pal.dark { (color_rgba(0xFFFFFFu32, 0.08), white) } else { (ui.Color.with_alpha(pal.fg, 0.06), pal.fg) }
+        // The picture lies behind the whole board. This is the top of the shade over it.
+        .BackgroundImage => (color_rgba(0x000000u32, 0.18), white)
     }
-    let ink = match style {
-        .Accent => if tile.surface == core.TileSurface.Light { pal.fg } else { pal.accent_fg }
-        .IconColor => color_rgb(0xFFFFFFu32)
-        .Transparent => pal.fg
-        .BackgroundImage => color_rgb(0xFFFFFFu32)
-    }
-    (fill, ink)
 }
 
-priv fn draw_app_tile(
-    mut v: ui.View<TilesMsg>,
-    pal: Palette,
-    tile: core.AppTile,
-    apps: [core.App],
-    images: Map<str, ui.ImageId>,
-    editor: EditorState,
-    attention: core.AttentionFeed,
-    now_ns: u64,
-    targets: [EditorFocusRect],
-) {
-    let id = tile.layout.instance_id.clone()
-    let size = tile.layout.size
-    let (w, h) = size.pixels()
-    let app_idx = tiles_app_index(apps, tile.key)
-    let app_color: u32 = match app_idx {
-        .Some(i) => apps[i].color
-        .None => 0x136197u32
+priv fn tile_style_skin(tile: core.AppTile, app_color: u32, editor: EditorState, pal: Palette) -> TileSkin {
+    let (fill, ink) = tile_style_fill(tile, app_color, editor.tile_style, pal)
+    if tile.surface == core.TileSurface.Light { return tile_own_skin(tile, app_color) }
+    if editor.tile_style == core.TileStyle.Accent {
+        if editor.tile_accent is .Some(rgb) { fill = color_rgb(rgb) }
     }
-    let app_name: str = match app_idx {
-        .Some(i) => apps[i].source.name.clone()
-        .None => tile.key.clone()
+    let skin = tile_skin(fill, ink, color_rgba(0xFFFFFFu32, 0.10))
+    match editor.tile_style {
+        .Transparent => {
+            skin.top = fill
+            skin.bottom = fill
+            skin.edge = ui.Color.with_alpha(pal.fg, 0.12)
+            skin.hover = ui.Color.with_alpha(pal.fg, 0.06)
+        }
+        .BackgroundImage => {
+            skin.top = fill
+            skin.bottom = color_rgba(0x000000u32, 0.52)
+            skin.edge = color_rgba(0xFFFFFFu32, 0.14)
+        }
+        .Accent => {}
+        .IconColor => {}
     }
-    let face = match app_idx {
-        .Some(i) => tile_face_of(apps[i], tile.clone())
-        .None => TileFace.Plain
-    }
-    let mark = live_mark(attention.mark(tile.clone(), now_ns), .None)
-    let (fill, ink) = tile_style_fill(tile.clone(), app_color, editor.tile_style, pal)
-    let selected = editor.editing && editor.selected_contains(id.clone())
-    let hotspot = tile_drag_highlight(editor.clone(), id.clone())
-    let hover = match editor.tile_style {
-        .Accent => if tile.surface == core.TileSurface.Light { color_rgb(0xFFFFFFu32) } else { pal.accent },
-        .IconColor => color_rgb(app_color),
-        .Transparent => pal.card_hover,
-        .BackgroundImage => color_rgba(0x16243Au32, 0.78),
-    }
-    let pressed = match editor.tile_style {
-        .Accent => if tile.surface == core.TileSurface.Light { color_rgb(0xE8E8E8u32) } else { pal.accent },
-        .IconColor => color_rgba(app_color, 0.78),
-        .Transparent => pal.card_pressed,
-        .BackgroundImage => color_rgba(0x16243Au32, 0.90),
-    }
-    let base_border = match editor.tile_style {
-        .Accent => if tile.surface == core.TileSurface.Light { pal.border } else { pal.accent }
-        .IconColor => fill
-        .Transparent => pal.border
-        .BackgroundImage => color_rgba(0xFFFFFFu32, 0.18)
-    }
-    let bw_base = match editor.tile_style {
-        .Transparent => 1.0
-        .BackgroundImage => 1.0
-        .Accent => if tile.surface == core.TileSurface.Light { 1.0 } else { 0.0 }
-        .IconColor => 0.0
-    }
-    let border = if selected || hotspot { pal.accent } else { base_border }
-    let border_w = if selected { 2.0 } else if hotspot { 2.0 } else { bw_base }
+    skin
+}
 
-    let tile_st = v.style(ui.Style {
-        bg: .Some(fill),
-        hover_bg: .Some(hover),
-        pressed_bg: .Some(pressed),
-        border: .Some(border),
-        hover_border: .Some(if selected || hotspot { pal.accent } else { border }),
-        border_w: border_w,
+/// Opens a tile's box, already filled. Its content follows, then `close_tile`.
+priv fn open_tile(mut v: ui.View<TilesMsg>, key: str, w: f32, h: f32, skin: TileSkin) -> ui.Group {
+    let box_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: skin.top, to: skin.bottom, vertical: true }),
         radius: TILE_RADIUS,
         clip_children: true,
-        shadow_blur: 6.0,
-        shadow_dy: 2.0,
-        shadow_alpha: 0.16,
+        shadow_blur: if skin.shadow > 0.0 { 2.0 } else { 0.0 },
+        shadow_dy: if skin.shadow > 0.0 { 2.0 } else { 0.0 },
+        shadow_alpha: skin.shadow,
     })
+    let g = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: box_st })
+    // A gradient has no hover color of its own, so a veil over it follows the pointer.
+    let veil_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(skin.hover),
+        pressed_bg: .Some(skin.pressed),
+        inherit_hover: true,
+        radius: TILE_RADIUS,
+    })
+    v.rect("tile-veil", ui.Box { w: .Fixed(w), h: .Fixed(h), style: veil_st })
+    v.decorative()
+    g
+}
 
-    v.stack("tile-$id", ui.Box { w: .Fixed(w), h: .Fixed(h), style: tile_st }) { mut v =>
-        // Main face content.
-        v.col("tile-content", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center, pad: ui.Insets.all(6.0) }) { mut v =>
-            if face != .Plain && size != core.TileSize.Small {
-                draw_live_face(mut v, face, tile.clone(), app_name, app_color, mark, pal, w, h, ink, now_ns)
-            } else {
-                draw_app_icon_content(mut v, app_idx, apps, images, app_name, app_color, size, ink, pal)
-            }
-        }
-        // Unread badge overlay (top-right).
-        if mark is .Some(m) {
-            v.col("badge-layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets.all(4.0) }) { mut v =>
-                draw_badge(mut v, m, w)
-            }
-        }
-        // Editing selection checkmark.
-        if selected {
-            v.col("tile-check-layer", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.all(4.0) }) { mut v =>
-                let check_st = v.style(ui.Style {
-                    bg: .Some(pal.accent),
-                    radius: 9.0,
-                })
-                v.col("tile-check", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: check_st }) { mut v =>
-                    let check_txt = tile_text_style(mut v, pal.accent_fg, 11.0, ui.FACE_SEMIBOLD)
-                    v.text("check-glyph", "✓", check_txt)
-                }
-            }
-        }
-        if tile_folder_target(editor, id) { draw_folder_drop_ring(mut v, pal) }
+/// The border, selection and drop marks over a tile's content, then the end of its box.
+priv fn close_tile(mut v: ui.View<TilesMsg>, move g: ui.Group, pal: Palette, editor: EditorState, id: str, w: f32, h: f32, edge: ui.Color) {
+    let picked = editor.editing && editor.selected_contains(id)
+    let marked = tile_drag_highlight(editor, id)
+    let edge_st = v.style(ui.Style {
+        border: .Some(if picked || marked { pal.accent } else { edge }),
+        border_w: if picked { 3.0 } else if marked { 2.0 } else { 1.0 },
+        radius: TILE_RADIUS,
+    })
+    v.rect("tile-edge", ui.Box { w: .Fixed(w), h: .Fixed(h), style: edge_st })
+    v.decorative()
+    if picked {
+        let inner_st = v.style(ui.Style { border: .Some(ui.Color.with_alpha(pal.bg, 0.84)), border_w: 1.0, radius: 4.0 })
+        put_box(mut v, "tile-picked", 3.0, 3.0, w - 6.0, h - 6.0, inner_st)
+        v.decorative()
     }
-    let click_msg = if editor.editing { TilesMsg.Select(id.clone()) } else { TilesMsg.Activate(id.clone()) }
-    v.on_click(move click_msg)
-    let drag_id = id.clone()
-    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d) })
-    tiles_on_menu(mut v, id)
+    if picked || (editor.editing && opt_str_eq(editor.hot_tile, id)) {
+        let check_st = v.style(ui.Style {
+            bg: .Some(if picked { pal.accent } else { ui.Color.with_alpha(pal.fg, 0.26) }),
+            border: .Some(pal.bg),
+            border_w: 1.5,
+            radius: 9.5,
+        })
+        put_box(mut v, "tile-check", 4.0, 4.0, 19.0, 19.0, check_st)
+        v.decorative()
+        if picked { put_glyph(mut v, "check-glyph", "\u{E73E}", 7.5, 7.5, 12.0, pal.accent_fg) }
+    }
+    if tile_folder_target(editor, id) { draw_folder_drop_ring(mut v, pal) }
+    v.end(move g)
 }
 
 /// The ring over a tile that will become, or already is, the folder a drop goes into.
@@ -645,6 +893,16 @@ priv fn draw_folder_drop_ring(mut v: ui.View<TilesMsg>, pal: Palette) {
     v.decorative()
 }
 
+/// Clicks, drags and the menu of the tile whose box was just closed.
+priv fn tiles_on_press(mut v: ui.View<TilesMsg>, id: str, label: str, editor: EditorState, targets: [EditorFocusRect]) {
+    let click_msg = if editor.editing { TilesMsg.Select(id.clone()) } else { TilesMsg.Activate(id.clone()) }
+    v.on_click(move click_msg)
+    v.describe_click_label(label)
+    let drag_id = id.clone()
+    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d) })
+    tiles_on_menu(mut v, id)
+}
+
 /// Sends `ContextMenu` for a secondary press on the tile just closed, at the pointer.
 priv fn tiles_on_menu(mut v: ui.View<TilesMsg>, id: str) {
     let target = id.clone()
@@ -656,176 +914,528 @@ priv fn tiles_on_menu(mut v: ui.View<TilesMsg>, id: str) {
     })
 }
 
-priv fn draw_app_icon_content(
+// App tile rendering --------------------------------------------------------
+
+/// The app a tile stands for, as far as the catalog knows it.
+struct TileApp {
+    index: Option<u64>
+    name: str
+    color: u32
+}
+
+priv fn tile_app(tile: core.AppTile, apps: [core.App]) -> TileApp {
+    match tiles_app_index(apps, tile.key) {
+        .Some(i) => TileApp { index: .Some(i), name: apps[i].source.name.clone(), color: apps[i].color }
+        .None => TileApp { index: .None, name: "", color: 0x136197u32 }
+    }
+}
+
+priv fn tile_is_calendar(tile: core.AppTile, app: TileApp, apps: [core.App]) -> bool {
+    let .Some(i) = app.index else { return false }
+    !tile.live_disabled && tile.layout.size != core.TileSize.Small && tile_face_of(apps[i], tile) == TileFace.Calendar
+}
+
+/// Whether a snapshot has something to draw at this size. Without it a tile shows its icon.
+priv fn tile_shows_live(view: core.TileSnapshot, size: core.TileSize, now_ns: u64) -> bool {
+    let small = size == core.TileSize.Small
+    match view.payload {
+        .Empty => !small && view.warning(now_ns).is_some()
+        // A photo needs its picture uploaded, which the board does not have.
+        .Photos(_) => false
+        _ => !small
+    }
+}
+
+/// The colors behind live content.
+priv fn tile_live_skin(view: core.TileSnapshot, own: TileSkin) -> TileSkin {
+    match view.payload {
+        .Weather(f) => {
+            let (top, bottom, _) = tile_sky(f.weather_code)
+            tile_gradient_skin(top, bottom)
+        }
+        .Media(m) => if m.source == core.MediaSource.YouTubeMusic {
+            tile_gradient_skin(0x8C1125u32, 0x24050Bu32)
+        } else {
+            tile_gradient_skin(0x126951u32, 0x071C20u32)
+        }
+        _ => own
+    }
+}
+
+priv fn draw_app_tile(
     mut v: ui.View<TilesMsg>,
-    app_idx: Option<u64>,
+    scene: TileScene,
+    tile: core.AppTile,
     apps: [core.App],
     images: Map<str, ui.ImageId>,
-    app_name: str,
-    app_color: u32,
-    size: core.TileSize,
-    ink: ui.Color,
-    pal: Palette,
+    editor: EditorState,
+    attention: core.AttentionFeed,
+    live: core.LiveTiles,
+    targets: [EditorFocusRect],
 ) {
-    let side: f32 = match size {
-        .Small => 26.0
-        .Medium => 38.0
-        .Wide => 40.0
-        .Large => 46.0
+    let id = tile.layout.instance_id.clone()
+    let size = tile.layout.size
+    let (w, h) = size.pixels()
+    let app = tile_app(tile, apps)
+    let mark = attention.mark(tile, scene.now_ns)
+    let slot = live.visible(tile)
+    let shows = false
+    let playing = false
+    let skin = tile_style_skin(tile, app.color, editor, scene.pal)
+    if slot is .Some(i) {
+        shows = tile_shows_live(live.slots[i].view, size, scene.now_ns)
+        if shows { skin = tile_live_skin(live.slots[i].view, tile_own_skin(tile, app.color)) }
+        if live.slots[i].view.payload is .Media(m) { playing = m.playing && size == core.TileSize.Small }
     }
-    let show_caption = size != core.TileSize.Small
-    if show_caption {
-        v.col("icon-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            draw_app_icon(mut v, app_idx, apps, images, app_name, app_color, side, pal)
+    let calendar = !shows && tile_is_calendar(tile, app, apps)
+    if calendar { skin = tile_own_skin(tile, app.color) }
+
+    let g = open_tile(mut v, "tile-$id", w, h, skin)
+    if shows {
+        if slot is .Some(i) {
+            draw_live_face(mut v, live.slots[i].view, tile, app, apps, images, mark, skin.ink, scene.clock, scene.now_ns)
         }
-        let cap_st = tile_text_style(mut v, ink, if size == core.TileSize.Medium { 11.0 } else { 12.0 }, ui.FACE_REGULAR)
-        v.text("tile-caption", app_name, cap_st)
+    } else if calendar {
+        draw_calendar_face(mut v, tile_frame(size), [], "Today · No events", mark, skin.ink, scene.clock)
     } else {
-        draw_app_icon(mut v, app_idx, apps, images, app_name, app_color, side, pal)
+        draw_app_face(mut v, app, apps, images, size, mark, skin.ink)
+        if playing {
+            let dot_st = v.style(ui.Style { bg: .Some(skin.ink), radius: 4.0 })
+            put_box(mut v, "playing-dot", 39.0, 5.0, 8.0, 8.0, dot_st)
+        }
+    }
+    close_tile(mut v, move g, scene.pal, editor, id, w, h, skin.edge)
+    let label = match mark {
+        .Some(m) => m.describe(app.name)
+        .None => app.name.clone()
+    }
+    tiles_on_press(mut v, id, label, editor, targets)
+}
+
+/// The icon side of a Small tile that also shows a count, with the count's size and the gap.
+pub fn small_count_metrics(text: str) -> (f32, f32, f32) {
+    if text.len() >= 3u64 { return (20.0, 12.5, 2.0) }
+    if text.len() == 2u64 { return (22.0, 15.0, 3.5) }
+    (24.0, 17.0, 4.0)
+}
+
+/// The icon side on a tile without live content, and how far down it starts.
+pub fn tile_icon_metrics(size: core.TileSize) -> (f32, f32) {
+    let side: f32 = match size {
+        .Small => 30.0
+        .Medium => 48.0
+        .Wide => 54.0
+        .Large => 88.0
+    }
+    if size == core.TileSize.Small { return (side, 12.0) }
+    (side, std.f32.round((size.pixels().1 - side - 16.0) / 2.0))
+}
+
+/// Icon, name and unread mark.
+priv fn draw_app_face(
+    mut v: ui.View<TilesMsg>,
+    app: TileApp,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+    size: core.TileSize,
+    mark: Option<core.Mark>,
+    ink: ui.Color,
+) {
+    let (w, h) = size.pixels()
+    let small = size == core.TileSize.Small
+    if small && mark is .Some(.Count(n)) {
+        let text = badge_text_of(core.Mark.Count(n))
+        let (side, font, gap) = small_count_metrics(text)
+        let count_w = std.f32.ceil(text_units(text) * font) + 2.0
+        let left = std.f32.max((w - side - gap - count_w) / 2.0, 0.0)
+        draw_app_icon(mut v, "app-icon", app, apps, images, left, (h - side) / 2.0, side)
+        put_line(mut v, "count", text, left + side + gap, (h - std.f32.ceil(font * 1.4)) / 2.0, w - left - side - gap, font, ui.FACE_MEDIUM, ui.TextAlign.Left, ink)
+        return
+    }
+    let (side, top) = tile_icon_metrics(size)
+    draw_app_icon(mut v, "app-icon", app, apps, images, (w - side) / 2.0, top, side)
+    if small {
+        if mark.is_some() {
+            let dot_st = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
+            put_box(mut v, "small-dot", w - 11.0, h - 11.0, 6.0, 6.0, dot_st)
+        }
+        return
+    }
+    let room = w - 16.0 - if mark.is_some() { 34.0 } else { 0.0 }
+    put_line(mut v, "tile-caption", app.name, 8.0, h - 22.0, room, 12.0, ui.FACE_REGULAR, ui.TextAlign.Left, ink)
+    if mark is .Some(m) { put_mark(mut v, m, w - 8.0, h - 27.0, ink) }
+}
+
+/// An unread count, or a dot, that ends at `edge`.
+priv fn put_mark(mut v: ui.View<TilesMsg>, mark: core.Mark, edge: f32, top: f32, ink: ui.Color) {
+    match mark {
+        .Count(_) => put_line(mut v, "mark-count", badge_text_of(mark), edge - 32.0, top, 32.0, 15.0, ui.FACE_SEMIBOLD, ui.TextAlign.Right, ink)
+        .Dot => {
+            let dot_st = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
+            put_box(mut v, "mark-dot", edge - 6.0, top + 8.0, 6.0, 6.0, dot_st)
+        }
     }
 }
 
 priv fn draw_app_icon(
     mut v: ui.View<TilesMsg>,
-    app_idx: Option<u64>,
+    key: str,
+    app: TileApp,
     apps: [core.App],
     images: Map<str, ui.ImageId>,
-    app_name: str,
-    app_color: u32,
+    x: f32,
+    y: f32,
     side: f32,
-    pal: Palette,
 ) {
-    match app_idx {
-        .Some(i) => {
-            let key = apps[i].key.clone()
-            match images.get_view(key) {
-                .Some(img) => v.image("app-icon", ui.Size { w: side, h: side }, img.to_owned())
-                .None => draw_placeholder(mut v, app_name, app_color, side, pal)
-            }
-        }
-        .None => draw_placeholder(mut v, app_name, app_color, side, pal)
+    // A tile whose app is gone keeps its place, but there is nothing to draw on it.
+    let .Some(i) = app.index else { return }
+    if images.get_view(apps[i].key) is .Some(img) {
+        put_image(mut v, key, x, y, side, img.to_owned())
+        return
     }
-}
-
-priv fn draw_placeholder(mut v: ui.View<TilesMsg>, app_name: str, app_color: u32, side: f32, pal: Palette) {
-    let ph_st = v.style(ui.Style {
-        bg: .Some(color_rgba(app_color, 0.88)),
+    let badge_st = v.style(ui.Style {
+        bg: .Some(color_rgba(app.color, 0.88)),
         border: .Some(color_rgba(0xFFFFFFu32, 0.25)),
         border_w: 1.0,
-        radius: 7.0,
+        radius: std.f32.min(side * 0.18, 7.0),
     })
-    let txt_st = tile_text_style(mut v, color_rgb(0xFFFFFFu32), side * 0.42, ui.FACE_SEMIBOLD)
-    v.col("app-ph", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: ph_st }) { mut v =>
-        v.text("app-ph-t", first_letter(app_name), txt_st)
-    }
-    let _ = pal
+    let font = side * 0.42
+    let line_h = std.f32.ceil(font * 1.4)
+    put_box(mut v, key, x, y, side, side, badge_st)
+    put_line(mut v, "$key-letter", first_letter(app.name), x, y + (side - line_h) / 2.0, side, font, ui.FACE_SEMIBOLD, ui.TextAlign.Center, color_rgb(0xFFFFFFu32))
 }
 
 // Live faces ----------------------------------------------------------------
 
+/// A tile's size as the live faces use it.
+@derive(Copy)
+struct TileFrame {
+    w: f32
+    h: f32
+    pad: f32
+    /// The width between the paddings.
+    inner: f32
+    medium: bool
+    large: bool
+}
+
+priv fn tile_frame(size: core.TileSize) -> TileFrame {
+    let (w, h) = size.pixels()
+    let medium = size == core.TileSize.Medium
+    let pad: f32 = if medium { 8.0 } else { 12.0 }
+    TileFrame { w: w, h: h, pad: pad, inner: w - 2.0 * pad, medium: medium, large: size == core.TileSize.Large }
+}
+
+/// Picks by size: Medium, Wide or Large.
+priv fn TileFrame.pick(f: TileFrame, medium: f32, wide: f32, large: f32) -> f32 {
+    if f.medium { medium } else if f.large { large } else { wide }
+}
+
+/// The gradient and symbol of a WMO weather code.
+pub fn tile_sky(code: u64) -> (u32, u32, str) {
+    if code <= 1u64 { return (0x1976D2u32, 0x0D47A1u32, "\u{E706}") }
+    if code == 2u64 { return (0x2B6CB0u32, 0x1A4A7Au32, "\u{E753}") }
+    if (code >= 51u64 && code <= 67u64) || (code >= 80u64 && code <= 82u64) { return (0x26466Du32, 0x172B45u32, "\u{E753}") }
+    if (code >= 71u64 && code <= 77u64) || code == 85u64 || code == 86u64 { return (0x4A779Du32, 0x2D4F6Cu32, "\u{2744}") }
+    if code >= 95u64 && code <= 99u64 { return (0x2D3561u32, 0x1A1E3Au32, "\u{E945}") }
+    (0x455A64u32, 0x2B3B45u32, "\u{E753}")
+}
+
 priv fn draw_live_face(
     mut v: ui.View<TilesMsg>,
-    face: TileFace,
+    view: core.TileSnapshot,
     tile: core.AppTile,
-    app_name: str,
-    app_color: u32,
+    app: TileApp,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
     mark: Option<core.Mark>,
-    pal: Palette,
-    w: f32,
-    h: f32,
     ink: ui.Color,
+    clock: TileClock,
     now_ns: u64,
 ) {
-    let title_st = tile_text_style(mut v, ink, if w <= 110.0 { 12.0 } else { 13.0 }, ui.FACE_SEMIBOLD)
-    let sub_st = tile_text_style(mut v, ui.Color.with_alpha(ink, 0.82), 11.0, ui.FACE_REGULAR)
-    match face {
-        .Weather => {
-            let big_st = tile_text_style(mut v, ink, if w <= 110.0 { 24.0 } else { 30.0 }, ui.FACE_SEMIBOLD)
-            let temp = weather_temp(app_color)
-            v.col("weather-face", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center, justify: .Center }) { mut v =>
-                v.text("weather-temp", "${temp}°", big_st)
-                v.text("weather-cond", "Sunny", sub_st)
+    let f = tile_frame(tile.layout.size)
+    let warning = view.warning(now_ns)
+    match view.payload {
+        .Weather(forecast) => draw_weather_face(mut v, f, forecast)
+        .Mail(n) => draw_mail_face(mut v, f, view, n, app, apps, images, mark, ink, clock)
+        .Calendar(events) => draw_calendar_face(mut v, f, events.view_of(), "No more events today", mark, ink, clock)
+        .ToDo(s) => draw_todo_face(mut v, f, s, tile.surface == core.TileSurface.Light, mark, ink, clock)
+        .Media(m) => draw_media_face(mut v, f, view, m, app, apps, images, now_ns)
+        .Photos(_) => {}
+        .Empty => {
+            draw_app_icon(mut v, "app-icon", app, apps, images, (f.w - 36.0) / 2.0, 18.0, 36.0)
+            if mark is .Some(m) { put_mark(mut v, m, f.w - f.pad, f.h - 24.0, ink) }
+        }
+    }
+    if warning is .Some(text) {
+        let y: f32 = if view.is_empty() { f.h - 39.0 } else { f.h - 14.0 }
+        put_line(mut v, "face-warning", text, f.pad, y, f.inner, 10.0, ui.FACE_REGULAR, ui.TextAlign.Left, ink)
+    }
+}
+
+/// The provider's symbol, name and unread mark along the bottom.
+priv fn draw_face_footer(mut v: ui.View<TilesMsg>, f: TileFrame, brand: str, glyph: str, mark: Option<core.Mark>, ink: ui.Color) {
+    let x: f32 = if f.medium { 6.0 } else { 12.0 }
+    let size: f32 = if f.medium { 14.0 } else { 15.0 }
+    let top = f.h - 27.0
+    let room = f.w - 2.0 * x - size - 4.0 - if mark.is_some() { 30.0 } else { 0.0 }
+    let font: f32 = if f.medium && brand.len() > 10u64 { 9.5 } else { 11.5 }
+    put_glyph(mut v, "foot-glyph", glyph, x, top + 4.0, size, ui.Color.with_alpha(ink, 0.9))
+    put_line(mut v, "foot-brand", brand, x + size + 4.0, top + 3.0, room, font, ui.FACE_REGULAR, ui.TextAlign.Left, ui.Color.with_alpha(ink, 0.86))
+    if mark is .Some(m) { put_mark(mut v, m, f.w - x, top, ink) }
+}
+
+/// A hairline across the tile, 12 points in from both sides.
+priv fn put_rule(mut v: ui.View<TilesMsg>, key: str, w: f32, y: f32, ink: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(ink) })
+    put_box(mut v, key, 12.0, y, w - 24.0, 1.0, st)
+}
+
+/// A temperature without its unit: `21°C` is `21°`.
+pub fn weather_short_temp(text: str) -> str {
+    if text.ends_with("C") || text.ends_with("F") { return text[0u64..text.len() - 1u64] }
+    text.clone()
+}
+
+priv fn draw_weather_face(mut v: ui.View<TilesMsg>, f: TileFrame, forecast: core.Forecast) {
+    let white = color_rgb(0xFFFFFFu32)
+    let (_, _, glyph) = tile_sky(forecast.weather_code)
+    let temp = weather_short_temp(forecast.temp)
+    let chars: u64 = 0u64
+    for c in temp.chars() {
+        let _ = c
+        chars += 1u64
+    }
+    let long = chars > 3u64
+    let y = f.pick(7.0, 14.0, 21.0)
+    let full = f.pick(32.0, 38.0, 44.0)
+    let size = if long { full * 0.78 } else { full }
+    put_line(mut v, "temp", temp, f.pad, y, if f.medium { 74.0 } else { 100.0 }, size, ui.FACE_LIGHT, ui.TextAlign.Left, white)
+    let icon = f.pick(22.0, 30.0, 38.0)
+    put_glyph(mut v, "sky", glyph, f.pick(f.w - 31.0, if long { 80.0 } else { 70.0 }, f.w - 56.0), y + 7.0, icon, white)
+
+    let wide = !f.medium && !f.large
+    let text_x: f32 = if wide { 111.0 } else { f.pad }
+    put_line(mut v, "condition", forecast.condition, text_x, f.pick(53.0, 22.0, 83.0), if wide { 108.0 } else { f.inner }, f.pick(12.0, 13.0, 15.0), ui.FACE_REGULAR, ui.TextAlign.Left, white)
+    if !f.medium {
+        put_line(mut v, "range", forecast.range, text_x, f.pick(0.0, 43.0, 105.0), 109.0, 12.0, ui.FACE_REGULAR, ui.TextAlign.Left, ui.Color.with_alpha(white, 0.85))
+    }
+    if f.large && !forecast.hours.is_empty() {
+        put_rule(mut v, "hours-rule", f.w, 133.0, ui.Color.with_alpha(white, 0.18))
+        let col = f.inner / forecast.hours.len().to_f32()
+        for i in 0..forecast.hours.len() {
+            let x = f.pad + col * i.to_f32()
+            put_line(mut v, "hour-$i", forecast.hours[i].0, x, 147.0, col, 11.0, ui.FACE_REGULAR, ui.TextAlign.Center, ui.Color.with_alpha(white, 0.78))
+            put_line(mut v, "hour-temp-$i", forecast.hours[i].1, x, 165.0, col, 14.0, ui.FACE_REGULAR, ui.TextAlign.Center, white)
+        }
+    }
+    put_line(mut v, "city", forecast.city, f.pad, f.h - 24.0, if f.medium { f.inner } else { f.inner - 69.0 }, 12.0, ui.FACE_MEDIUM, ui.TextAlign.Left, white)
+    put_line(mut v, "source", "Open-Meteo", f.w - f.pad - 65.0, if f.medium { f.h - 13.0 } else { f.h - 22.0 }, 65.0, if f.medium { 8.5 } else { 10.0 }, ui.FACE_REGULAR, ui.TextAlign.Right, ui.Color.with_alpha(white, 0.6))
+}
+
+priv fn draw_mail_face(
+    mut v: ui.View<TilesMsg>,
+    f: TileFrame,
+    view: core.TileSnapshot,
+    unread: u32,
+    app: TileApp,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+    mark: Option<core.Mark>,
+    ink: ui.Color,
+    clock: TileClock,
+) {
+    draw_face_footer(mut v, f, "Outlook", "\u{E715}", mark, ink)
+    if unread == 0u32 || view.messages.is_empty() {
+        let side: f32 = if f.large { 72.0 } else { 42.0 }
+        draw_app_icon(mut v, "app-icon", app, apps, images, (f.w - side) / 2.0, if f.large { 60.0 } else { 21.0 }, side)
+        return
+    }
+    let shown = std.num.min(view.messages.len(), if f.large { 3u64 } else { 1u64 })
+    for i in 0..shown {
+        let y = f.pad + i.to_f32() * 62.0
+        if i > 0u64 { put_rule(mut v, "mail-rule-$i", f.w, y - 7.0, ui.Color.with_alpha(ink, 0.14)) }
+        if f.large && view.messages[i].received is .Some(at) {
+            put_line(mut v, "mail-age-$i", mail_age(at, clock), f.w - f.pad - 47.0, y + 2.0, 47.0, 11.0, ui.FACE_REGULAR, ui.TextAlign.Right, ui.Color.with_alpha(ink, 0.68))
+        }
+        put_line(mut v, "mail-from-$i", view.messages[i].sender, f.pad, y, f.inner - if f.large { 49.0 } else { 0.0 }, if f.medium { 12.0 } else { 13.5 }, ui.FACE_MEDIUM, ui.TextAlign.Left, ink)
+        put_two_lines(mut v, "mail-subject-$i", view.messages[i].subject, f.pad, y + 19.0, f.inner, if f.medium { 11.5 } else { 12.5 }, ui.FACE_REGULAR, ui.Color.with_alpha(ink, 0.88))
+    }
+}
+
+/// How long ago a message came, or its time when that was over an hour ago.
+pub fn mail_age(at: u64, clock: TileClock) -> str {
+    if clock.epoch == 0u64 { return "" }
+    let minutes = if clock.epoch > at { (clock.epoch - at) / 60u64 } else { 0u64 }
+    if minutes < 60u64 { return "${std.num.max(minutes, 1u64)}m" }
+    clock.time_of(at)
+}
+
+/// Weekday, day of the month and what comes next. `none` stands in for the events when none are left.
+priv fn draw_calendar_face(
+    mut v: ui.View<TilesMsg>,
+    f: TileFrame,
+    events: [core.GraphEvent],
+    none: str,
+    mark: Option<core.Mark>,
+    ink: ui.Color,
+    clock: TileClock,
+) {
+    draw_face_footer(mut v, f, "Calendar", "\u{E787}", mark, ink)
+    let muted = ui.Color.with_alpha(ink, 0.86)
+    let room: u64 = if f.large { 4u64 } else { 1u64 }
+    let next: Vec<core.GraphEvent> = []
+    for e in events {
+        if e.end <= clock.epoch { continue }
+        if next.len() == room { break }
+        next.push(e.clone())
+    }
+    let wide = !f.medium && !f.large
+    let soon = f.medium && !next.is_empty() && clock.epoch > 0u64 && next[0].start <= clock.epoch + 3600u64
+    if !soon {
+        let weekday = clock.weekday()
+        let shown = if wide && clock.known() { weekday[0u64..3u64].clone() } else { weekday.clone() }
+        put_line(mut v, "weekday", shown, f.pad, f.pad, if wide { 46.0 } else { f.inner }, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left, muted)
+        if clock.known() {
+            put_line(mut v, "day", "${clock.bar.day}", f.pad, f.pad + 14.0, 60.0, if f.medium { 36.0 } else { 34.0 }, ui.FACE_LIGHT, ui.TextAlign.Left, ink)
+        }
+    }
+    if next.is_empty() {
+        if !f.medium {
+            put_line(mut v, "no-events", none, if f.large { f.pad } else { 67.0 }, if f.large { 88.0 } else { 30.0 }, f.w - 80.0, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left, muted)
+        }
+        return
+    }
+    if f.medium && !soon { return }
+    for i in 0..next.len() {
+        let e = next[i].clone()
+        let title = e.title.clone() ?? "Busy"
+        if f.large {
+            let y = 80.0 + i.to_f32() * 28.0
+            let time_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(ink, 0.48)) })
+            put_line(mut v, "event-time-$i", if e.all_day { "All day" } else { clock.time_of(e.start) }, f.pad, y, 51.0, 12.0, ui.FACE_REGULAR, ui.TextAlign.Left, muted)
+            put_box(mut v, "event-bar-$i", 67.0, y + 1.0, 2.0, 16.0, time_st)
+            put_line(mut v, "event-title-$i", title, 77.0, y, f.w - 89.0, 12.5, ui.FACE_REGULAR, ui.TextAlign.Left, ink)
+        } else {
+            let x: f32 = if f.medium { f.pad } else { 67.0 }
+            let w = f.w - x - f.pad
+            put_two_lines(mut v, "event-title", title, x, f.pad, w, if f.medium { 12.0 } else { 13.5 }, ui.FACE_MEDIUM, ink)
+            put_line(mut v, "event-range", calendar_range(e, clock), x, if f.medium { 47.0 } else { 48.0 }, w, 12.0, ui.FACE_REGULAR, ui.TextAlign.Left, muted)
+            if clock.epoch > 0u64 {
+                let left = e.countdown(clock.epoch).replace("Starts in ", "In ")
+                put_line(mut v, "event-left", left, x, if f.medium { 64.0 } else { 65.0 }, w, 11.0, ui.FACE_REGULAR, ui.TextAlign.Left, ui.Color.with_alpha(ink, 0.75))
             }
         }
-        .Mail => {
-            v.col("mail-face", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Start, justify: .SpaceBetween }) { mut v =>
-                v.col("mail-top", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.text("mail-title", "Inbox", title_st)
-                    let unread = match mark {
-                        .Some(core.Mark.Count(n)) => "${n} unread"
-                        .Some(core.Mark.Dot) => "New messages"
-                        .None => "No new mail"
-                    }
-                    v.text("mail-sub", unread, sub_st)
-                }
-                v.text("mail-from", "Mail", sub_st)
-            }
+    }
+}
+
+priv fn calendar_range(e: core.GraphEvent, clock: TileClock) -> str {
+    if e.all_day { return "Today" }
+    let from = clock.time_of(e.start)
+    if from.is_empty() { return "" }
+    "${from}–${clock.time_of(e.end)}"
+}
+
+priv fn draw_todo_face(
+    mut v: ui.View<TilesMsg>,
+    f: TileFrame,
+    s: core.TodoSummary,
+    light: bool,
+    mark: Option<core.Mark>,
+    ink: ui.Color,
+    clock: TileClock,
+) {
+    // Medium shows the count itself, so its footer has no mark.
+    let foot_mark: Option<core.Mark> = if f.medium { .None } else { mark }
+    draw_face_footer(mut v, f, "To-do or not to do", "\u{E73E}", foot_mark, ink)
+    let warm = if light { color_rgb(0x9D4900u32) } else { color_rgb(0xFFB454u32) }
+    let overdue = s.overdue_count > 0u32
+    put_line(mut v, "todo-label", s.label, f.pad, if f.medium { 6.0 } else { 8.0 }, if f.medium || !overdue { f.inner } else { f.inner - 80.0 }, 13.0, ui.FACE_MEDIUM, ui.TextAlign.Left, ink)
+    if overdue {
+        let text = "${s.overdue_count} overdue"
+        if f.medium {
+            put_line(mut v, "todo-overdue", text, f.pad, 61.0, f.inner, 11.0, ui.FACE_REGULAR, ui.TextAlign.Left, warm)
+        } else {
+            put_line(mut v, "todo-overdue", text, f.w - f.pad - 82.0, 9.0, 82.0, 11.5, ui.FACE_REGULAR, ui.TextAlign.Right, warm)
         }
-        .Calendar => {
-            let big_st = tile_text_style(mut v, ink, if w <= 110.0 { 20.0 } else { 26.0 }, ui.FACE_SEMIBOLD)
-            v.col("calendar-face", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center, justify: .Center }) { mut v =>
-                v.text("calendar-day", calendar_weekday(now_ns), big_st)
-                v.text("calendar-sub", "Today · No events", sub_st)
-            }
-        }
-        .ToDo => {
-            v.col("todo-face", ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Start, justify: .SpaceBetween }) { mut v =>
-                v.col("todo-top", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.text("todo-title", "Tasks", title_st)
-                    let due = match mark {
-                        .Some(core.Mark.Count(n)) => "${n} tasks due"
-                        .Some(core.Mark.Dot) => "Tasks need attention"
-                        .None => "All caught up"
-                    }
-                    v.text("todo-sub", due, sub_st)
-                }
-                v.text("todo-foot", "Microsoft To Do", sub_st)
-            }
-        }
-        .NowPlaying => {
-            let bar_st = v.style(ui.Style {
-                bg: .Some(ui.Color.with_alpha(ink, 0.35)),
-                radius: 2.0,
-            })
-            let fill_st = v.style(ui.Style {
-                bg: .Some(ui.Color.with_alpha(ink, 0.92)),
-                radius: 2.0,
-            })
-            v.col("np-face", ui.Box { w: .Fill, h: .Fill, gap: 3.0, align: .Start, justify: .SpaceBetween }) { mut v =>
-                v.col("np-top", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.text("np-title", "Now Playing", title_st)
-                    v.text("np-track", "${app_name} mix", sub_st)
-                }
-                v.stack("np-bar", ui.Box { w: .Fill, h: .Fixed(3.0) }) { mut v =>
-                    v.rect("np-track-bg", ui.Box { w: .Fill, h: .Fixed(3.0), style: bar_st })
-                    v.row("np-fill-row", ui.Box { w: .Fill, h: .Fixed(3.0), justify: .Start }) { mut v =>
-                        v.rect("np-fill", ui.Box { w: .Fixed((w - 24.0) * 0.45), h: .Fixed(3.0), style: fill_st })
-                    }
-                }
-                v.text("np-provider", app_name, sub_st)
-            }
-        }
-        .Photos => {
-            let a = v.style(ui.Style { bg: .Some(color_rgba(app_color, 0.92)), radius: 4.0 })
-            let b = v.style(ui.Style { bg: .Some(color_rgba(0xFFFFFFu32, 0.42)), radius: 4.0 })
-            let c = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(pal.accent, 0.85)), radius: 4.0 })
-            v.col("photos-face", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Start, justify: .SpaceBetween }) { mut v =>
-                v.col("photos-top", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.text("photos-title", "Photos", title_st)
-                    v.text("photos-sub", "Recent memories", sub_st)
-                }
-                v.row("photos-strip", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 4.0, align: .Center }) { mut v =>
-                    v.rect("photo-a", ui.Box { w: .Fill, h: .Fixed(22.0), style: a })
-                    v.rect("photo-b", ui.Box { w: .Fill, h: .Fixed(22.0), style: b })
-                    v.rect("photo-c", ui.Box { w: .Fill, h: .Fixed(22.0), style: c })
-                }
-            }
-        }
-        .Plain => {
-            let _ = h
-            let _ = tile
-            v.text("face-name", app_name, title_st)
-        }
+    }
+    if f.medium || s.upcoming.is_empty() {
+        let text = if f.medium { "${s.open_count}" } else { s.signal(true) }
+        put_line(mut v, "todo-count", text, f.pad, f.pick(17.0, 31.0, 75.0), f.inner, f.pick(34.0, 24.0, 34.0), ui.FACE_LIGHT, ui.TextAlign.Left, ink)
+        return
+    }
+    let shown = std.num.min(s.upcoming.len(), if f.large { 5u64 } else { 2u64 })
+    for i in 0..shown {
+        let task = s.upcoming[i].clone()
+        let y: f32 = if f.large { 39.0 + 32.0 * i.to_f32() } else { 32.0 + 24.0 * i.to_f32() }
+        let color = if task.overdue { warm } else { ui.Color.with_alpha(ink, 0.75) }
+        let due = task.due_label.clone() ?? ""
+        if !due.is_empty() { due = core.todo_due_label(due, clock.date()) }
+        let space: f32 = if due.is_empty() { 0.0 } else if due.len() > 8u64 { 79.0 } else { 61.0 }
+        if f.large && i > 0u64 { put_rule(mut v, "todo-rule-$i", f.w, y - 7.0, ui.Color.with_alpha(ink, 0.12)) }
+        let ring_st = v.style(ui.Style { border: .Some(color), border_w: 1.3, radius: 3.5 })
+        put_box(mut v, "todo-ring-$i", f.pad, y + 5.0, 7.0, 7.0, ring_st)
+        put_line(mut v, "todo-title-$i", task.title, f.pad + 14.0, y, f.inner - 17.0 - space, 12.5, ui.FACE_REGULAR, ui.TextAlign.Left, ink)
+        put_line(mut v, "todo-due-$i", due, f.w - f.pad - space, y + 1.0, space, 11.0, ui.FACE_REGULAR, ui.TextAlign.Right, color)
+    }
+}
+
+/// How much of a song has played, from 0 to 1. It moves on between two readings.
+pub fn media_progress(m: core.MediaTrack, checked_ns: u64, now_ns: u64) -> f32 {
+    if m.duration_ms == 0u64 { return 0.0 }
+    let since = if m.playing && now_ns > checked_ns { (now_ns - checked_ns) / 1000000u64 } else { 0u64 }
+    let at = std.num.min(m.position_ms + since, m.duration_ms)
+    (at.to_f64() / m.duration_ms.to_f64()).to_f32()
+}
+
+priv fn draw_media_face(
+    mut v: ui.View<TilesMsg>,
+    f: TileFrame,
+    view: core.TileSnapshot,
+    m: core.MediaTrack,
+    app: TileApp,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+    now_ns: u64,
+) {
+    let white = color_rgb(0xFFFFFFu32)
+    let soft = ui.Color.with_alpha(white, 0.9)
+    let x: f32 = if f.medium { 7.0 } else { 14.0 }
+    let icon_x: f32 = if f.medium || f.large { x } else { f.w - 26.0 }
+    let icon_y: f32 = if f.large { 12.0 } else { 7.0 }
+    let has_icon = false
+    if app.index is .Some(i) { has_icon = images.get_view(apps[i].key).is_some() }
+    if has_icon {
+        draw_app_icon(mut v, "app-icon", app, apps, images, icon_x, icon_y, 14.0)
+    } else {
+        put_glyph(mut v, "media-note", "\u{E8D6}", icon_x, icon_y, 14.0, white)
+    }
+    if f.large {
+        put_line(mut v, "media-source", m.source.display_label(m.source_app), x + 19.0, 11.0, 120.0, 11.5, ui.FACE_REGULAR, ui.TextAlign.Left, soft)
+    }
+    let y = f.pick(25.0, 9.0, f.h - 119.0)
+    let wide = !f.medium && !f.large
+    put_line(mut v, "media-title", m.title, x, y, f.w - 2.0 * x - if wide { 20.0 } else { 0.0 }, f.pick(12.5, 16.0, 20.0), ui.FACE_MEDIUM, ui.TextAlign.Left, white)
+    put_line(mut v, "media-artist", m.artist, x, y + f.pick(17.0, 23.0, 28.0), f.w - 2.0 * x, f.pick(11.5, 13.0, 14.0), ui.FACE_REGULAR, ui.TextAlign.Left, soft)
+
+    let buttons: Vec<(str, f32)> = []
+    if view.actions.contains(core.TileAction.SpotifyPrevious) { buttons.push(("\u{E892}", 15.0)) }
+    if view.actions.contains(core.TileAction.SpotifyPlay) { buttons.push(("\u{E768}", 19.0)) }
+    if view.actions.contains(core.TileAction.SpotifyPause) { buttons.push(("\u{E769}", 19.0)) }
+    if view.actions.contains(core.TileAction.SpotifyNext) { buttons.push(("\u{E893}", 15.0)) }
+    let step: f32 = if f.medium { 33.0 } else { 40.0 }
+    let left = (f.w - step * buttons.len().to_f32()) / 2.0
+    let cy: f32 = if f.large { f.h - 42.0 } else { f.h - 35.0 }
+    for i in 0..buttons.len() {
+        let size = buttons[i].1
+        put_glyph(mut v, "media-button-$i", buttons[i].0, left + i.to_f32() * step + (step - size) / 2.0, cy + (32.0 - size) / 2.0, size, white)
+    }
+    if m.duration_ms > 0u64 {
+        let w = f.w - 2.0 * x
+        let rail_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(white, 0.33)), radius: 1.5 })
+        let done_st = v.style(ui.Style { bg: .Some(white), radius: 1.5 })
+        put_box(mut v, "media-rail", x, cy - 9.0, w, 3.0, rail_st)
+        put_box(mut v, "media-done", x, cy - 9.0, w * media_progress(m, view.checked_ns, now_ns), 3.0, done_st)
     }
 }
 
@@ -836,255 +1446,177 @@ pub fn badge_text_of(mark: core.Mark) -> str {
     }
 }
 
+/// The unread pill in the top right corner of a folder `width` points wide.
 priv fn draw_badge(mut v: ui.View<TilesMsg>, mark: core.Mark, width: f32) {
-    match mark {
-        .Dot => {
-            let dot_st = v.style(ui.Style {
-                bg: .Some(color_rgb(BADGE_BG)),
-                border: .Some(color_rgb(0xFFFFFFu32)),
-                border_w: 2.0,
-                radius: 7.0,
-            })
-            v.rect("badge-dot", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: dot_st })
-        }
-        .Count(_) => {
-            let text = badge_text_of(mark)
-            let bw = if text.len() >= 3u64 { 34.0 } else { 26.0 }
-            let bh = if width <= core.UNIT { 18.0 } else { 22.0 }
-            let pill_st = v.style(ui.Style {
-                bg: .Some(color_rgb(BADGE_BG)),
-                border: .Some(color_rgb(0xFFFFFFu32)),
-                border_w: 2.0,
-                radius: bh / 2.0,
-                pad: ui.Insets.xy(4.0, 1.0),
-                shadow_blur: 4.0,
-                shadow_dy: 2.0,
-                shadow_alpha: 0.25,
-            })
-            let txt_st = tile_text_style(mut v, color_rgb(0xFFFFFFu32), 11.0, ui.FACE_SEMIBOLD)
-            v.col("badge-pill", ui.Box { w: .Fixed(bw), h: .Fixed(bh), align: .Center, justify: .Center, style: pill_st }) { mut v =>
-                v.text("badge-text", text, txt_st)
-            }
-        }
-    }
+    let text = badge_text_of(mark)
+    let bw: f32 = if text.is_empty() { 14.0 } else if text.len() >= 3u64 { 34.0 } else { 26.0 }
+    let bh: f32 = if text.is_empty() { 14.0 } else if width <= core.UNIT { 18.0 } else { 22.0 }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(color_rgb(BADGE_BG)),
+        border: .Some(color_rgb(0xFFFFFFu32)),
+        border_w: 2.0,
+        radius: bh / 2.0,
+    })
+    let x = width - bw - 4.0
+    put_box(mut v, "badge-pill", x, 4.0, bw, bh, pill_st)
+    put_line(mut v, "badge-text", text, x, 4.0 + (bh - 16.0) / 2.0, bw, 11.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center, color_rgb(0xFFFFFFu32))
 }
 
 // Folder tile rendering -----------------------------------------------------
 
 priv fn draw_folder_tile(
     mut v: ui.View<TilesMsg>,
-    pal: Palette,
+    scene: TileScene,
     folder: core.FolderTile,
     apps: [core.App],
     images: Map<str, ui.ImageId>,
     editor: EditorState,
     attention: core.AttentionFeed,
-    now_ns: u64,
     targets: [EditorFocusRect],
 ) {
     let id = folder.layout.instance_id.clone()
     let size = folder.layout.size
     let (w, h) = size.pixels()
-    let (fill, edge, ink) = folder_palette(folder.clone(), pal.dark, pal)
-    let mark = folder_aggregate_mark(folder.clone(), attention, now_ns)
-    let selected = editor.editing && editor.selected_contains(id.clone())
-    let hotspot = tile_drag_highlight(editor.clone(), id.clone())
-    let is_open = opt_str_eq(editor.open.clone(), id.clone())
-    let border = if selected || hotspot || is_open { pal.accent } else { edge }
-    let border_w = if selected || hotspot { 2.0 } else { 1.0 }
-    let folder_st = v.style(ui.Style {
-        bg: .Some(fill),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        border: .Some(border),
-        hover_border: .Some(pal.accent),
-        border_w: border_w,
-        radius: TILE_RADIUS,
-        clip_children: true,
-        shadow_blur: 6.0,
-        shadow_dy: 2.0,
-        shadow_alpha: 0.14,
-    })
-
-    v.stack("folder-$id", ui.Box { w: .Fixed(w), h: .Fixed(h), style: folder_st }) { mut v =>
-        if is_open {
-            let chev_st = tile_text_style(mut v, ink, 22.0, ui.FACE_SEMIBOLD)
-            v.col("folder-open", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                v.text("folder-chevron", "⌃", chev_st)
-            }
-        } else {
-            draw_folder_preview(mut v, folder.clone(), size, apps, images, pal, ink)
-            if mark is .Some(m) {
-                v.col("badge-layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets.all(4.0) }) { mut v =>
-                    draw_badge(mut v, m, w)
-                }
-            }
-            if size != core.TileSize.Small {
-                let cap_st = tile_text_style(mut v, ink, 12.0, ui.FACE_REGULAR)
-                v.col("folder-caption-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
-                    v.text("folder-caption", folder.label, cap_st)
-                }
-            }
+    let pal = scene.pal
+    let (fill, edge, ink) = folder_palette(folder, pal.dark, pal)
+    let mark = folder_aggregate_mark(folder, attention, scene.now_ns)
+    let is_open = opt_str_eq(editor.open, id)
+    let name = if folder.label.is_empty() { "Folder" } else { folder.label.clone() }
+    let skin = tile_skin(if is_open { ui.Color.with_alpha(fill, 0.82) } else { fill }, ink, edge)
+    skin.shadow = if is_open { 0.0 } else { 0.08 }
+    if folder.color == core.FolderColor.Default {
+        skin.hover = ui.Color.with_alpha(pal.fg, 0.06)
+        if editor.tile_style == core.TileStyle.BackgroundImage && !is_open {
+            skin.top = color_rgba(0x000000u32, 0.18)
+            skin.bottom = color_rgba(0x000000u32, 0.52)
+            skin.edge = color_rgba(0xFFFFFFu32, 0.14)
+            skin.ink = color_rgb(0xFFFFFFu32)
         }
-        if selected {
-            v.col("folder-check-layer", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets.all(4.0) }) { mut v =>
-                let check_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 9.0 })
-                v.col("folder-check", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: check_st }) { mut v =>
-                    let check_txt = tile_text_style(mut v, pal.accent_fg, 11.0, ui.FACE_SEMIBOLD)
-                    v.text("check-glyph", "✓", check_txt)
-                }
-            }
-        }
-        if tile_folder_target(editor, id) { draw_folder_drop_ring(mut v, pal) }
     }
-    let click_msg = if editor.editing { TilesMsg.Select(id.clone()) } else { TilesMsg.Activate(id.clone()) }
-    v.on_click(move click_msg)
-    let drag_id = id.clone()
-    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d) })
-    tiles_on_menu(mut v, id)
-    let _ = h
+
+    let g = open_tile(mut v, "folder-$id", w, h, skin)
+    if is_open {
+        put_glyph(mut v, "folder-chevron", "\u{E70E}", (w - 22.0) / 2.0, (h - 22.0) / 2.0, 22.0, skin.ink)
+    } else {
+        draw_folder_preview(mut v, folder, apps, images)
+        if size != core.TileSize.Small {
+            put_line(mut v, "folder-caption", folder.label, 6.0, h - 24.0, w - 12.0, 12.0, ui.FACE_REGULAR, ui.TextAlign.Center, skin.ink)
+        }
+        if mark is .Some(m) { draw_badge(mut v, m, w) }
+    }
+    close_tile(mut v, move g, pal, editor, id, w, h, skin.edge)
+    let label = if is_open {
+        "Collapse $name"
+    } else if mark.is_some() {
+        "$name, folder, ${folder.children.len()} items, needs attention"
+    } else {
+        "$name, folder, ${folder.children.len()} items"
+    }
+    tiles_on_press(mut v, id, label, editor, targets)
 }
 
-priv fn folder_preview_dims(size: core.TileSize) -> (u64, f32, f32) {
+/// Columns, icon side, gap and top of the icons on a closed folder.
+priv fn folder_preview_dims(size: core.TileSize) -> (u64, f32, f32, f32) {
     match size {
-        .Small => (2u64, 20.0, 2.0)
-        .Medium => (2u64, 29.0, 5.0)
-        .Wide => (4u64, 30.0, 8.0)
-        .Large => (4u64, 36.0, 9.0)
+        .Small => (2u64, 20.0, 2.0, 17.0)
+        .Medium => (2u64, 29.0, 5.0, 12.0)
+        .Wide => (4u64, 30.0, 8.0, 10.0)
+        .Large => (4u64, 36.0, 9.0, 12.0)
     }
 }
 
-priv fn draw_folder_preview(
-    mut v: ui.View<TilesMsg>,
-    folder: core.FolderTile,
-    size: core.TileSize,
-    apps: [core.App],
-    images: Map<str, ui.ImageId>,
-    pal: Palette,
-    ink: ui.Color,
-) {
-    let (cols, icon_side, gap) = folder_preview_dims(size)
-    let cap = tile_capacity(size)
-    let n = std.num.min(folder.children.len(), cap)
-    let nrows = (n + cols - 1u64) / cols
-    let has_caption = size != core.TileSize.Small
-    let body_st = v.style(ui.Style {
-        pad: if has_caption { ui.Insets.xy(4.0, 8.0) } else { ui.Insets.all(4.0) },
-    })
-    v.col("folder-body", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center, style: body_st }) { mut v =>
-        for r in 0..nrows {
-            v.row_at("folder-row", r, ui.Box { w: .Hug, h: .Hug, gap: gap, align: .Center, justify: .Center }) { mut v =>
-                for c in 0..cols {
-                    let idx = r * cols + c
-                    if idx < n {
-                        let child = folder.children[idx].clone()
-                        let aidx = tiles_app_index(apps, child.key.clone())
-                        v.col_at("folder-cell", idx, ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
-                            draw_folder_child_icon(mut v, idx, aidx, apps, images, child.key.clone(), icon_side, pal)
-                        }
-                    }
-                }
-            }
-        }
-        if has_caption && n == 0u64 {
-            let cap_st = tile_text_style(mut v, ink, 11.0, ui.FACE_REGULAR)
-            v.text("folder-empty", "Empty", cap_st)
-        }
+/// Where the first `count` icons go on a closed folder, and their side. A single row is centered
+/// over the name.
+pub fn folder_preview_layout(size: core.TileSize, count: u64) -> (Vec<(f32, f32)>, f32) {
+    let (w, h) = size.pixels()
+    let (cols, side, gap, first) = folder_preview_dims(size)
+    let n = std.num.min(count, tile_capacity(size))
+    let top = first
+    if n <= cols && size != core.TileSize.Small { top = std.f32.round((h - 24.0 - side) / 2.0) }
+    let left = std.f32.round((w - (side + gap) * std.num.min(cols, n).to_f32() + gap) / 2.0)
+    let at: Vec<(f32, f32)> = []
+    for i in 0..n {
+        at.push((left + (i % cols).to_f32() * (side + gap), top + (i / cols).to_f32() * (side + gap)))
     }
+    (move at, side)
 }
 
-priv fn draw_folder_child_icon(
-    mut v: ui.View<TilesMsg>,
-    idx: u64,
-    aidx: Option<u64>,
-    apps: [core.App],
-    images: Map<str, ui.ImageId>,
-    key: str,
-    side: f32,
-    pal: Palette,
-) {
-    match aidx {
-        .Some(i) => {
-            let img_key = apps[i].key.clone()
-            match images.get_view(img_key) {
-                .Some(img) => v.image("folder-child-icon", ui.Size { w: side, h: side }, img.to_owned())
-                .None => draw_placeholder(mut v, apps[i].source.name, apps[i].color, side, pal)
-            }
-        }
-        .None => draw_placeholder(mut v, key, 0x136197u32, side, pal)
+priv fn draw_folder_preview(mut v: ui.View<TilesMsg>, folder: core.FolderTile, apps: [core.App], images: Map<str, ui.ImageId>) {
+    let (at, side) = folder_preview_layout(folder.layout.size, folder.children.len())
+    for i in 0..at.len() {
+        let app = tile_app(folder.children[i], apps)
+        draw_app_icon(mut v, "preview-$i", app, apps, images, at[i].0, at[i].1, side)
     }
-    let _ = idx
 }
 
 // Expanded inline folder tray -----------------------------------------------
 
+/// The open folder's name and tiles, `w` x `h` points.
 priv fn draw_folder_tray(
     mut v: ui.View<TilesMsg>,
-    pal: Palette,
+    scene: TileScene,
     board: core.BoardState,
     folder: core.FolderTile,
+    w: f32,
+    h: f32,
     apps: [core.App],
     images: Map<str, ui.ImageId>,
     editor: EditorState,
     attention: core.AttentionFeed,
-    now_ns: u64,
+    live: core.LiveTiles,
     targets: [EditorFocusRect],
 ) {
+    let pal = scene.pal
     let fid = folder.layout.instance_id.clone()
-    let tray_st = v.style(ui.Style {
-        bg: .Some(pal.surface_alt),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 10.0,
-        pad: ui.Insets.all(TRAY_PAD),
-        shadow_blur: 8.0,
-        shadow_dy: 2.0,
-        shadow_alpha: 0.10,
+    let head_st = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.055)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
+        radius: 3.0,
     })
-    let title_st = tile_text_style(mut v, pal.fg, 13.0, ui.FACE_SEMIBOLD)
-    let sub_st = tile_text_style(mut v, pal.muted, 12.0, ui.FACE_REGULAR)
-    let btn_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        border: .Some(pal.border),
-        border_w: 1.0,
-        radius: 6.0,
-        pad: ui.Insets.xy(10.0, 5.0),
-        color: .Some(pal.fg),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-    })
-    v.col("folder-tray-$fid", ui.Box { w: .Fill, h: .Fixed(folder_tray_height(folder, board.columns)), gap: TRAY_GAP, style: tray_st }) { mut v =>
-        v.row("tray-head", ui.Box { w: .Fill, h: .Fixed(BOARD_FIELD_H), gap: 8.0, align: .Center }) { mut v =>
-            if editor.renaming && opt_str_eq(editor.open.clone(), fid.clone()) {
-                v.field(
-                    "rename-field",
-                    "Folder name",
-                    editor.rename_text.clone(),
-                    ui.FieldSpec {},
-                    { move text => TilesMsg.RenameChanged(text) },
+    v.stack("folder-tray-$fid", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if editor.renaming && editor.editing_group.is_none() {
+            draw_name_field(mut v, pal, "rename-field", "Folder name", editor.rename_text, w, HEADER)
+        } else {
+            let unnamed = folder.label.is_empty()
+            v.stack("tray-head", ui.Box { w: .Fixed(w), h: .Fixed(HEADER), style: head_st }) { mut v =>
+                put_line(
+                    mut v,
+                    "tray-title",
+                    if unnamed { "Name folder" } else { folder.label.clone() },
+                    0.0,
+                    7.0,
+                    w,
+                    14.0,
+                    ui.FACE_SEMIBOLD,
+                    ui.TextAlign.Left,
+                    if unnamed { pal.muted } else { pal.fg },
                 )
-                v.button_styled("rename-commit", "Done", btn_st, TilesMsg.CommitRename)
-            } else {
-                let label = if folder.label.is_empty() { "Folder" } else { folder.label.clone() }
-                v.text("tray-title", label, title_st)
-                v.text("tray-count", "${folder.children.len()} apps", sub_st)
-                v.spacer("tray-gap", .Fill, .Fixed(1.0))
-                v.button_styled("tray-rename", "Rename", btn_st, TilesMsg.BeginRename(fid.clone()))
-                v.button_styled("tray-close", "Close", btn_st, TilesMsg.CloseFolder)
             }
+            v.on_click(TilesMsg.BeginRename(fid.clone()))
+            v.describe_click_label("Rename folder")
         }
-        let rows = pack_app_rows(folder.children.clone(), board.columns)
-        if rows.len() == 0u64 {
-            v.text_box("tray-empty", "This folder is empty.", .Fill, .Fixed(TRAY_EMPTY_H), sub_st)
+        let grid = placements_of_folder(folder, board.columns)
+        if grid.is_empty() {
+            put_line(mut v, "tray-empty", "This folder is empty.", 0.0, CONTENT + 16.0, w, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left, pal.muted)
         }
-        for ri in 0..rows.len() {
-            let row = rows[ri].clone()
-            v.row_at("tray-row", ri, ui.Box { w: .Fill, h: .Hug, gap: core.GAP, align: .Start }) { mut v =>
-                for k in 0..row.len() {
-                    let child = folder.children[row[k]].clone()
-                    draw_app_tile(mut v, pal, child, apps, images, editor.clone(), attention, now_ns, targets)
+        for pi in 0..grid.len() {
+            let p = grid[pi].clone()
+            for ci in 0..folder.children.len() {
+                if folder.children[ci].layout.instance_id != p.instance_id { continue }
+                let pos_st = v.style(ui.Style {
+                    pad: ui.Insets {
+                        left: p.anchor_x.to_f32() * core.STEP,
+                        top: CONTENT + p.anchor_y.to_f32() * core.STEP,
+                        right: 0.0,
+                        bottom: 0.0,
+                        specified: true,
+                    },
+                    blocks_input: false,
+                })
+                v.col("child-pos-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
+                    draw_app_tile(mut v, scene, folder.children[ci], apps, images, editor, attention, live, targets)
                 }
+                break
             }
         }
     }
@@ -1160,8 +1692,11 @@ test "tile geometry, packing, faces and folder mark aggregation" {
     assert fill == pal.accent
     assert ink == pal.accent_fg
     let (tf, ti) = tile_style_fill(tile.clone(), 0x136197u32, core.TileStyle.IconColor, pal)
-    assert tf == color_rgba(0x136197u32, 0.92)
+    assert tf == color_rgb(0x136197u32)
     assert ti == color_rgb(0xFFFFFFu32)
+    // A light tile stays light in every style.
+    tile.surface = core.TileSurface.Light
+    assert tile_style_fill(tile, 0x136197u32, core.TileStyle.Accent, pal) == (color_rgb(0xFAFAFAu32), color_rgb(0x1A1A1Au32))
 }
 
 test "the board height adds up its headers, rows, groups and open tray" {
@@ -1171,21 +1706,22 @@ test "the board height adds up its headers, rows, groups and open tray" {
     let _ = b.pin("0123456789abcdef")
     let _ = b.pin("fedcba9876543210")
     let _ = b.pin("1111222233334444")
+    assert board_grid_width(b) == 690.0
     assert board_height(b, e) == 14.0 + 110.0 + 14.0
     let (rects, h) = tile_board_layout(b, e)
     assert h == board_height(b, e) && rects.len() == 3u64
     assert rects[0].x == 14.0 && rects[0].y == 14.0
-    assert rects[1].x == 14.0 + 116.0 && rects[1].w == 110.0
+    assert rects[1].x == 14.0 + 116.0 && rects[1].y == 14.0 && rects[1].w == 110.0
 
-    // Edit mode shows the group header; renaming makes it as tall as its field.
+    // Edit mode shows the group header, and renaming does not move the tiles.
     e.set_editing(true)
-    assert board_height(b, e) == 138.0 + GROUP_HEADER + core.GAP
+    assert board_height(b, e) == 138.0 + GROUP_CONTENT
     e.begin_rename_group(b, b.groups[0].id)
-    assert board_height(b, e) == 138.0 + BOARD_FIELD_H + core.GAP
+    assert board_height(b, e) == 138.0 + GROUP_CONTENT
     e.cancel_rename()
     e.set_editing(false)
 
-    // Four columns fit two Medium tiles, so the third wraps to a second row.
+    // Four columns fit two Medium tiles, so the third goes to a second row.
     b.columns = 4u16
     assert board_height(b, e) == 138.0 + 116.0
     b.columns = 12u16
@@ -1196,8 +1732,105 @@ test "the board height adds up its headers, rows, groups and open tray" {
     let fid = b.create_folder("a-0123456789abcdef", "a-fedcba9876543210") ?? ""
     let closed = board_height(b, e)
     e.open_folder(b, fid)
-    let tray = 2.0 * TRAY_PAD + BOARD_FIELD_H + TRAY_GAP + 110.0
-    assert board_height(b, e) == closed + core.GAP + tray
+    assert board_height(b, e) == closed + CONTENT + 110.0 + core.GAP
+    let .Some(f) = b.folder(fid) else { fail std.NotFound {} }
+    assert folder_tray_height(f, b.columns) == CONTENT + 110.0
+}
+
+priv fn tile_test_pin(id: str, size: core.TileSize, x: u16, y: u16) -> core.BoardItem {
+    let tile = core.AppTile.plain("0123456789abcdef", 0u64)
+    tile.layout = core.Placement { instance_id: id.clone(), anchor_x: x, anchor_y: y, size: size }
+    core.BoardItem.App(tile)
+}
+
+priv fn tile_test_rect(rects: [EditorFocusRect], id: str) -> (f32, f32, f32, f32) {
+    for i in 0..rects.len() {
+        if rects[i].id == id { return (rects[i].x, rects[i].y, rects[i].w, rects[i].h) }
+    }
+    (-1.0, -1.0, -1.0, -1.0)
+}
+
+test "tiles beside a Large tile fill both of its rows" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    let items: Vec<core.BoardItem> = []
+    items.push(tile_test_pin("large", core.TileSize.Large, 0u16, 0u16))
+    items.push(tile_test_pin("top", core.TileSize.Wide, 4u16, 0u16))
+    items.push(tile_test_pin("low", core.TileSize.Medium, 4u16, 2u16))
+    items.push(tile_test_pin("dot", core.TileSize.Small, 6u16, 3u16))
+    items.push(tile_test_pin("end", core.TileSize.Medium, 10u16, 4u16))
+    b.groups.push(core.TileGroup { id: "g-1", items: items })
+    let (rects, h) = tile_board_layout(b, e)
+    assert tile_test_rect(rects.view_of(), "large") == (14.0, 14.0, 226.0, 226.0)
+    assert tile_test_rect(rects.view_of(), "top") == (14.0 + 232.0, 14.0, 226.0, 110.0)
+    assert tile_test_rect(rects.view_of(), "low") == (14.0 + 232.0, 14.0 + 116.0, 110.0, 110.0)
+    assert tile_test_rect(rects.view_of(), "dot") == (14.0 + 348.0, 14.0 + 174.0, 52.0, 52.0)
+    // The last tile ends at the right edge of the grid and at the bottom of the board.
+    assert tile_test_rect(rects.view_of(), "end") == (14.0 + 580.0, 14.0 + 232.0, 110.0, 110.0)
+    assert 580.0 + 110.0 == board_grid_width(b)
+    assert h == 14.0 + 232.0 + 110.0 + 14.0
+}
+
+test "an open folder's tray pushes only the rows below it" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    let children: Vec<core.AppTile> = []
+    children.push(core.AppTile.plain("fedcba9876543210", 0u64))
+    let folder = core.FolderTile { layout: core.Placement { instance_id: "f-1" }, children: children }
+    let items: Vec<core.BoardItem> = []
+    items.push(core.BoardItem.Folder(folder))
+    items.push(tile_test_pin("side", core.TileSize.Medium, 2u16, 0u16))
+    items.push(tile_test_pin("below", core.TileSize.Medium, 0u16, 2u16))
+    b.groups.push(core.TileGroup { id: "g-1", items: items })
+    let (before, closed) = tile_board_layout(b, e)
+    assert tile_test_rect(before.view_of(), "below") == (14.0, 14.0 + 116.0, 110.0, 110.0)
+    e.open_folder(b, "f-1")
+    let (after, opened) = tile_board_layout(b, e)
+    let shift = CONTENT + 110.0 + core.GAP
+    assert tile_test_rect(after.view_of(), "side") == tile_test_rect(before.view_of(), "side")
+    assert tile_test_rect(after.view_of(), "below") == (14.0, 14.0 + 116.0 + shift, 110.0, 110.0)
+    assert opened == closed + shift
+}
+
+test "a closed folder's icons stay on the tile and over its name" {
+    for si in 0..ALL_SIZES.len() {
+        let size = ALL_SIZES[si]
+        let (w, h) = size.pixels()
+        let (at, side) = folder_preview_layout(size, 20u64)
+        assert at.len() == tile_capacity(size)
+        let limit = if size == core.TileSize.Small { h } else { h - 24.0 }
+        for i in 0..at.len() {
+            assert at[i].0 >= 0.0 && at[i].0 + side <= w
+            assert at[i].1 >= 0.0 && at[i].1 + side <= limit
+        }
+    }
+    // Two icons on a Medium folder form one centered row.
+    let (row, side) = folder_preview_layout(core.TileSize.Medium, 2u64)
+    assert side == 29.0 && row[0] == (24.0, 29.0) && row[1] == (58.0, 29.0)
+}
+
+test "tile text is cut before it leaves its box" {
+    assert fit_line("Mail", 12.0, 94.0) == "Mail"
+    let cut = fit_line("Microsoft Visual Studio Installer", 12.0, 94.0)
+    assert cut.ends_with("…") && cut.starts_with("Micro")
+    assert text_units(cut) * 12.0 <= 94.0
+    assert fit_line("", 12.0, 94.0) == ""
+    assert weather_short_temp("21°C") == "21°" && weather_short_temp("70°F") == "70°" && weather_short_temp("5°") == "5°"
+}
+
+test "the tile clock names the local day and time" {
+    let clock = TileClock { bar: core.BarClock { hour: 14, minute: 38, day: 16, month: 12, year: 2026 }, epoch: 1797428290u64 }
+    assert clock.known() && clock.weekday() == "Wednesday" && clock.date() == "2026-12-16"
+    // The epoch is 13:38:10 UTC on that day, so the zone is one hour ahead.
+    assert clock.time_of(1797428290u64) == "14:38" && clock.time_of(1797462000u64) == "00:00"
+    assert mail_age(1797428290u64 - 300u64, clock) == "5m" && mail_age(1797428290u64, clock) == "1m"
+    let none = TileClock {}
+    assert !none.known() && none.weekday() == "Today" && none.date() == "" && none.time_of(5u64) == ""
+
+    let song = core.MediaTrack { playing: true, duration_ms: 200000u64, position_ms: 50000u64 }
+    assert media_progress(song, 0u64, 50000000000u64) == 0.5
+    assert media_progress(song, 0u64, 900000000000u64) == 1.0
+    assert media_progress(core.MediaTrack {}, 0u64, 5u64) == 0.0
 }
 
 // A drag step of a Medium tile whose corner is at (200, 300) in the window.
