@@ -14,11 +14,11 @@ priv const HOST_GAP: f32 = 10.0
 priv const HOST_SEARCH_H: f32 = 48.0
 priv const HOST_FOOTER_H: f32 = 52.0
 priv const HOST_HEAD_H: f32 = 28.0
-/// Icons uploaded per turn, so a cold catalog cannot stall a frame.
-priv const HOST_UPLOADS: u64 = 48u64
+/// Icons uploaded per turn, kept small so opening/closing Category folders never stalls a frame.
+priv const HOST_UPLOADS: u64 = 8u64
 /// `ui` holds 256 images in one window. Start keeps this many app icons; the rest is for the
 /// account picture, the background and the photos.
-priv const HOST_START_IMG_CAP: u64 = 200u64
+priv const HOST_START_IMG_CAP: u64 = 220u64
 /// Pixels of the icons in Start, on the bars and of the provider logos. `ui` has no mipmaps, so
 /// a much larger picture would look jagged.
 priv const HOST_START_PX: u32 = 64u32
@@ -377,6 +377,8 @@ priv fn host_sync_panel(mut s: AppState) {
         if !pinned.contains(a.key) { pinned.push(a.key.clone()) }
     }
     s.apps_flyout.panel.pinned_keys = pinned
+    s.apps_flyout.panel.win_w = s.start_w
+    s.apps_flyout.panel.win_h = s.start_h
     s.apps_flyout.panel.sync(s.apps.view_of(), view, lay.main_w, lay.view_h)
 }
 
@@ -1075,6 +1077,11 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     if s.start_anim.moving() {
         sh.every("start-anim", std.time.millis(12i64), Msg.AnimTick)
     }
+    if s.editor.drag is .Some(d) {
+        if d.hover.is_some() && d.combine.is_none() {
+            sh.every("drag-hover", std.time.millis(60i64), Msg.AnimTick)
+        }
+    }
     if s.home_scroll_active {
         sh.every("home-scroll", std.time.millis(8i64), Msg.ScrollTick)
     }
@@ -1718,30 +1725,214 @@ priv fn host_import(mut s: AppState) {
     s.pending_cmds.push(WorkerCmd.ExportStart)
 }
 
-/// Drop a dragged tile: onto the tile it hovers, or by whole cells.
+/// Find the board-local `(x, y)` of tile `id` inside `sections` (supporting both top-level tiles
+/// and children of the currently open folder).
+priv fn host_tile_origin(board: core.BoardState, editor: EditorState, sections: [EditorSection], id: str) -> Option<(f32, f32, u64, Option<str>)> {
+    for sec in sections {
+        for p in sec.grid {
+            if p.instance_id == id {
+                return .Some((p.anchor_x.to_f32() * core.STEP, sec.y(p.anchor_y), sec.index, .None))
+            }
+        }
+        if sec.cut is .Some(cut) {
+            let g = board.groups[sec.index]
+            for item in g.items {
+                if item is .Folder(f) {
+                    if opt_str_eq(editor.open, f.layout.instance_id) {
+                        let grid = placements_of_folder(f, board.columns)
+                        for p in grid {
+                            if p.instance_id == id {
+                                let tray_top = sec.top + cut.to_f32() * core.STEP
+                                return .Some((
+                                    p.anchor_x.to_f32() * core.STEP,
+                                    tray_top + CONTENT + p.anchor_y.to_f32() * core.STEP,
+                                    sec.index,
+                                    .Some(f.layout.instance_id.clone()),
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Start a tile drag with exact board-local geometry (`src/editor.rs::start_move`).
+priv fn host_drag_begin(mut s: AppState, id: str, start_x: f32, start_y: f32, grab_x: f32, grab_y: f32, cur_x: f32, cur_y: f32) {
+    if s.loading || s.prefs.damaged { return }
+    let sections = s.editor.sections(s.board)
+    let .Some(orig) = host_tile_origin(s.board, s.editor, sections.view_of(), id) else { return }
+    let d = TileDrag.new(id.clone(), true)
+    d.start_x = start_x
+    d.start_y = start_y
+    d.orig_x = orig.0
+    d.orig_y = orig.1
+    d.orig_group = orig.2
+    d.orig_parent = orig.3.clone()
+    d.group = orig.2
+    d.parent = orig.3.clone()
+    d.grab_x = grab_x
+    d.grab_y = grab_y
+    d.cursor_x = cur_x
+    d.cursor_y = cur_y
+    d.origin_sections = sections
+    d.valid = true
+    s.editor.drag = .Some(d)
+    host_drag_move(mut s, cur_x, cur_y)
+}
+
+/// Live-update tile drag target, 220ms center-zone folder combine, and `BoardState.shift_to`
+/// reflow preview (`src/editor.rs::drag`).
+priv fn host_drag_move(mut s: AppState, x: f32, y: f32) {
+    let .Some(d) = s.editor.drag.clone() else { return }
+    d.cursor_x = x
+    d.cursor_y = y
+    let .Some(lay) = s.board.layout(d.id) else {
+        s.editor.drag = .Some(d)
+        return
+    }
+    let cols = s.board.columns
+    let (span_w, _span_h) = lay.size.units()
+    let is_app = s.board.app(d.id).is_some()
+    let is_root = s.board.root(d.id).is_some()
+    let tile_x = d.orig_x + (x - d.start_x)
+    let tile_y = d.orig_y + (y - d.start_y)
+    let px_board = tile_x + d.grab_x
+    let py_board = tile_y + d.grab_y
+    let sections = d.origin_sections.clone()
+    let prev_parent = d.parent.clone()
+    let prev_group = d.group
+    let prev_px = d.point_x
+    let prev_py = d.point_y
+    let prev_valid = d.valid
+    let prev_insert = d.insert
+    let prev_combine = d.combine.clone()
+
+    d.valid = false
+    d.insert = .None
+    d.parent = .None
+    d.combine = .None
+    let center: Option<str> = .None
+    let found_sec = false
+    for si in 0..sections.len() {
+        let r = sections[si].clone()
+        if py_board >= r.header && py_board < r.bottom {
+            found_sec = true
+            d.valid = true
+            d.group = r.index
+            let y0 = r.local_y(py_board)
+            let tile_y0 = y0 - d.grab_y
+            if r.cut is .Some(cut) {
+                let tray = r.top + core.STEP * cut.to_f32()
+                if py_board >= tray && py_board < tray + r.tray {
+                    y0 = py_board - tray - CONTENT
+                    tile_y0 = y0 - d.grab_y
+                    d.valid = y0 >= 0.0 && is_app
+                    d.parent = s.editor.open.clone()
+                }
+            }
+            if d.valid {
+                let max_col = if cols > span_w { cols - span_w } else { 0u16 }
+                let gx = std.f32.round(tile_x / core.STEP).to_i32()
+                let gy = std.f32.round(tile_y0 / core.STEP).to_i32()
+                d.point_x = std.num.clamp(gx, 0i32, max_col.to_i32()).to_u16()
+                d.point_y = std.num.max(gy, 0i32).to_u16()
+                // Only arm folder combine when hovering the inner 56% of another top-level tile.
+                if d.parent.is_none() && is_app && is_root {
+                    for p in r.grid {
+                        if p.instance_id == d.id || opt_str_eq(s.editor.open, p.instance_id) { continue }
+                        let (tw, th) = p.size.pixels()
+                        let fx = (px_board - p.anchor_x.to_f32() * core.STEP) / tw - 0.5
+                        let fy = (y0 - p.anchor_y.to_f32() * core.STEP) / th - 0.5
+                        if fx.abs() < TILE_COMBINE && fy.abs() < TILE_COMBINE {
+                            center = .Some(p.instance_id.clone())
+                            break
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+    if !found_sec && !sections.is_empty() {
+        let si = sections.len()
+        while si > 0u64 {
+            si -= 1u64
+            let r = sections[si].clone()
+            let gap = if r.index + 1u64 == sections.len() { 2.0 * core.STEP } else { GROUP_GAP }
+            if py_board >= r.bottom && py_board < r.bottom + gap {
+                d.valid = true
+                d.insert = .Some(r.index + 1u64)
+                let max_col = if cols > span_w { cols - span_w } else { 0u16 }
+                let gx = std.f32.round(tile_x / core.STEP).to_i32()
+                d.point_x = std.num.clamp(gx, 0i32, max_col.to_i32()).to_u16()
+                d.point_y = 0u16
+                break
+            }
+        }
+    }
+
+    let now_s = s.now_ns.to_f64() / 1000000000.0
+    if center is .Some(target) {
+        let _ = d.set_hover(.Some(target.clone()), now_s)
+        if now_s - d.hover_since >= 0.22 {
+            d.combine = .Some(target)
+        }
+    } else {
+        let _ = d.set_hover(.None, now_s)
+    }
+
+    let changed = d.parent != prev_parent
+        || d.group != prev_group
+        || d.point_x != prev_px
+        || d.point_y != prev_py
+        || d.valid != prev_valid
+        || d.insert != prev_insert
+        || d.combine != prev_combine
+    if changed || d.preview.is_none() {
+        if d.valid && d.combine.is_none() && d.insert.is_none() {
+            let preview = s.board.clone()
+            if preview.shift_to(d.id, d.parent, d.group, d.point_x, d.point_y, cols) {
+                d.preview = .Some(preview)
+            } else {
+                d.preview = .None
+            }
+        } else {
+            d.preview = .None
+        }
+    }
+    s.editor.drag = .Some(d)
+}
+
+/// Drop a dragged tile: combine into folder (when armed), create a new group, or `shift_to` the
+/// previewed grid cell across any group or open folder (`src/editor.rs::drag`).
 priv fn host_drop_tile(mut s: AppState) {
     let .Some(d) = s.editor.drag.clone() else { return }
     s.editor.drag = .None
     if s.loading || s.prefs.damaged { return }
     let before = s.board.clone()
     let moved = false
-    if d.hover is .Some(target) && target != d.id {
+    if d.combine is .Some(target) && target != d.id {
         let folder = s.board.folder(target)
         if folder is .Some(f) {
             moved = s.board.add_to_folder(d.id, target, f.children.len())
         } else {
             moved = s.board.create_folder(d.id, target).is_some()
         }
-    } else {
-        let .Some(p) = s.board.layout(d.id) else { return }
-        let dx = std.f32.round((d.cursor_x - d.grab_x) / core.STEP).to_i32()
-        let dy = std.f32.round((d.cursor_y - d.grab_y) / core.STEP).to_i32()
-        if dx == 0i32 && dy == 0i32 { return }
-        let x = std.num.max(p.anchor_x.to_i32() + dx, 0i32).to_u16()
-        let y = std.num.max(p.anchor_y.to_i32() + dy, 0i32).to_u16()
-        moved = s.board.position(d.id, x, y, p.size)
+    } else if d.insert is .Some(slot) {
+        if s.board.new_group(d.id, slot).is_some() {
+            if s.board.layout(d.id) is .Some(p) {
+                let _ = s.board.position(d.id, d.point_x, 0u16, p.size)
+            }
+            moved = true
+        }
+    } else if d.valid {
+        let cols = s.board.columns
+        moved = s.board.shift_to(d.id, d.parent, d.group, d.point_x, d.point_y, cols)
     }
-    if !moved {
+    if !moved || s.board == before {
         s.board = before
         return
     }
@@ -1811,21 +2002,9 @@ priv fn host_tiles(mut s: AppState, move msg: TilesMsg) {
         .CloseFolder => s.editor.close_folder(s.board)
         .OpenFolder(id) => s.editor.open_folder(s.board, id)
         .OpenGroupTray(id) => s.editor.toggle_folder(s.board, id)
-        .DragStart(id, x, y) => {
-            let d = TileDrag.new(id, true)
-            d.grab_x = x
-            d.grab_y = y
-            d.cursor_x = x
-            d.cursor_y = y
-            d.valid = true
-            s.editor.drag = .Some(d)
-        }
-        .DragMove(x, y) => {
-            let .Some(d) = s.editor.drag.clone() else { return }
-            d.cursor_x = x
-            d.cursor_y = y
-            s.editor.drag = .Some(d)
-        }
+        .DragStart(id, x, y) => host_drag_begin(mut s, id, x, y, 0.0, 0.0, x, y)
+        .DragGrab(id, sx, sy, gx, gy, cx, cy) => host_drag_begin(mut s, id, sx, sy, gx, gy, cx, cy)
+        .DragMove(x, y) => host_drag_move(mut s, x, y)
         .HoverTile(id) => host_hover_tile(mut s, id)
         .DragEnd => host_drop_tile(mut s)
         .DragCancel => s.editor.drag = .None
@@ -2253,10 +2432,20 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
 } {
     s.now_ns = std.sys.Clock.now()
     // Pins, recent apps, the query and the page all decide which icons Start needs.
-    if !(msg is .Noop) && !(msg is .NativeTick) && !(msg is .CaretTick) && !(msg is .AnimTick) && !(msg is .FocusTick) && !(msg is .ScrollTick) { s.start_dirty = true }
+    let quiet_msg = msg is .Noop | .NativeTick | .CaretTick | .AnimTick | .FocusTick | .ScrollTick | .SearchHover(_)
+        || msg is .Tiles(.DragMove(_, _)) | .Tiles(.HoverTip(_)) | .Tiles(.Wheel(_))
+        || msg is .HomeWheel(_, _) | .HomeBar(_)
+    if !quiet_msg { s.start_dirty = true }
     match move msg {
         // `main` does the work of a native tick after this turn.
-        .Noop | .NativeTick | .AnimTick | .FocusTick => {}
+        .Noop | .NativeTick | .FocusTick => {}
+        .AnimTick => {
+            if s.editor.drag is .Some(d) {
+                if d.hover.is_some() && d.combine.is_none() {
+                    host_drag_move(mut s, d.cursor_x, d.cursor_y)
+                }
+            }
+        }
         .ScrollTick => {
             if !s.home_scroll_active { return }
             let now = std.sys.Clock.now()
@@ -2906,7 +3095,9 @@ priv fn host_sync_start_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: App
         }
         sent += 1u64
         let .Some(icon) = s.apps[i].icon.clone() else { continue }
-        let .Some(img) = host_upload_sized(mut runner, WinId.Start, icon, HOST_START_PX) else { continue }
+        let fit = host_fit_icon(icon, HOST_START_PX)
+        if fit.w != icon.w || fit.h != icon.h { s.apps[i].icon = .Some(fit.clone()) }
+        let .Some(img) = host_upload(mut runner, WinId.Start, fit) else { continue }
         s.app_images.insert(key, img)
     }
     if sent != 0u64 { runner.invalidate(WinId.Start) }

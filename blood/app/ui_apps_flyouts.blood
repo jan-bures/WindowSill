@@ -431,6 +431,12 @@ pub struct AppsPanel {
     pub bar: ScrollbarState
     pub jump: Option<EditorJump>
     pub category: Option<str>
+    /// Scroll offset and scrollbar state of the open Category detail modal.
+    pub category_scroll: f32 = 0.0
+    pub category_bar: ScrollbarState = ScrollbarState {}
+    /// Launcher window dimensions used to compute the Category detail modal's viewport.
+    pub win_w: f32 = 774.0
+    pub win_h: f32 = 863.0
     /// The keys of the apps pinned to Start. The host keeps it up to date; `sync` leaves it alone.
     pub pinned_keys: Vec<str> = []
 }
@@ -498,6 +504,21 @@ pub fn AppsPanel.category_ids(p: AppsPanel, name: str) -> Vec<u64> {
         if p.groups[i].name == name { return p.groups[i].ids.clone() }
     }
     []
+}
+
+/// Viewport height and max scroll offset of the open Category detail modal.
+priv fn AppsPanel.category_metrics(p: AppsPanel, name: str) -> (f32, f32) {
+    let ids = p.category_ids(name)
+    let launcher = if p.win_w > 0.0 { p.win_w } else { p.w + 28.0 }
+    let win_h = if p.win_h > 0.0 { p.win_h } else { p.h + 148.0 }
+    let w = apps_clamp(launcher - 96.0, 280.0, 960.0)
+    let area = w - 48.0
+    let cols = apps_grid_columns(area)
+    let lines = (ids.len() + cols - 1u64) / cols
+    let content_h = APPS_GRID_ROW_H * lines.to_f32()
+    let height = std.f32.min(108.0 + content_h, win_h - 116.0)
+    let view_h = std.f32.max(height - 108.0, 80.0)
+    (view_h, std.f32.max(content_h - view_h, 0.0))
 }
 
 // --- Flyout model ------------------------------------------------------------
@@ -1064,8 +1085,13 @@ pub fn AppsFlyoutState.apply(mut s: AppsFlyoutState, move msg: AppsFlyoutMsg, ap
         .TogglePin(i) => return .TogglePin(i)
         .AppMenu(i, x, y) => return .AppMenu(i, x, y)
         .ScrollApps(dy) => {
-            let to = s.panel.offset() + dy
-            s.panel.scroll_to(to)
+            if s.panel.category is .Some(name) {
+                let (_, max_y) = s.panel.category_metrics(name)
+                s.panel.category_scroll = apps_clamp(s.panel.category_scroll + dy, 0.0, max_y)
+            } else {
+                let to = s.panel.offset() + dy
+                s.panel.scroll_to(to)
+            }
         }
         .OpenJump(from) => {
             let y = s.panel.offset()
@@ -1085,24 +1111,58 @@ pub fn AppsFlyoutState.apply(mut s: AppsFlyoutState, move msg: AppsFlyoutMsg, ap
             }
         }
         .CloseJump => s.panel.jump = .None
-        .OpenCategory(name) => s.panel.category = .Some(move name)
-        .CloseCategory => s.panel.category = .None
-        .BarHover(on) => s.panel.bar.hover = on
-        .BarPress(y) => {
-            let g = s.panel.geometry()
-            if g.jump(y) is .Some(to) {
-                s.panel.scroll_to(to)
+        .OpenCategory(name) => {
+            s.panel.category = .Some(move name)
+            s.panel.category_scroll = 0.0
+            s.panel.category_bar = ScrollbarState {}
+        }
+        .CloseCategory => {
+            s.panel.category = .None
+            s.panel.category_scroll = 0.0
+            s.panel.category_bar = ScrollbarState {}
+        }
+        .BarHover(on) => {
+            if s.panel.category.is_some() {
+                s.panel.category_bar.hover = on
             } else {
-                s.panel.bar.origin = .Some(g)
+                s.panel.bar.hover = on
+            }
+        }
+        .BarPress(y) => {
+            if s.panel.category is .Some(name) {
+                let (view_h, max_y) = s.panel.category_metrics(name)
+                let g = ScrollbarGeometry.new(view_h, max_y, apps_clamp(s.panel.category_scroll, 0.0, max_y))
+                if g.jump(y) is .Some(to) {
+                    s.panel.category_scroll = to
+                } else {
+                    s.panel.category_bar.origin = .Some(g)
+                }
+            } else {
+                let g = s.panel.geometry()
+                if g.jump(y) is .Some(to) {
+                    s.panel.scroll_to(to)
+                } else {
+                    s.panel.bar.origin = .Some(g)
+                }
             }
         }
         .BarDrag(dy) => {
-            if s.panel.bar.origin is .Some(g) {
+            if s.panel.category.is_some() {
+                if s.panel.category_bar.origin is .Some(g) {
+                    s.panel.category_scroll = g.drag(dy)
+                }
+            } else if s.panel.bar.origin is .Some(g) {
                 let to = g.drag(dy)
                 s.panel.scroll_to(to)
             }
         }
-        .BarRelease => s.panel.bar.origin = .None
+        .BarRelease => {
+            if s.panel.category.is_some() {
+                s.panel.category_bar.origin = .None
+            } else {
+                s.panel.bar.origin = .None
+            }
+        }
         .OpenFlyout(kind, x, y) => {
             let p = flyout_panel(kind, ctx, s.phone_card)
             let above = kind != FlyoutKind.Personalization && kind != FlyoutKind.AppView
@@ -1867,17 +1927,53 @@ priv fn draw_category_detail(
                     draw_apps_back(mut v, pal, "category-back", AppsFlyoutMsg.CloseCategory)
                 }
                 v.col("detail-apps-layer", apps_layer(24.0, 80.0)) { mut v =>
-                    v.scroll("category-apps", ui.Box { w: .Fixed(area), h: .Fixed(height - 108.0) }) { mut v =>
-                        for line in 0..lines {
-                            v.col_ix(line, ui.Box { w: .Fill, h: .Fixed(APPS_GRID_ROW_H) }) { mut v =>
-                                let from = line * cols
-                                let to = std.num.min(from + cols, ids.len())
-                                draw_apps_grid_row(mut v, pal, ids.view_of()[from..to], area, apps, images)
+                    let view_h = std.f32.max(height - 108.0, 80.0)
+                    let content_h = APPS_GRID_ROW_H * lines.to_f32()
+                    let max_y = std.f32.max(content_h - view_h, 0.0)
+                    let scroll_y = apps_clamp(panel.category_scroll, 0.0, max_y)
+                    let heights: Vec<i64> = Vec.with_capacity(std.num.max(lines, 1u64))
+                    let heads: Vec<bool> = Vec.with_capacity(std.num.max(lines, 1u64))
+                    for _ in 0..lines {
+                        heights.push(ui.engine.units(APPS_GRID_ROW_H))
+                        heads.push(false)
+                    }
+                    let vl = ui.VList.from(std.num.max(lines, 1u64), 0u64, heights, heads, view_h, view_h * 0.5)
+                    let _ = vl.scroll_to(ui.engine.units(scroll_y))
+                    let at = vl.shown()
+                    let g = ScrollbarGeometry.new(view_h, max_y, scroll_y)
+                    v.stack("category-apps-wrap", ui.Box { w: .Fixed(area), h: .Fixed(view_h) }) { mut v =>
+                        if lines > 0u64 {
+                            v.list("category-apps", ui.Box { w: .Fixed(area), h: .Fixed(view_h) }, at) { mut v =>
+                                for line in at.first..at.end {
+                                    v.col_ix(line, ui.Box { w: .Fill, h: .Fixed(APPS_GRID_ROW_H) }) { mut v =>
+                                        let from = line * cols
+                                        let to = std.num.min(from + cols, ids.len())
+                                        draw_apps_grid_row(mut v, pal, ids.view_of()[from..to], area, apps, images)
+                                    }
+                                }
+                            }
+                        }
+                        if g.height > 0.0 {
+                            v.col("cat-bar-layer", apps_layer(area - 6.0, 0.0)) { mut v =>
+                                draw_apps_scrollbar(mut v, pal, g, panel.category_bar.expanded(), panel.category_bar.hover)
                             }
                         }
                     }
                 }
             }
+            v.on_input({ move e =>
+                match e.kind {
+                    .Wheel { dy, precise, .. } => {
+                        if dy != 0.0 {
+                            let delta = if precise { dy * 1.4 } else { dy * 3.4 }
+                            .Send(AppsFlyoutMsg.ScrollApps(delta))
+                        } else {
+                            .Pass
+                        }
+                    }
+                    _ => .Pass
+                }
+            })
         }
     }
 }

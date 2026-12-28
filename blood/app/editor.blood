@@ -224,6 +224,12 @@ pub struct TileDrag {
     pub point_y: u16 = 0u16
     pub origin_x: u16 = 0u16
     pub origin_y: u16 = 0u16
+    pub start_x: f32 = 0.0
+    pub start_y: f32 = 0.0
+    pub orig_x: f32 = 0.0
+    pub orig_y: f32 = 0.0
+    pub orig_group: u64 = 0u64
+    pub orig_parent: Option<str> = .None
     pub cursor_x: f32 = 0.0
     pub cursor_y: f32 = 0.0
     pub grab_x: f32 = 0.0
@@ -232,7 +238,9 @@ pub struct TileDrag {
     pub valid: bool = false
     pub preview: Option<core.BoardState> = .None
     pub hover: Option<str> = .None
+    pub combine: Option<str> = .None
     pub hover_since: f64 = 0.0
+    pub origin_sections: Vec<EditorSection> = []
     pub dragging: bool = false
 }
 

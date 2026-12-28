@@ -41,6 +41,7 @@ pub enum TilesMsg {
     CloseFolder
     OpenFolder(str)
     DragStart(str, f32, f32)
+    DragGrab(str, f32, f32, f32, f32, f32, f32)
     DragMove(f32, f32)
     DragEnd
     DragCancel
@@ -226,7 +227,7 @@ priv fn tile_is_dragged(editor: EditorState, id: str) -> bool {
 /// Whether dropping now would combine the dragged tile with tile `id`.
 pub fn tile_folder_target(editor: EditorState, id: str) -> bool {
     match editor.drag.clone() {
-        .Some(d) => d.id != id && opt_str_eq(d.hover.clone(), id)
+        .Some(d) => d.id != id && (opt_str_eq(d.combine.clone(), id) || (d.origin_sections.is_empty() && opt_str_eq(d.hover.clone(), id)))
         .None => false
     }
 }
@@ -388,6 +389,29 @@ pub fn tile_hover_target(targets: [EditorFocusRect], open: Option<str>, id: str,
     .None
 }
 
+/// Pointer drag handler for `tiles_on_press`: starts after 6pt of travel with exact grab offset
+/// inside the tile, then streams every `DragMove` in window coordinates to the host's 1:1 Rust
+/// live-reflow & folder-combine solver.
+priv fn tiles_drag_step(editor: EditorState, id: str, d: ui.DragEvent, folder: bool = false) -> Option<TilesMsg> {
+    let still = std.f32.abs(d.dx) <= 6.0 && std.f32.abs(d.dy) <= 6.0
+    let active = tile_is_dragged(editor, id)
+    match d.kind {
+        .Start => return .None
+        .End => {
+            if still && !active { return .Some(tile_click_msg(editor, id, folder)) }
+            return .Some(TilesMsg.DragEnd)
+        }
+        .Cancel => return .Some(TilesMsg.DragCancel)
+        .Move => {}
+    }
+    if !active {
+        if still { return .None }
+        let gx = std.f32.clamp(d.start_x - d.rect.x, 0.0, d.rect.w)
+        let gy = std.f32.clamp(d.start_y - d.rect.y, 0.0, d.rect.h)
+        return .Some(TilesMsg.DragGrab(id.clone(), d.start_x, d.start_y, gx, gy, d.x, d.y))
+    }
+    .Some(TilesMsg.DragMove(d.x, d.y))
+}
 /// Whether a press that moved this far is still a click.
 pub fn tile_release_is_click(dx: f32, dy: f32) -> bool {
     std.f32.abs(dx) <= TILE_CLICK_SLOP && std.f32.abs(dy) <= TILE_CLICK_SLOP
@@ -624,29 +648,86 @@ pub fn draw_tile_board_live(
 ) {
     let scene = TileScene { pal: pal, now_ns: now_ns, clock: clock, photos: photos.clone(), hover_tip: hover_tip.clone() }
     let board_st = v.style(ui.Style { pad: ui.Insets.all(BOARD_PAD) })
-    let height = board_height(board, editor, collapsed)
-    let targets = tile_drop_targets(board, editor)
-    let sections = tile_board_sections(board, editor, collapsed)
+    let shown = match editor.drag.clone() {
+        .Some(d) => match d.preview {
+            .Some(prev) => prev
+            .None => board.clone()
+        }
+        .None => board.clone()
+    }
+    let height = board_height(shown, editor, collapsed)
+    let targets = tile_drop_targets(shown, editor)
+    let sections = tile_board_sections(shown, editor, collapsed)
     v.stack("tile-board", ui.Box { w: .Fill, h: .Fixed(height), style: board_st }) { mut v =>
         for si in 0..sections.len() {
             let sec = sections[si].clone()
-            let g = board.groups[sec.index].clone()
+            let g = shown.groups[sec.index].clone()
             if show_group_header(editor, g) {
-                draw_group_header(mut v, pal, g, sec.index, sec.header, board_grid_width(board), editor)
+                draw_group_header(mut v, pal, g, sec.index, sec.header, board_grid_width(shown), editor)
             }
-            draw_group_grid(mut v, scene, board, g, sec, apps, images, editor, attention, live, targets.view_of())
+            draw_group_grid(mut v, scene, shown, board, g, sec, apps, images, editor, attention, live, targets.view_of())
         }
         if group_insert_y(editor, sections.view_of()) is .Some(y) {
             let bar_st = v.style(ui.Style { bg: .Some(pal.accent), radius: 1.5 })
-            put_box(mut v, "group-insertion", 0.0, y, board_grid_width(board), BOARD_INSERT_H, bar_st)
+            put_box(mut v, "group-insertion", 0.0, y, board_grid_width(shown), BOARD_INSERT_H, bar_st)
             v.decorative()
         }
-        if board.groups.is_empty() {
+        // Floating dragged tile rendered above every group & tile while dragging (`src/ui/tiles.rs::floating`).
+        if editor.drag.clone() is .Some(d) {
+            if d.dragging {
+                draw_floating_drag_tile(mut v, scene, board, d, apps, images, editor, attention, live)
+            }
+        }
+        if shown.groups.is_empty() {
             let empty_st = tile_text_style(mut v, pal.muted, 13.0, ui.FACE_REGULAR)
             v.col("tiles-empty", ui.Box { w: .Fill, h: .Fixed(BOARD_EMPTY_H), align: .Center, justify: .Center }) { mut v =>
                 v.text("empty-text", "No pinned tiles yet. Right-click an app to pin it to Start.", empty_st)
             }
         }
+    }
+}
+
+/// Inert floating copy of the tile being dragged, positioned smoothly under the cursor.
+priv fn draw_floating_drag_tile(
+    mut v: ui.View<TilesMsg>,
+    scene: TileScene,
+    board: core.BoardState,
+    d: TileDrag,
+    apps: [core.App],
+    images: Map<str, ui.ImageId>,
+    editor: EditorState,
+    attention: core.AttentionFeed,
+    live: core.LiveTiles,
+) {
+    let fx = d.orig_x + (d.cursor_x - d.start_x)
+    let fy = d.orig_y + (d.cursor_y - d.start_y)
+    let float_st = v.style(ui.Style {
+        pad: ui.Insets { left: fx, top: fy, right: 0.0, bottom: 0.0, specified: true },
+        blocks_input: false,
+    })
+    let wrap_st = v.style(ui.Style {
+        radius: TILE_RADIUS,
+        shadow_blur: 18.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.30,
+        blocks_input: false,
+    })
+    let inert_editor = EditorState {
+        editing: editor.editing,
+        tile_style: editor.tile_style,
+        tile_accent: editor.tile_accent,
+        selected_tiles: editor.selected_tiles.clone(),
+    }
+    let no_targets: Vec<EditorFocusRect> = []
+    v.col("drag-floating-pos", ui.Box { w: .Hug, h: .Hug, style: float_st }) { mut v =>
+        v.stack("drag-floating", ui.Box { w: .Hug, h: .Hug, style: wrap_st }) { mut v =>
+            if board.app(d.id) is .Some(tile) {
+                draw_app_tile(mut v, scene, tile, apps, images, inert_editor, attention, live, no_targets.view_of(), false)
+            } else if board.folder(d.id) is .Some(folder) {
+                draw_folder_tile(mut v, scene, folder, apps, images, inert_editor, attention, no_targets.view_of())
+            }
+        }
+        v.decorative()
     }
 }
 
@@ -682,6 +763,7 @@ priv fn draw_group_grid(
     mut v: ui.View<TilesMsg>,
     scene: TileScene,
     board: core.BoardState,
+    orig_board: core.BoardState,
     g: core.TileGroup,
     sec: EditorSection,
     apps: [core.App],
@@ -697,14 +779,23 @@ priv fn draw_group_grid(
         pad: ui.Insets { left: 0.0, top: sec.top, right: 0.0, bottom: 0.0, specified: true },
         blocks_input: false,
     })
+    let dragging_now = editor.drag.is_some()
+    let drag_in_here = false
     v.col_at("group-pos", sec.index, ui.Box { w: .Hug, h: .Hug, style: group_st }) { mut v =>
         v.stack_at("group-grid", sec.index, ui.Box { w: .Fixed(grid_w), h: .Fixed(grid_h) }) { mut v =>
             for pi in 0..sec.grid.len() {
                 let p = sec.grid[pi].clone()
                 for ii in 0..g.items.len() {
                     if g.items[ii].layout_ref().instance_id != p.instance_id { continue }
+                    let is_dragged = tile_is_dragged(editor, p.instance_id)
+                    let same_origin = match editor.drag.clone() {
+                        .Some(d) => is_dragged && d.orig_parent.is_none() && d.orig_group == sec.index
+                        .None => false
+                    }
+                    if is_dragged && same_origin { drag_in_here = true }
                     let picked = editor.editing && editor.selected_contains(p.instance_id)
                     let dimmed = editor.dimmed(board, p.instance_id)
+                    let op = if is_dragged { 0.22 } else if dimmed && !picked { 0.42 } else { 1.0 }
                     let pos_st = v.style(ui.Style {
                         pad: ui.Insets {
                             left: p.anchor_x.to_f32() * core.STEP,
@@ -714,16 +805,50 @@ priv fn draw_group_grid(
                             specified: true,
                         },
                         blocks_input: false,
-                        opacity: if dimmed && !picked { 0.42 } else { 1.0 },
+                        opacity: op,
+                        animate: dragging_now && !is_dragged,
                     })
-                    // Keyed by tile, so that a drag keeps its tile when the order changes.
-                    v.col("tile-pos-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
-                        match g.items[ii] {
-                            .App(tile) => draw_app_tile(mut v, scene, tile, apps, images, editor, attention, live, targets, dimmed)
-                            .Folder(folder) => draw_folder_tile(mut v, scene, folder, apps, images, editor, attention, targets)
+                    // When the dragged tile previews inside ANOTHER group, draw a ghost placeholder
+                    // here and keep the real capture node alive in its original group so `pkg/ui`
+                    // never drops pointer drag capture across groups.
+                    if is_dragged && !same_origin {
+                        let (gw, gh) = p.size.pixels()
+                        let ghost_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.with_alpha(scene.pal.accent, 0.16)),
+                            border: .Some(ui.Color.with_alpha(scene.pal.accent, 0.55)),
+                            border_w: 1.5,
+                            radius: TILE_RADIUS,
+                            blocks_input: false,
+                        })
+                        v.col("drag-ghost-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
+                            v.rect("ghost-box", ui.Box { w: .Fixed(gw), h: .Fixed(gh), style: ghost_st })
+                            v.decorative()
+                        }
+                    } else {
+                        v.col("tile-pos-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
+                            match g.items[ii] {
+                                .App(tile) => draw_app_tile(mut v, scene, tile, apps, images, editor, attention, live, targets, dimmed)
+                                .Folder(folder) => draw_folder_tile(mut v, scene, folder, apps, images, editor, attention, targets)
+                            }
                         }
                     }
                     break
+                }
+            }
+            // If this group owns the dragged tile's original capture node and the preview moved
+            // it to another group or folder, keep the invisible capture node alive at its key.
+            if !drag_in_here {
+                if editor.drag.clone() is .Some(d) {
+                    if d.orig_parent.is_none() && d.orig_group == sec.index {
+                        let keep_st = v.style(ui.Style { opacity: 0.0, blocks_input: false })
+                        v.col("tile-pos-${d.id}", ui.Box { w: .Hug, h: .Hug, style: keep_st }) { mut v =>
+                            if orig_board.app(d.id) is .Some(tile) {
+                                draw_app_tile(mut v, scene, tile, apps, images, editor, attention, live, targets, false)
+                            } else if orig_board.folder(d.id) is .Some(folder) {
+                                draw_folder_tile(mut v, scene, folder, apps, images, editor, attention, targets)
+                            }
+                        }
+                    }
                 }
             }
             // The open folder's contents, between the rows above and below it.
@@ -734,7 +859,7 @@ priv fn draw_group_grid(
                         blocks_input: false,
                     })
                     v.col("tray-pos", ui.Box { w: .Hug, h: .Hug, style: tray_st }) { mut v =>
-                        draw_folder_tray(mut v, scene, board, f, grid_w, sec.tray, apps, images, editor, attention, live, targets)
+                        draw_folder_tray(mut v, scene, board, orig_board, f, grid_w, sec.tray, apps, images, editor, attention, live, targets)
                     }
                 }
             }
@@ -928,10 +1053,12 @@ priv fn tile_style_skin(tile: core.AppTile, app_color: u32, editor: EditorState,
     skin
 }
 
-/// Opens a tile's box, already filled. Its content follows, then `close_tile`.
+/// Opens a tile's box, already filled with a solid `kind == 0` background color so `pkg/ui`
+/// enables hardware ClearType RGB subpixel text and true dark/light text polarity on every tile.
 priv fn open_tile(mut v: ui.View<TilesMsg>, key: str, w: f32, h: f32, skin: TileSkin) -> ui.Group {
+    let mid = ui.Color.over_srgb(skin.bottom, skin.top, 0.5)
     let box_st = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: skin.top, to: skin.bottom, vertical: true }),
+        bg: .Some(mid),
         radius: TILE_RADIUS,
         clip_children: true,
         shadow_blur: if skin.shadow > 0.0 { 2.0 } else { 0.0 },
@@ -1011,12 +1138,13 @@ struct TilePress {
 
 /// Clicks, drags, the menu and the tooltip of the tile whose box was just closed.
 priv fn tiles_on_press(mut v: ui.View<TilesMsg>, press: TilePress, scene: TileScene, editor: EditorState, targets: [EditorFocusRect]) {
-    // For the keyboard and screen readers. The pointer's click comes from `tile_drag_msg`.
+    let _ = targets
+    // For the keyboard and screen readers. The pointer's click comes from `tiles_drag_step`.
     v.on_click(tile_click_msg(editor, press.id, press.folder))
     v.describe_click_label(press.label)
     let drag_id = press.id.clone()
     let folder = press.folder
-    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d, folder) })
+    v.on_drag({ d => tiles_drag_step(editor, drag_id, d, folder) })
     // A node has one input handler, so the menu and the tooltip share it.
     let target = press.id.clone()
     let tip = press.tip.clone()
@@ -1819,6 +1947,7 @@ priv fn draw_folder_tray(
     mut v: ui.View<TilesMsg>,
     scene: TileScene,
     board: core.BoardState,
+    orig_board: core.BoardState,
     folder: core.FolderTile,
     w: f32,
     h: f32,
@@ -1831,6 +1960,8 @@ priv fn draw_folder_tray(
 ) {
     let pal = scene.pal
     let fid = folder.layout.instance_id.clone()
+    let dragging_now = editor.drag.is_some()
+    let drag_in_here = false
     let head_st = v.style(ui.Style {
         hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.055)),
         pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
@@ -1866,6 +1997,12 @@ priv fn draw_folder_tray(
             let p = grid[pi].clone()
             for ci in 0..folder.children.len() {
                 if folder.children[ci].layout.instance_id != p.instance_id { continue }
+                let is_dragged = tile_is_dragged(editor, p.instance_id)
+                let same_origin = match editor.drag.clone() {
+                    .Some(d) => is_dragged && opt_str_eq(d.orig_parent, fid)
+                    .None => false
+                }
+                if is_dragged && same_origin { drag_in_here = true }
                 let pos_st = v.style(ui.Style {
                     pad: ui.Insets {
                         left: p.anchor_x.to_f32() * core.STEP,
@@ -1875,11 +2012,40 @@ priv fn draw_folder_tray(
                         specified: true,
                     },
                     blocks_input: false,
+                    opacity: if is_dragged { 0.22 } else { 1.0 },
+                    animate: dragging_now && !is_dragged,
                 })
-                v.col("child-pos-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
-                    draw_app_tile(mut v, scene, folder.children[ci], apps, images, editor, attention, live, targets)
+                if is_dragged && !same_origin {
+                    let (gw, gh) = p.size.pixels()
+                    let ghost_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.with_alpha(scene.pal.accent, 0.16)),
+                        border: .Some(ui.Color.with_alpha(scene.pal.accent, 0.55)),
+                        border_w: 1.5,
+                        radius: TILE_RADIUS,
+                        blocks_input: false,
+                    })
+                    v.col("drag-child-ghost-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
+                        v.rect("ghost-box", ui.Box { w: .Fixed(gw), h: .Fixed(gh), style: ghost_st })
+                        v.decorative()
+                    }
+                } else {
+                    v.col("child-pos-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
+                        draw_app_tile(mut v, scene, folder.children[ci], apps, images, editor, attention, live, targets)
+                    }
                 }
                 break
+            }
+        }
+        if !drag_in_here {
+            if editor.drag.clone() is .Some(d) {
+                if opt_str_eq(d.orig_parent, fid) {
+                    let keep_st = v.style(ui.Style { opacity: 0.0, blocks_input: false })
+                    v.col("child-pos-${d.id}", ui.Box { w: .Hug, h: .Hug, style: keep_st }) { mut v =>
+                        if orig_board.app(d.id) is .Some(tile) {
+                            draw_app_tile(mut v, scene, tile, apps, images, editor, attention, live, targets)
+                        }
+                    }
+                }
             }
         }
     }

@@ -962,7 +962,13 @@ priv fn wk_fetch_icon(e: core.Entry) -> Option<core.Bitmap> needs {
     win32.Shell32, win32.Ole32, win32.Gdi32, win32.ComCall, win32.ComImageCall, std.Unsafe
 } {
     let .Some(raw) = win32.extract_shell_icon(e.kind, e.path) else { return .None }
-    .Some(core.Bitmap { w: raw.w, h: raw.h, rgba: raw.rgba.clone() })
+    // Downsample to 64px on the background worker so the UI thread never stalls doing CPU
+    // downsampling when uploading icons for Start or Category folders.
+    if std.num.max(raw.w, raw.h) > 64u32 {
+        let small = core.downsample_rgba(core.Icon { w: raw.w, h: raw.h, rgba: raw.rgba }, 64u32)
+        return .Some(core.Bitmap { w: small.w, h: small.h, rgba: small.rgba })
+    }
+    .Some(core.Bitmap { w: raw.w, h: raw.h, rgba: raw.rgba })
 }
 
 priv fn wk_catalog_run(
