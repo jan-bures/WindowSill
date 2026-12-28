@@ -155,6 +155,16 @@ pub struct TaskbarRightState {
     pub task_drag: Option<core.TaskDrag> = .None
     /// False when `--no-replace` is set.
     pub can_replace_shell: bool = true
+    /// Start is showing, so its button on the bar stays raised.
+    pub start_open: bool = false
+    /// Unread phone notifications, counted on the Phone pill's badge.
+    pub phone_unread: u32 = 0u32
+    /// The linked phone's name, or empty while none is known.
+    pub phone_name: str = ""
+    /// Heights of the Weather and AI Usage flyouts with everything visible, or 0 before
+    /// `taskbar_measure_widgets` has run.
+    pub weather_h: f32 = 0.0
+    pub usage_h: f32 = 0.0
 }
 
 // ---------------------------------------------------------------------------
@@ -299,6 +309,21 @@ priv fn tbr_phone_text(st: TaskbarRightState) -> str {
     if st.phone_battery is .Some(p) { "$p%" } else { "—" }
 }
 
+/// Room between two gauges of the AI Usage pill.
+const TBR_USAGE_GAP: f32 = 4.0
+
+/// The providers on the bar: six at most.
+priv fn tbr_usage_count(widgets: TaskbarWidgetProps) -> u64 {
+    std.num.min(widgets.usage.data.providers.len(), 6)
+}
+
+/// What the unread badge adds to the Phone pill's width.
+pub fn taskbar_phone_badge_extra(count: u32, size: core.TaskbarSize) -> f32 {
+    if count == 0 { return 0.0 }
+    if count > 99 { return size.pick(12.0, 10.0) }
+    if count >= 10 { size.pick(9.0, 7.5) } else { size.pick(6.0, 5.0) }
+}
+
 /// Width of one module. `mode` runs from 0 (roomy) to 3 (most compact).
 priv fn tbr_module_width(st: TaskbarRightState, widgets: TaskbarWidgetProps, m: core.TaskbarModule, mode: u64) -> f32 {
     let size = st.prefs.size
@@ -308,14 +333,16 @@ priv fn tbr_module_width(st: TaskbarRightState, widgets: TaskbarWidgetProps, m: 
         .Apps => size.metrics().slot + 10.0 + size.metrics().pitch * st.groups.len().to_f32()
         .Weather => {
             if mode >= 2 { return size.pick(36.0, 30.0) }
-            std.f32.clamp(std.f32.ceil(face + tbr_text_width(tbr_weather_text(widgets), font)), size.pick(46.0, 40.0), size.pick(78.0, 68.0))
+            let text_w = wtext_width(tbr_weather_text(widgets), size.pick(13.0, 12.0), true)
+            std.f32.clamp(std.f32.ceil(face + text_w), size.pick(46.0, 40.0), size.pick(78.0, 68.0))
         }
         .Phone => {
             if mode >= 2 { return size.pick(36.0, 30.0) }
-            std.f32.clamp(std.f32.ceil(face + tbr_text_width(tbr_phone_text(st), font)), size.pick(46.0, 40.0), size.pick(88.0, 76.0))
+            let plain = std.f32.clamp(std.f32.ceil(face + tbr_text_width(tbr_phone_text(st), font)), size.pick(46.0, 40.0), size.pick(88.0, 76.0))
+            plain + taskbar_phone_badge_extra(st.phone_unread, size)
         }
         .AiUsage => {
-            let count = widgets.usage.data.providers.len()
+            let count = tbr_usage_count(widgets)
             if count == 0 { return 54.0 }
             8.0 + count.to_f32() * tbr_usage_step(size, st.prefs.ai_pill_style)
         }
@@ -638,6 +665,26 @@ priv fn tbr_menu_size(st: TaskbarRightState, key: str) -> f32 {
     taskbar_menu_height(6, 1) + 28.0
 }
 
+priv fn tbr_weather_height(st: TaskbarRightState) -> f32 {
+    if st.weather_h > 0.0 { st.weather_h } else { weather_flyout_height(WeatherProps {}) }
+}
+
+priv fn tbr_usage_height(st: TaskbarRightState) -> f32 {
+    if st.usage_h > 0.0 { st.usage_h } else { usage_flyout_height(UsageProps {}) }
+}
+
+/// Records how tall the Weather and AI Usage flyouts are with the current data, for
+/// `taskbar_popup_size`. True when one of them is open and its window has to be placed again.
+/// `taskbar_right_update` calls this; the host also calls it after new widget data arrives.
+pub fn taskbar_measure_widgets(mut st: TaskbarRightState, widgets: TaskbarWidgetProps) -> bool {
+    let weather = weather_flyout_height(widgets.weather)
+    let usage = usage_flyout_height(widgets.usage)
+    let moved = (tbr_is_open(st, .Weather, "") && weather != tbr_weather_height(st)) || (tbr_is_open(st, .AiUsage, "") && usage != tbr_usage_height(st))
+    st.weather_h = weather
+    st.usage_h = usage
+    moved
+}
+
 /// Size of the open flyout, for `core.BarMonitor.above`. `work` is the work area height.
 pub fn taskbar_popup_size(st: TaskbarRightState, work: f32) -> ui.Size {
     let .Some(p) = st.popup else { return ui.Size { w: 0.0, h: 0.0 } }
@@ -648,10 +695,10 @@ pub fn taskbar_popup_size(st: TaskbarRightState, work: f32) -> ui.Size {
         .Notifications => ui.Size { w: 348.0, h: taskbar_notifications_height(st.right, st.notices, work) }
         .QuickSettings => ui.Size { w: 348.0, h: 370.0 }
         .Keyboard => ui.Size { w: 336.0, h: 216.0 }
-        .Weather => ui.Size { w: WEATHER_WIDTH, h: std.f32.clamp(work - 96.0, 240.0, 640.0) }
-        .Phone => ui.Size { w: 340.0, h: 148.0 }
-        .AiUsage => ui.Size { w: USAGE_WIDTH, h: std.f32.clamp(work - 96.0, 240.0, 520.0) }
-        .NowPlaying => ui.Size { w: MEDIA_WIDTH, h: 280.0 }
+        .Weather => ui.Size { w: WEATHER_WIDTH, h: std.f32.min(tbr_weather_height(st), std.f32.clamp(work - 96.0, 210.0, 568.0)) }
+        .Phone => ui.Size { w: 340.0, h: taskbar_phone_height(tbr_phone_notices(st).len()) }
+        .AiUsage => ui.Size { w: USAGE_WIDTH, h: std.f32.min(tbr_usage_height(st), std.f32.clamp(work - 96.0, 240.0, 640.0)) }
+        .NowPlaying => ui.Size { w: MEDIA_WIDTH, h: MEDIA_HEIGHT }
         .Settings => ui.Size { w: 460.0, h: std.f32.clamp(work - 72.0, 1.0, 640.0) }
         .Preview => ui.Size {
             w: 2.0 * core.PREVIEW_PAD + core.PREVIEW_CARD_WIDTH * std.num.max(p.cards.len(), 1).to_f32(),
@@ -834,6 +881,7 @@ priv fn tbr_drag_inside(ev: ui.DragEvent) -> bool {
 /// `std.sys.Clock.now()`. The host runs the returned effects in order.
 pub fn taskbar_right_update(mut st: TaskbarRightState, widgets: TaskbarWidgetProps, move msg: TaskbarRightMsg, strip_w: f32, now: u64) -> Vec<TaskbarRightEffect> {
     let out: Vec<TaskbarRightEffect> = []
+    if taskbar_measure_widgets(mut st, widgets) { out.push(TaskbarRightEffect.ShowPopup) }
     match move msg {
         .Noop => {}
         .Widget(m) => {
@@ -1635,21 +1683,21 @@ priv fn tbr_widget_face(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal:
         _ => core.TaskbarSurface.Phone
     }
     let face_st = tbr_status(mut v, pal, tbr_is_open(st, kind, ""), 5.0)
-    let text_st = tbr_font(mut v, size.pick(12.5, 11.5), ui.FACE_MEDIUM, pal.fg)
-    let sub_st = tbr_font(mut v, size.pick(10.5, 9.5), ui.FACE_REGULAR, pal.muted)
     let name = slot.module.name()
     v.row("tbr-widget-$name", ui.Box { w: .Fixed(slot.w), h: .Fixed(h), gap: size.pick(5.0, 4.0), align: .Center, justify: .Center, style: face_st }) { mut v =>
         match slot.module {
             .Weather => {
-                let code = widgets.weather.data.weather_code
-                let day = widgets.weather.data.is_day
+                // Without a forecast the pill shows a plain cloud.
+                let known = widgets.weather.has_data
+                let code: u64 = if known { widgets.weather.data.weather_code } else { 3 }
+                let day = !known || widgets.weather.data.is_day
                 let art = size.pick(18.0, 16.0)
                 v.canvas_static("art", ui.Size { w: art, h: art }, { mut c => weather_icon_paint(mut c, code, day, art) })
-                if !narrow { v.text("temp", tbr_weather_text(widgets), text_st) }
+                if !narrow { v.text("temp", tbr_weather_text(widgets), tbr_font(mut v, size.pick(13.0, 12.0), ui.FACE_SEMIBOLD, pal.fg)) }
             }
             .Phone => {
-                tbr_icon(mut v, "art", .Phone, size.pick(17.0, 15.0), pal.fg)
-                if !narrow { v.text("level", tbr_phone_text(st), text_st) }
+                tbr_phone_art(st, widgets, pal, mut v)
+                if !narrow { v.text("level", tbr_phone_text(st), tbr_font(mut v, size.pick(12.0, 11.0), ui.FACE_MEDIUM, pal.fg)) }
             }
             .AiUsage => tbr_usage_cells(st, widgets, pal, slot.w, mut v)
             _ => {
@@ -1669,6 +1717,25 @@ priv fn tbr_widget_face(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal:
     }
     v.on_click(TaskbarRightMsg.Open { kind: kind, key: "", center: center })
     v.describe_click_label(tbr_module_label(slot.module))
+}
+
+/// The Phone pill's icon, with the unread count over its top-right corner.
+priv fn tbr_phone_art(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
+    let size = st.prefs.size
+    let art = size.pick(17.0, 15.0)
+    if st.phone_unread == 0 {
+        tbr_icon(mut v, "art", .Phone, art, pal.fg)
+        return
+    }
+    let (fill, ink) = taskbar_badge_colors(st.prefs, widgets.dark, widgets.accent_rgb)
+    v.stack("art", ui.Box { w: .Fixed(art + taskbar_phone_badge_extra(st.phone_unread, size)), h: .Fill }) { mut v =>
+        v.col("icon-layer", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            tbr_icon(mut v, "icon", .Phone, art, pal.fg)
+        }
+        v.col("badge-layer", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { top: size.pick(3.0, 2.0) } }) { mut v =>
+            tbr_count_badge(mut v, "badge", core.Mark.Count(st.phone_unread), size.pick(16.0, 14.0), size.pick(3.5, 3.0), fill, ink)
+        }
+    }
 }
 
 priv fn tbr_media_button(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, icon: TbrIcon, side: f32, label: str, move msg: WidgetMsg) {
@@ -1692,22 +1759,32 @@ priv fn tbr_usage_cells(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal:
     let size = st.prefs.size
     let style = tbr_usage_style(st.prefs.ai_pill_style)
     let left = st.prefs.ai_usage_show_left
-    let text_st = tbr_font(mut v, size.pick(11.5, 10.5), ui.FACE_SEMIBOLD, pal.fg)
-    let providers = widgets.usage.data.providers.len()
+    let text_st = tbr_font(mut v, size.pick(12.5, 11.5), ui.FACE_SEMIBOLD, pal.fg)
+    let providers = tbr_usage_count(widgets)
     if providers == 0 {
         v.text("usage-empty", "AI", text_st)
         return
     }
     let pitch = tbr_usage_step(size, st.prefs.ai_pill_style)
     let fit = std.num.clamp(std.f32.floor((w - 7.5) / pitch).to_u64(), 1, providers)
-    let ring = if style == UsagePillStyle.Percent { size.pick(22.0, 20.0) } else { size.pick(28.0, 24.0) }
+    let percent = style == UsagePillStyle.Percent
+    // Every cell is 4 points narrower than the pitch, which is the gap between two gauges.
+    let cell = pitch - TBR_USAGE_GAP
+    let art = if percent { size.pick(16.0, 14.0) } else { cell }
     let dark = pal.dark
-    for i in 0..fit {
-        let p = widgets.usage.data.providers[i]
-        let rings = usage_rings_for(p, left, style, widgets.usage.selected_window, widgets.usage.data.elapsed_seconds)
-        wusage_gauge_view(mut v, "usage-ring-$i", ring, p, rings, dark)
-        if style == UsagePillStyle.Percent && !rings.is_empty() {
-            v.text("usage-percent-$i", "${rings[0].pct}%", text_st)
+    v.row("usage-cells", ui.Box { w: .Hug, h: .Fill, gap: TBR_USAGE_GAP, align: .Center }) { mut v =>
+        for i in 0..fit {
+            let p = widgets.usage.data.providers[i]
+            let rings = usage_rings_for(p, left, style, usage_pick_for(widgets.usage, i), widgets.usage.data.elapsed_seconds)
+            v.row_at("usage-cell", i, ui.Box { w: .Fixed(cell), h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                if percent {
+                    let none: Vec<UsageRing> = []
+                    wusage_gauge_view(mut v, "logo", art, p, none, dark)
+                    v.text("percent", if rings.is_empty() { "—" } else { "${rings[0].pct}%" }, text_st)
+                } else {
+                    wusage_gauge_view(mut v, "ring", art, p, rings, dark)
+                }
+            }
         }
     }
 }
@@ -1975,7 +2052,7 @@ priv fn tbr_app_button(st: TaskbarRightState, apps: [core.App], pal: Palette, ac
 priv fn tbr_apps_view(st: TaskbarRightState, apps: [core.App], pal: Palette, accent_rgb: u32, w: f32, left: f32, mut v: ui.View<TaskbarRightMsg>) {
     let m = st.prefs.size.metrics()
     let split = taskbar_app_split(w, m, st.groups.len())
-    let start_st = tbr_slot_style(mut v, pal, false, false, m.slot_radius)
+    let start_st = tbr_slot_style(mut v, pal, st.start_open, false, m.slot_radius)
     v.row("tbr-apps", ui.Box { w: .Fixed(w), h: .Fixed(m.slot), align: .Center, pad: ui.Insets { left: 5.0 } }) { mut v =>
         v.row("start", ui.Box { w: .Fixed(m.slot), h: .Fixed(m.slot), align: .Center, justify: .Center, style: start_st }) { mut v =>
             tbr_icon(mut v, "logo", .Windows, m.start_icon, pal.accent)
@@ -2085,17 +2162,16 @@ pub fn draw_taskbar_flyout(st: TaskbarRightState, widgets: TaskbarWidgetProps, a
     let size = taskbar_popup_size(st, work)
     match p.kind {
         .Weather => {
-            v.scroll("tbr-weather", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
-                v.scope("widget", { move m => TaskbarRightMsg.Widget(move m) }, { mut v => draw_weather_flyout(pal, widgets.weather, mut v) })
-            }
+            // A click elsewhere closes the flyout, so it has no close button.
+            let weather = widgets.weather.clone()
+            weather.hide_close = true
+            v.scope("tbr-weather", { move m => TaskbarRightMsg.Widget(move m) }, { mut v => draw_weather_flyout(pal, weather, mut v, size.h) })
         }
         .AiUsage => v.scope("tbr-usage", { move m => TaskbarRightMsg.Widget(move m) }, { mut v => draw_usage_flyout(pal, widgets.usage, mut v) })
         .NowPlaying => v.scope("tbr-media", { move m => TaskbarRightMsg.Widget(move m) }, { mut v => draw_media_flyout(pal, widgets.media, mut v) })
         .Menu => tbr_menu_view(st, apps, pal, p.key, size, mut v)
         _ => {
-            // These two size their window for an 8-point margin.
-            let tight = p.kind == core.TaskbarSurface.Preview || p.kind == core.TaskbarSurface.AppOverflow
-            v.col("tbr-flyout", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), gap: 8.0, pad: ui.Insets.all(if tight { core.PREVIEW_PAD } else { 12.0 }), style: tbr_panel_style(mut v, pal) }) { mut v =>
+            v.col("tbr-flyout", ui.Box { w: .Fill, h: .Fill, gap: if p.kind == core.TaskbarSurface.Settings { 8.0 } else { 0.0 }, pad: tbr_flyout_pad(p.kind), style: tbr_panel_style(mut v, pal) }) { mut v =>
                 match p.kind {
                     .Overflow => tbr_overflow_flyout(st, pal, mut v)
                     .AppOverflow => tbr_app_overflow_flyout(st, apps, pal, widgets.accent_rgb, mut v)
@@ -2103,7 +2179,7 @@ pub fn draw_taskbar_flyout(st: TaskbarRightState, widgets: TaskbarWidgetProps, a
                     .Keyboard => tbr_keyboard_flyout(st, pal, mut v)
                     .Calendar => tbr_calendar_flyout(st, pal, mut v)
                     .Notifications => tbr_notifications_flyout(st, apps, pal, mut v)
-                    .Preview => tbr_preview_flyout(st, apps, pal, p, mut v)
+                    .Preview => tbr_preview_flyout(st, apps, pal, p, widgets.media.data.playing, mut v)
                     .Settings => tbr_settings_flyout(st, pal, widgets.accent_rgb, mut v)
                     .Phone => tbr_phone_flyout(st, pal, mut v)
                     _ => {}
@@ -2114,17 +2190,159 @@ pub fn draw_taskbar_flyout(st: TaskbarRightState, widgets: TaskbarWidgetProps, a
     v.key(ui.KeyIn.Escape, ui.Mods {}, TaskbarRightMsg.Dismiss)
 }
 
+/// The margin around a flyout. Those with a footer band run to the edges and pad their own rows.
+priv fn tbr_flyout_pad(kind: core.TaskbarSurface) -> ui.Insets {
+    match kind {
+        .Preview | .AppOverflow => ui.Insets.all(core.PREVIEW_PAD)
+        .Settings => ui.Insets.all(12.0)
+        .Notifications => ui.Insets { left: 14.0, right: 14.0, bottom: TBR_NOTICE_BOTTOM }
+        _ => ui.Insets.zero()
+    }
+}
+
 priv fn tbr_title(mut v: ui.View<TaskbarRightMsg>, pal: Palette, text: str) {
     v.text("title", text, tbr_font(mut v, 14.0, ui.FACE_SEMIBOLD, pal.fg))
     v.describe_heading()
 }
 
-priv fn tbr_phone_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
-    let muted = tbr_font(mut v, 12.0, ui.FACE_REGULAR, pal.muted)
-    tbr_title(mut v, pal, "Phone Link")
-    v.text("level", if st.phone_battery is .Some(p) { "Phone battery $p%" } else { "No phone connected" }, muted)
-    v.button_styled("open", "Open Phone Link", tbr_button(mut v, pal, false), TaskbarRightMsg.SettingsUri("ms-phone:"))
+/// One line of flyout text, cut to `max_w` points and centered in a box `h` points high.
+priv fn tbr_line(mut v: ui.View<TaskbarRightMsg>, key: str, text: str, w: ui.Sizing, h: f32, max_w: f32, font: ui.Font, ink: ui.Color) {
+    let line = wfit_text(mut v, text, font, max_w)
+    wtext(mut v, key, line, w, h, font, ink)
 }
+
+priv fn tbr_rule(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(color_rgba(if pal.dark { 0xFFFFFFu32 } else { 0x000000u32 }, 0.08)) }) })
+}
+
+/// The tint of the band along a flyout's bottom edge.
+priv fn tbr_band_style(mut v: ui.View<TaskbarRightMsg>, pal: Palette) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.with_alpha(pal.fg, if pal.dark { 0.02 } else { 0.03 })) })
+}
+
+/// A footer band `h` points high, its top hairline included.
+priv fn tbr_band(mut v: ui.View<TaskbarRightMsg>, pal: Palette, h: f32, pad_x: f32, body: (mut ui.View<TaskbarRightMsg>) -> ()) {
+    tbr_rule(mut v, pal, "band-rule")
+    v.row("band", ui.Box { w: .Fill, h: .Fixed(h - 1.0), gap: 8.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(pad_x, 0.0), style: tbr_band_style(mut v, pal) }) { mut v => body(mut v) }
+}
+
+/// A band that is one link, such as "More keyboard settings".
+priv fn tbr_link_band(mut v: ui.View<TaskbarRightMsg>, pal: Palette, label: str, move msg: TaskbarRightMsg) {
+    tbr_rule(mut v, pal, "band-rule")
+    v.row("band", ui.Box { w: .Fill, h: .Fixed(47.0), align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: tbr_band_style(mut v, pal) }) { mut v =>
+        v.row("link", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: tbr_quiet(mut v, pal, false, 4.0) }) { mut v =>
+            wtext(mut v, "text", label, .Fill, 20.0, ui.Font.sized(14.0, ui.FACE_REGULAR), pal.fg)
+        }
+        v.on_click(move msg)
+        v.describe_click_label(label)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phone
+// ---------------------------------------------------------------------------
+
+const TBR_PHONE_TOP: f32 = 184.0
+const TBR_PHONE_ROW: f32 = 56.0
+
+/// Indexes of the phone's own notifications in `st.notices`.
+priv fn tbr_phone_notices(st: TaskbarRightState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..st.notices.len() {
+        if tbr_is_phone(st.notices[i].id) { out.push(i) }
+    }
+    out
+}
+
+/// Height of the Phone flyout: one to three notifications are visible, the rest scroll.
+pub fn taskbar_phone_height(notices: u64) -> f32 {
+    TBR_PHONE_TOP + TBR_PHONE_ROW * std.num.clamp(notices, 1, 3).to_f32() + 8.0 + 48.0
+}
+
+priv fn tbr_phone_linked(st: TaskbarRightState) -> bool {
+    st.phone_battery.is_some() || !st.phone_name.is_empty()
+}
+
+priv fn tbr_phone_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
+    let linked = tbr_phone_linked(st)
+    let caption = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let body = ui.Font.sized(14.0, ui.FACE_REGULAR)
+    let name = if st.phone_name.is_empty() { "Phone Link" } else { st.phone_name.clone() }
+    v.col("device", ui.Box { w: .Fill, h: .Fixed(76.0), pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0 } }) { mut v =>
+        tbr_line(mut v, "name", name, .Fill, 28.0, 306.0, ui.Font.sized(20.0, ui.FACE_SEMIBOLD), pal.fg)
+        v.describe_heading()
+        v.spacer("gap", .Fill, .Fixed(2.0))
+        v.row("status", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+            if linked {
+                wglyph(mut v, "connected", "\u{E73E}", 14.0, pal.success)
+                if st.right.controls.bluetooth == .Some(true) { wglyph(mut v, "bluetooth", "\u{E702}", 14.0, pal.fg) }
+                if st.phone_battery is .Some(level) {
+                    let low = level < 15
+                    wglyph(mut v, "battery", std.text.from_scalar(taskbar_battery_codepoint(level, false)), 16.0, if low { pal.danger } else { pal.fg })
+                    wtext(mut v, "level", "$level %", .Hug, 16.0, caption, pal.muted)
+                }
+            } else {
+                wtext(mut v, "none", "No linked device available", .Fill, 16.0, caption, pal.muted)
+            }
+        }
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Fixed(64.0), gap: 8.5, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        tbr_phone_action(mut v, pal, "messages", "\u{E8BD}", "Messages", "ms-phone:messages")
+        tbr_phone_action(mut v, pal, "photos", "\u{EB9F}", "Photos", "ms-phone:photos")
+        tbr_phone_action(mut v, pal, "files", "\u{E724}", "Send files", "ms-phone:filetransfer")
+    }
+    v.col("recent-head", ui.Box { w: .Fill, h: .Fixed(44.0), pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0 } }) { mut v =>
+        wtext(mut v, "text", "Recent notifications", .Fill, 20.0, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pal.fg)
+        v.describe_heading()
+    }
+    let recent = tbr_phone_notices(st)
+    v.scroll("recent", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        if recent.is_empty() {
+            v.row("empty", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+                wtext(mut v, "text", "No recent notifications", .Fill, 20.0, body, pal.muted)
+            }
+        }
+        for i in recent {
+            let n = st.notices[i]
+            let id = n.id
+            v.row_at("notice", i, ui.Box { w: .Fill, h: .Fixed(TBR_PHONE_ROW), gap: 12.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: tbr_quiet(mut v, pal, false, 4.0) }) { mut v =>
+                tbr_source_art(mut v, "art", n.app, 32.0)
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+                        tbr_line(mut v, "heading", if n.title.is_empty() { n.app.clone() } else { n.title.clone() }, .Fill, 20.0, 188.0, body, pal.fg)
+                        tbr_line(mut v, "time", n.time, .Hug, 16.0, 68.0, caption, pal.muted)
+                    }
+                    tbr_line(mut v, "body", n.body, .Fill, 16.0, 260.0, caption, pal.muted)
+                }
+            }
+            v.on_click(TaskbarRightMsg.OpenNotice(id))
+            v.describe_click_label("${n.app}: ${n.title}")
+        }
+    }
+    v.spacer("band-gap", .Fill, .Fixed(8.0))
+    tbr_link_band(mut v, pal, "Open Phone Link", TaskbarRightMsg.SettingsUri("ms-phone:"))
+}
+
+priv fn tbr_phone_action(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, glyph: str, label: str, uri: str) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 4.0,
+    })
+    v.col(key, ui.Box { w: .Fixed(97.0), h: .Fixed(64.0), gap: 4.0, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+        wglyph(mut v, "glyph", glyph, 20.0, pal.fg)
+        wtext(mut v, "text", label, .Fill, 16.0, ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), pal.fg)
+    }
+    v.on_click(TaskbarRightMsg.SettingsUri(uri.clone()))
+    v.describe_click_label(label)
+}
+
+// ---------------------------------------------------------------------------
+// Hidden tray icons and apps
+// ---------------------------------------------------------------------------
 
 priv fn tbr_overflow_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
     let muted = tbr_font(mut v, 12.0, ui.FACE_REGULAR, pal.muted)
@@ -2134,10 +2352,14 @@ priv fn tbr_overflow_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<
         if !st.right.tray[i].promoted(st.prefs) { hidden.push(i) }
     }
     let center = if st.popup is .Some(p) { p.center } else { 0.0 }
-    v.scroll("tray-grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        if hidden.is_empty() { v.text("empty", "No hidden tray icons", muted) }
+    // 9 points above and below the grid and a 46-point band make up `taskbar_overflow_height`.
+    v.spacer("grid-top", .Fill, .Fixed(9.0))
+    v.scroll("tray-grid", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if hidden.is_empty() {
+            v.row("empty", ui.Box { w: .Fill, h: .Fixed(46.0), align: .Center, justify: .Center }) { mut v => v.text("text", "No hidden tray icons", muted) }
+        }
         for row in 0..(hidden.len() + 3) / 4 {
-            v.row_at("row", row, ui.Box { w: .Fill, h: .Fixed(46.0), gap: 2.0, align: .Center }) { mut v =>
+            v.row_at("row", row, ui.Box { w: .Fill, h: .Fixed(46.0), gap: 4.0, align: .Center }) { mut v =>
                 for k in row * 4..std.num.min(row * 4 + 4, hidden.len()) {
                     let item = st.right.tray[hidden[k]]
                     v.row_at("item", hidden[k], ui.Box { w: .Fixed(46.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: cell_st }) { mut v =>
@@ -2150,10 +2372,11 @@ priv fn tbr_overflow_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<
             }
         }
     }
-    v.row("footer", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text("hint", "Right-click to pin", muted)
+    v.spacer("grid-bottom", .Fill, .Fixed(9.0))
+    tbr_band(mut v, pal, 46.0, 12.0, { mut v =>
+        wtext(mut v, "hint", "Right-click to pin", .Hug, 15.0, ui.Font.sized(11.0, ui.FACE_REGULAR), pal.muted)
         v.button_styled("native", "Windows tray", tbr_button(mut v, pal, false), TaskbarRightMsg.OpenNative(.Overflow))
-    }
+    })
 }
 
 priv fn tbr_app_overflow_flyout(st: TaskbarRightState, apps: [core.App], pal: Palette, accent_rgb: u32, mut v: ui.View<TaskbarRightMsg>) {
@@ -2176,7 +2399,7 @@ priv fn tbr_theme(pal: Palette) -> ui.tokens.Theme {
     if pal.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
 }
 
-/// A quick-settings tile. Lit tiles are on; the rest are off or only open Settings.
+/// A quick-settings tile, 102 by 82 points. Lit tiles are on; the rest are off or only open Settings.
 priv fn tbr_tile(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, icon: TbrIcon, title: str, status: str, on: bool, move msg: TaskbarRightMsg) {
     let ink = if on { pal.accent_fg } else { pal.fg }
     // The tile is one control: its button half follows the hover of the whole.
@@ -2189,37 +2412,44 @@ priv fn tbr_tile(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, icon: 
         radius: 4.0,
         inherit_hover: true,
     })
-    let title_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(pal.fg) })
-    let status_st = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center), color: .Some(pal.muted) })
-    v.col(key, ui.Box { w: .Fill, h: .Fixed(78.0), gap: 2.0, align: .Center }) { mut v =>
-        v.row("button", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, justify: .Center, style: button_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fixed(102.0), h: .Fixed(82.0), align: .Center }) { mut v =>
+        v.row("button", ui.Box { w: .Fixed(100.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: button_st }) { mut v =>
             tbr_icon(mut v, "icon", icon, 17.0, ink)
         }
-        v.text("title", title, title_st)
-        v.text("status", status, status_st)
+        v.spacer("gap", .Fill, .Fixed(3.0))
+        wtext(mut v, "title", title, .Fill, 17.0, ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), pal.fg)
+        wtext(mut v, "status", status, .Fill, 15.0, ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), pal.muted)
     }
     v.on_click(move msg)
     v.describe_click_label("$title, $status")
 }
 
-priv fn tbr_level_row(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, icon: TbrIcon, label: str, value: Option<u8>, brightness: bool) {
-    let text_st = tbr_font(mut v, 12.0, ui.FACE_REGULAR, pal.muted)
-    v.row(key, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
-        v.row("lead", ui.Box { w: .Fixed(30.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: tbr_quiet(mut v, pal, false, 5.0) }) { mut v =>
+/// A brightness or volume slider, 40 points high. The volume row ends in the output picker's arrow.
+priv fn tbr_level_row(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, icon: TbrIcon, label: str, value: Option<u8>, brightness: bool, outputs: bool = false) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(40.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.row("lead", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: tbr_quiet(mut v, pal, false, 5.0) }) { mut v =>
             tbr_icon(mut v, "icon", icon, 16.0, pal.fg)
         }
         if !brightness {
             v.on_click(TaskbarRightMsg.ToggleMute)
             v.describe_click_label("Mute")
         }
+        let caption = ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right)
         if value is .Some(level) {
-            let spec = ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: 210.0 }
+            let spec = ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: 192.0 }
             ui.kit.slider(mut v, "slider", label, level.to_f32(), spec, tbr_theme(pal), { x =>
                 if brightness { TaskbarRightMsg.Brightness(x) } else { TaskbarRightMsg.Volume(x) }
             })
-            v.text("value", "$level", text_st)
+            wtext(mut v, "value", "$level%", .Fixed(38.0), 16.0, caption, pal.muted)
         } else {
-            v.text("value", "$label unavailable", text_st)
+            wtext(mut v, "value", "$label unavailable", .Fill, 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), pal.muted)
+        }
+        if outputs {
+            v.row("outputs", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: tbr_quiet(mut v, pal, false, 5.0) }) { mut v =>
+                tbr_icon(mut v, "chevron", .ChevronRight, 12.0, pal.fg)
+            }
+            v.on_click(TaskbarRightMsg.ShowOutputs(true))
+            v.describe_click_label("Choose sound output")
         }
     }
 }
@@ -2237,101 +2467,129 @@ pub fn taskbar_battery_note(c: core.BarControls) -> str {
 
 priv fn tbr_quick_flyout(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
     let controls = st.right.controls
-    let muted = tbr_font(mut v, 12.0, ui.FACE_REGULAR, pal.muted)
-    let button_st = tbr_button(mut v, pal, false)
     if st.right.picker {
         tbr_output_picker(st, pal, mut v)
         return
     }
     let radio = if controls.bluetooth is .Some(on) { if on { "On" } else { "Off" } } else { "Unavailable" }
     let power = if controls.saver { "Saver on" } else if controls.charging { "Charging" } else if controls.battery.is_some() { "On battery" } else { "Plugged in" }
-    v.row("tiles-a", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+    v.spacer("tiles-top", .Fill, .Fixed(16.0))
+    v.row("tiles-a", ui.Box { w: .Fill, h: .Fixed(82.0), gap: 5.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
         tbr_tile(mut v, pal, "network", if controls.network == 1 { .Ethernet } else { .Wifi }, if controls.network == 1 { "Ethernet" } else { "Wi-Fi" }, if controls.network == 1 { "Connected" } else { tbr_network_label(controls) }, controls.network != 0, TaskbarRightMsg.SettingsPage(1))
         tbr_tile(mut v, pal, "bluetooth", .Bluetooth, "Bluetooth", radio, controls.bluetooth == .Some(true), TaskbarRightMsg.SettingsPage(2))
-        // Windows has no public state API for these two, so they never claim a state.
-        tbr_tile(mut v, pal, "airplane", .Airplane, "Airplane", "Settings", false, TaskbarRightMsg.SettingsUri("ms-settings:network-airplanemode"))
-        tbr_tile(mut v, pal, "night", .Moon, "Night light", "Settings", false, TaskbarRightMsg.SettingsUri("ms-settings:nightlight"))
-    }
-    v.row("tiles-b", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         tbr_tile(mut v, pal, "dnd", .Moon, "Do not disturb", if st.right.dnd { "On" } else { "Off" }, st.right.dnd, TaskbarRightMsg.ToggleDnd)
+    }
+    v.spacer("tiles-gap", .Fill, .Fixed(7.0))
+    v.row("tiles-b", ui.Box { w: .Fill, h: .Fixed(82.0), gap: 5.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
         tbr_tile(mut v, pal, "dark", .Contrast, "Dark mode", if widgets.dark { "On" } else { "Off" }, widgets.dark, TaskbarRightMsg.ToggleTheme)
         tbr_tile(mut v, pal, "power", .Power, "Power", power, controls.saver, TaskbarRightMsg.SettingsPage(3))
         tbr_tile(mut v, pal, "taskbar", .Gear, "Taskbar", "Settings", false, TaskbarRightMsg.Open { kind: core.TaskbarSurface.Settings, key: "", center: if st.popup is .Some(p) { p.center } else { 0.0 } })
     }
+    v.spacer("levels-top", .Fill, .Fixed(15.0))
     tbr_level_row(mut v, pal, "brightness", .Sun, "Brightness", st.right.brightness, true)
-    v.row("volume-line", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-        tbr_level_row(mut v, pal, "volume", taskbar_volume_icon(controls), "Volume", controls.volume, false)
-    }
-    v.row("output", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(8.0, 0.0), style: tbr_quiet(mut v, pal, false, 5.0) }) { mut v =>
-        let current = "Sound output"
-        for o in controls.outputs {
-            if o.selected { current = clip_text(o.name, 40) }
-        }
-        v.text("name", current, muted)
-        tbr_icon(mut v, "chevron", .ChevronRight, 12.0, pal.muted)
-    }
-    v.on_click(TaskbarRightMsg.ShowOutputs(true))
-    v.describe_click_label("Choose sound output")
+    v.spacer("levels-gap", .Fill, .Fixed(15.0))
+    tbr_level_row(mut v, pal, "volume", taskbar_volume_icon(controls), "Volume", controls.volume, false, true)
     v.space()
-    v.row("footer", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-        let note = taskbar_battery_note(controls)
-        let line = if controls.battery is .Some(level) { if note.is_empty() { "$level%" } else { "$level%  $note" } } else { "" }
-        v.text("battery", line, muted)
-        v.button_styled("settings", "Windows Settings", button_st, TaskbarRightMsg.SettingsPage(0))
-    }
+    let note = taskbar_battery_note(controls)
+    let line = if controls.battery is .Some(level) { if note.is_empty() { "$level%" } else { "$level%  $note" } } else { " " }
+    tbr_band(mut v, pal, 48.0, 16.0, { mut v =>
+        wtext(mut v, "battery", line, .Fill, 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), pal.muted)
+        v.row("settings", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: tbr_quiet(mut v, pal, false, 5.0) }) { mut v =>
+            tbr_icon(mut v, "icon", .Gear, 16.0, pal.fg)
+        }
+        v.on_click(TaskbarRightMsg.SettingsPage(0))
+        v.describe_click_label("Windows Settings")
+    })
 }
 
 priv fn tbr_output_picker(st: TaskbarRightState, pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
-    let muted = tbr_font(mut v, 12.0, ui.FACE_REGULAR, pal.muted)
-    let text_st = tbr_font(mut v, 12.5, ui.FACE_REGULAR, pal.fg)
-    let button_st = tbr_button(mut v, pal, false)
-    v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
-        tbr_glyph_button(mut v, pal, "back", .Back, "Back", TaskbarRightMsg.ShowOutputs(false))
+    let body = ui.Font.sized(14.0, ui.FACE_REGULAR)
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(56.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.row("back", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: tbr_quiet(mut v, pal, false, 5.0) }) { mut v =>
+            tbr_icon(mut v, "icon", .Back, 14.0, pal.fg)
+        }
+        v.on_click(TaskbarRightMsg.ShowOutputs(false))
+        v.describe_click_label("Back")
         tbr_title(mut v, pal, "Sound output")
     }
-    v.scroll("outputs", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-        if st.right.controls.outputs.is_empty() { v.text("empty", "No devices available", muted) }
+    v.scroll("outputs", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if st.right.controls.outputs.is_empty() { wtext(mut v, "empty", "No devices available", .Fill, 20.0, body, pal.muted) }
         for i in 0..st.right.controls.outputs.len() {
             let o = st.right.controls.outputs[i]
-            v.row_at("device", i, ui.Box { w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: tbr_quiet(mut v, pal, o.selected, 5.0) }) { mut v =>
-                v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(if o.selected { pal.accent } else { ui.Color.clear() }), radius: 1.5 }) })
-                tbr_icon(mut v, "speaker", .VolumeHigh, 15.0, pal.fg)
-                v.text("name", clip_text(o.name, 44), text_st)
+            v.row_at("device", i, ui.Box { w: .Fill, h: .Fixed(40.0), gap: 10.0, align: .Center, style: tbr_quiet(mut v, pal, o.selected, 4.0) }) { mut v =>
+                tbr_accent_bar(mut v, pal, o.selected)
+                tbr_icon(mut v, "speaker", .VolumeHigh, 16.0, pal.fg)
+                tbr_line(mut v, "name", o.name, .Fill, 20.0, 262.0, body, pal.fg)
             }
             v.on_click(TaskbarRightMsg.PickOutput(o.id.clone()))
             v.describe_radio(o.selected)
         }
     }
     tbr_level_row(mut v, pal, "volume", taskbar_volume_icon(st.right.controls), "Volume", st.right.controls.volume, false)
-    v.button_styled("sound", "Sound settings", button_st, TaskbarRightMsg.SettingsPage(4))
+    v.spacer("band-gap", .Fill, .Fixed(8.0))
+    tbr_link_band(mut v, pal, "Sound settings", TaskbarRightMsg.SettingsPage(4))
+}
+
+/// The accent bar at the left edge of a selected row. An unselected row keeps its room.
+priv fn tbr_accent_bar(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool) {
+    v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(if on { pal.accent } else { ui.Color.clear() }), radius: 1.5 }) })
+}
+
+/// The "Win + Space" hint as two keycaps.
+priv fn tbr_keycaps(mut v: ui.View<TaskbarRightMsg>, pal: Palette) {
+    let cap_st = v.style(ui.Style { bg: .Some(pal.card), border: .Some(pal.border), border_w: 1.0, radius: 4.0 })
+    let pane_st = v.style(ui.Style { bg: .Some(pal.fg), radius: 0.5 })
+    v.row("keys", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 5.0, align: .Center }) { mut v =>
+        v.row("win", ui.Box { w: .Fixed(26.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: cap_st }) { mut v =>
+            v.col("logo", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), gap: 1.0 }) { mut v =>
+                for line in 0..2u64 {
+                    v.row_at("panes", line, ui.Box { w: .Fixed(11.0), h: .Fixed(5.0), gap: 1.0 }) { mut v =>
+                        v.rect("a", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: pane_st })
+                        v.rect("b", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: pane_st })
+                    }
+                }
+            }
+        }
+        wtext(mut v, "plus", "+", .Hug, 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), pal.muted)
+        v.row("space", ui.Box { w: .Fixed(54.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: cap_st }) { mut v =>
+            wtext(mut v, "text", "Space", .Fill, 16.0, ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), pal.fg)
+        }
+    }
+    v.decorative()
 }
 
 priv fn tbr_keyboard_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
-    let muted = tbr_font(mut v, 11.5, ui.FACE_REGULAR, pal.muted)
-    let code_st = tbr_font(mut v, 13.0, ui.FACE_SEMIBOLD, pal.fg)
-    let name_st = tbr_font(mut v, 12.5, ui.FACE_REGULAR, pal.fg)
-    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-        tbr_title(mut v, pal, "Keyboard layout")
-        v.text("hint", "Win + Space", muted)
+    let body = ui.Font.sized(14.0, ui.FACE_REGULAR)
+    let caption = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(50.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        wtext(mut v, "title", "Keyboard layout", .Fill, 20.0, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pal.fg)
+        v.describe_heading()
+        tbr_keycaps(mut v, pal)
     }
-    v.scroll("layouts", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-        if st.right.controls.layouts.is_empty() { v.text("empty", "No keyboard layouts available", muted) }
+    v.scroll("layouts", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        if st.right.controls.layouts.is_empty() {
+            v.row("empty", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                wtext(mut v, "text", "No keyboard layouts available", .Fill, 20.0, body, pal.muted)
+            }
+        }
         for i in 0..st.right.controls.layouts.len() {
             let c = st.right.controls.layouts[i]
             let text = c.metadata()
-            v.row_at("layout", i, ui.Box { w: .Fill, h: .Fixed(52.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: tbr_quiet(mut v, pal, c.selected, 5.0) }) { mut v =>
-                v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(if c.selected { pal.accent } else { ui.Color.clear() }), radius: 1.5 }) })
-                v.text_box("code", text.code, .Fixed(38.0), .Hug, code_st)
+            v.row_at("layout", i, ui.Box { w: .Fill, h: .Fixed(56.0), align: .Center, style: tbr_quiet(mut v, pal, c.selected, 4.0) }) { mut v =>
+                tbr_accent_bar(mut v, pal, c.selected)
+                v.spacer("bar-gap", .Fixed(13.0), .Fixed(1.0))
+                wtext(mut v, "code", text.code, .Fixed(48.0), 20.0, body, pal.fg)
                 v.col("names", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                    v.text("language", text.language, name_st)
-                    v.text("layout", text.layout, muted)
+                    tbr_line(mut v, "language", text.language, .Fill, 20.0, 248.0, body, pal.fg)
+                    tbr_line(mut v, "layout", text.layout, .Fill, 16.0, 248.0, caption, pal.muted)
                 }
             }
             v.on_click(TaskbarRightMsg.PickLayout(c.id.clone()))
             v.describe_radio(c.selected)
         }
     }
-    v.button_styled("more", "More keyboard settings", tbr_button(mut v, pal, false), TaskbarRightMsg.SettingsPage(5))
+    v.spacer("band-gap", .Fill, .Fixed(6.0))
+    tbr_link_band(mut v, pal, "More keyboard settings", TaskbarRightMsg.SettingsPage(5))
 }
 
 // ---------------------------------------------------------------------------
@@ -2354,79 +2612,115 @@ priv fn tbr_calendar_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<
     let today = st.clock.today()
     let page = today.month_at(st.month)
     let picked = st.right.selected ?? today
-    let muted = tbr_font(mut v, 11.5, ui.FACE_REGULAR, pal.muted)
-    let body = tbr_font(mut v, 12.5, ui.FACE_REGULAR, pal.fg)
-    let button_st = tbr_button(mut v, pal, false)
-    let clock = core.ClockPrefs { show_seconds: true, show_date: false, use_24h: st.prefs.clock.use_24h }
+    let body = ui.Font.sized(14.0, ui.FACE_REGULAR)
+    let strong = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    let caption = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    // The panel's own clock always shows 24 hours and seconds, whatever the bar shows.
+    let clock = core.ClockPrefs { show_seconds: true, show_date: false, use_24h: true }
     let now = clock.lines(st.clock, st.right.seconds)
-    v.text("now", now.time, tbr_font(mut v, 28.0, ui.FACE_LIGHT, pal.fg))
-    v.text("date", taskbar_long_date(today), tbr_font(mut v, 12.5, ui.FACE_REGULAR, pal.accent))
-    v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 4.0, align: .Center }) { mut v =>
-        v.text_box("month", "${tbr_month_name(page)} ${page.year}", .Fill, .Hug, tbr_font(mut v, 13.0, ui.FACE_SEMIBOLD, pal.fg))
-        v.button_styled("today", "Today", button_st, TaskbarRightMsg.Today)
+    let small_st = v.style(ui.Style {
+        bg: .Some(pal.card),
+        hover_bg: .Some(pal.card_hover),
+        pressed_bg: .Some(pal.card_pressed),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 4.0,
+    })
+    v.row("now-row", ui.Box { w: .Fill, h: .Fixed(72.0), pad: ui.Insets { left: 16.0, right: 21.0 } }) { mut v =>
+        v.col("now-text", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            wtext(mut v, "now", now.time, .Fill, 37.0, ui.Font { tabular_digits: true, ..ui.Font.sized(28.0, ui.FACE_SEMIBOLD) }, pal.fg)
+            wtext(mut v, "date", taskbar_long_date(today), .Fill, 20.0, body, pal.fg)
+        }
+        v.col("today-box", ui.Box { w: .Fixed(64.0), h: .Fill, pad: ui.Insets { top: 22.0 } }) { mut v =>
+            v.row("today", ui.Box { w: .Fixed(64.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: small_st }) { mut v =>
+                wtext(mut v, "text", "Today", .Fill, 16.0, ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), pal.fg)
+            }
+            v.on_click(TaskbarRightMsg.Today)
+            v.describe_click_label("Today")
+        }
+    }
+    tbr_rule(mut v, pal, "now-rule")
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 16.0, right: 20.0 } }) { mut v =>
+        wtext(mut v, "month", "${tbr_month_name(page)} ${page.year}", .Fill, 20.0, strong, pal.fg)
         for step in 0..2u64 {
-            v.row_at("step", step, ui.Box { w: .Fixed(28.0), h: .Fixed(26.0), align: .Center, justify: .Center, pad: ui.Insets.zero(), style: button_st }) { mut v =>
+            v.row_at("step", step, ui.Box { w: .Fixed(32.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: tbr_quiet(mut v, pal, false, 4.0) }) { mut v =>
                 tbr_icon(mut v, "chevron", if step == 0 { .ChevronUp } else { .ChevronDown }, 12.0, pal.fg)
             }
             v.on_click(TaskbarRightMsg.ShiftMonth(if step == 0 { -1 } else { 1 }))
             v.describe_click_label(if step == 0 { "Previous month" } else { "Next month" })
         }
     }
-    let head_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(pal.muted) })
-    v.row("weekdays", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        for i in 0..7u64 { v.text_box("weekday-$i", TBR_WEEKDAYS[i][0..2], .Fill, .Hug, head_st) }
+    v.row("weekdays", ui.Box { w: .Fill, h: .Fixed(21.0), pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        for i in 0..7u64 {
+            wtext(mut v, "weekday-$i", TBR_WEEKDAYS[i][0..2], .Fixed(44.0), 16.0, ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), pal.muted)
+        }
     }
     let grid = page.grid()
-    v.col("grid", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+    v.col("grid", ui.Box { w: .Fill, h: .Fixed(180.0), pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
         for week in 0..6u64 {
-            v.row_at("week", week, ui.Box { w: .Fill, h: .Fixed(28.0) }) { mut v =>
+            v.row_at("week", week, ui.Box { w: .Fill, h: .Fixed(30.0) }) { mut v =>
                 for k in week * 7..week * 7 + 7 {
                     tbr_day_cell(st, pal, grid[k], k, today, picked, grid[k].month == page.month, mut v)
                 }
             }
         }
     }
-    v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(pal.border) }) })
-    v.text("agenda-title", "${tbr_month_name(picked)} ${picked.day}  ·  Outlook", muted)
-    v.scroll("agenda", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-        if st.right.agenda is .Some(events) {
-            let shown: u64 = 0
-            for i in 0..events.len() {
-                if !events[i].includes(picked) { continue }
-                v.row_at("event", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    v.text_box("time", events[i].time, .Fixed(92.0), .Hug, muted)
-                    v.text("title", clip_text(events[i].title, 34), body)
+    v.spacer("agenda-gap", .Fill, .Fixed(7.0))
+    tbr_rule(mut v, pal, "agenda-rule")
+    // 72 + 1 + 38 + 21 + 180 + 7 + 1 leave a band of 120 points.
+    v.col("agenda-band", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 12.0 }, style: tbr_band_style(mut v, pal) }) { mut v =>
+        wtext(mut v, "agenda-title", "${tbr_month_name(picked)} ${picked.day} · Outlook", .Fill, 20.0, strong, pal.fg)
+        v.spacer("agenda-title-gap", .Fill, .Fixed(6.0))
+        v.scroll("agenda", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            if st.right.agenda is .Some(events) {
+                let shown: u64 = 0
+                for i in 0..events.len() {
+                    if !events[i].includes(picked) { continue }
+                    v.row_at("event", i, ui.Box { w: .Fill, h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                        v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(pal.accent), radius: 1.5 }) })
+                        tbr_line(mut v, "time", events[i].time, .Fixed(86.0), 16.0, 85.0, caption, pal.muted)
+                        tbr_line(mut v, "title", events[i].title, .Fill, 20.0, 186.0, body, pal.fg)
+                    }
+                    shown += 1
                 }
-                shown += 1
+                if shown == 0 { wtext(mut v, "none", "No events for this day", .Fill, 20.0, body, pal.muted) }
+            } else {
+                wtext(mut v, "signed-out", "Sign in to Outlook Calendar to see events", .Fill, 20.0, body, pal.muted)
             }
-            if shown == 0 { v.text("none", "No events for this day", muted) }
-        } else {
-            v.text("signed-out", "Sign in to Outlook Calendar to see events", muted)
         }
     }
 }
 
 priv fn tbr_day_cell(st: TaskbarRightState, pal: Palette, day: core.CalDay, index: u64, today: core.CalDay, picked: core.CalDay, in_month: bool, mut v: ui.View<TaskbarRightMsg>) {
     let is_today = day == today
-    let ink = if is_today { pal.accent_fg } else if in_month { pal.fg } else { pal.muted }
+    let is_picked = day == picked && !is_today
+    let ink = if is_today { pal.accent_fg } else if in_month { pal.fg } else { ui.Color.with_alpha(pal.muted, 0.6) }
     let busy = false
     if st.right.agenda is .Some(events) {
         for e in events {
             if e.includes(day) { busy = true }
         }
     }
-    let cell_st = v.style(ui.Style {
-        bg: .Some(if is_today { pal.accent } else { ui.Color.clear() }),
-        hover_bg: .Some(if is_today { pal.accent } else { pal.card_hover }),
-        border: .Some(if day == picked { pal.accent } else { ui.Color.clear() }),
-        border_w: 1.0,
+    let rest = if is_today { pal.accent } else if is_picked { ui.Color.with_alpha(pal.accent, 0.1) } else { ui.Color.clear() }
+    let disc_st = v.style(ui.Style {
+        bg: .Some(rest),
+        hover_bg: .Some(if is_today { ui.Color.with_alpha(pal.accent, 0.9) } else { pal.card_hover }),
+        border: .Some(if is_picked { pal.accent } else { ui.Color.clear() }),
+        border_w: 1.5,
         radius: 14.0,
     })
-    let text_st = v.style(ui.Style { font: ui.Font.aligned(12.0, if is_today { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center), color: .Some(ink) })
-    v.row_at("day", index, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
-        v.col("disc", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: cell_st }) { mut v =>
-            v.text("number", "${day.day}", text_st)
-            if busy { v.rect("dot", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(if is_today { pal.accent_fg } else { pal.accent }), radius: 2.0 }) }) }
+    let dot_st = v.style(ui.Style { bg: .Some(if is_today { pal.accent_fg } else { pal.accent }), radius: 2.0 })
+    v.row_at("day", index, ui.Box { w: .Fixed(44.0), h: .Fixed(30.0), justify: .Center }) { mut v =>
+        // The dot is a layer of its own, so a busy day's number stays centered.
+        v.stack("disc", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: disc_st }) { mut v =>
+            v.col("number-layer", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                wtext(mut v, "number", "${day.day}", .Fill, 16.0, ui.Font.aligned(12.0, if is_today { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center), ink)
+            }
+            if busy {
+                v.col("dot-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 22.0 } }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: dot_st })
+                }
+            }
         }
         v.on_click(TaskbarRightMsg.SelectDay(day))
         v.describe_click_label(taskbar_long_date(day))
@@ -2440,7 +2734,8 @@ priv fn tbr_day_cell(st: TaskbarRightState, pal: Palette, day: core.CalDay, inde
 priv fn tbr_notifications_flyout(st: TaskbarRightState, apps: [core.App], pal: Palette, mut v: ui.View<TaskbarRightMsg>) {
     let muted = tbr_font(mut v, 12.0, ui.FACE_REGULAR, pal.muted)
     let button_st = tbr_button(mut v, pal, false)
-    v.row("head", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+    // The head and the note are the top part of `taskbar_notifications_height`.
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(if st.right.dnd { 48.0 } else { 53.0 }), gap: 6.0, align: .Center }) { mut v =>
         v.text_box("heading", "Notifications", .Fill, .Hug, tbr_font(mut v, 14.0, ui.FACE_SEMIBOLD, pal.fg))
         v.row("dnd", ui.Box { w: .Fixed(30.0), h: .Fixed(26.0), align: .Center, justify: .Center, pad: ui.Insets.zero(), style: tbr_button(mut v, pal, st.right.dnd) }) { mut v =>
             tbr_icon(mut v, "icon", if st.right.dnd { .Moon } else { .Bell }, 14.0, if st.right.dnd { pal.accent_fg } else { pal.fg })
@@ -2450,7 +2745,9 @@ priv fn tbr_notifications_flyout(st: TaskbarRightState, apps: [core.App], pal: P
         v.describe_click_label("Do not disturb")
         if !st.notices.is_empty() { v.button_styled("clear", "Clear all", button_st, TaskbarRightMsg.ClearNotices) }
     }
-    if st.right.dnd { v.text("dnd-note", "Do Not Disturb is on", muted) }
+    if st.right.dnd {
+        v.row("dnd-note", ui.Box { w: .Fill, h: .Fixed(24.0) }) { mut v => v.text("text", "Do Not Disturb is on", muted) }
+    }
     if st.notices.is_empty() {
         v.row("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.text("caught-up", "All caught up", muted)
@@ -2560,19 +2857,21 @@ priv fn tbr_notice_card(st: TaskbarRightState, pal: Palette, n: core.Notice, ind
 /// Preview cards. Each leaves a thumbnail-sized gap: the host registers the DWM
 /// thumbnails from `TaskbarPopup.thumb_slots`, and finds the hovered card for live peek
 /// with `core.hovered_preview_card`.
-priv fn tbr_preview_flyout(st: TaskbarRightState, apps: [core.App], pal: Palette, p: core.TaskbarPopup, mut v: ui.View<TaskbarRightMsg>) {
+priv fn tbr_preview_flyout(st: TaskbarRightState, apps: [core.App], pal: Palette, p: core.TaskbarPopup, playing: bool, mut v: ui.View<TaskbarRightMsg>) {
     let title_st = tbr_font(mut v, 12.0, ui.FACE_MEDIUM, pal.fg)
     let muted = tbr_font(mut v, 11.5, ui.FACE_MEDIUM, pal.muted)
     let card_st = tbr_quiet(mut v, pal, false, 9.0)
     let thumb_st = v.style(ui.Style { bg: .Some(pal.surface_alt), radius: 6.0 })
     let close_st = v.style(ui.Style { hover_bg: .Some(color_rgb(0xd83b3bu32)), radius: 6.0 })
-    v.row("cards", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    // Windows draws the live picture over each gap: 8 points in from the card and 36 to 156 down.
+    let card_pad = ui.Insets { left: 8.0, top: 2.0, right: 8.0 }
+    v.row("cards", ui.Box { w: .Fill, h: .Fixed(core.PREVIEW_CARDS_HEIGHT - 2.0 * core.PREVIEW_PAD) }) { mut v =>
         for i in 0..p.cards.len() {
             match p.cards[i] {
                 .Window(w) => {
                     let hwnd = w.hwnd
                     let live = p.preview_source(i, 0, w, false)
-                    v.col_at("window", i, ui.Box { w: .Fixed(core.PREVIEW_CARD_WIDTH), h: .Fill, gap: 4.0, pad: ui.Insets.all(4.0), style: card_st }) { mut v =>
+                    v.col_at("window", i, ui.Box { w: .Fixed(core.PREVIEW_CARD_WIDTH), h: .Fill, pad: card_pad, style: card_st }) { mut v =>
                         v.row("head", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
                             if tbr_group_index(st, p.key) is .Some(gi) { tbr_group_art(st, st.groups[gi], apps, "art", 16.0, mut v) }
                             v.text_box("title", clip_text(w.title, 26), .Fill, .Hug, title_st)
@@ -2600,7 +2899,7 @@ priv fn tbr_preview_flyout(st: TaskbarRightState, apps: [core.App], pal: Palette
                 }
                 .Group(snap) => {
                     let first: u64 = if snap.windows.is_empty() { 0 } else { snap.windows[0].hwnd }
-                    v.col_at("snap", i, ui.Box { w: .Fixed(core.PREVIEW_CARD_WIDTH), h: .Fill, gap: 4.0, pad: ui.Insets.all(4.0), style: card_st }) { mut v =>
+                    v.col_at("snap", i, ui.Box { w: .Fixed(core.PREVIEW_CARD_WIDTH), h: .Fill, pad: card_pad, style: card_st }) { mut v =>
                         v.row("head", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
                             tbr_icon(mut v, "icon", .Group, 14.0, pal.fg)
                             v.text("title", "Group of ${snap.windows.len()}", title_st)
@@ -2611,6 +2910,30 @@ priv fn tbr_preview_flyout(st: TaskbarRightState, apps: [core.App], pal: Palette
                 }
             }
         }
+    }
+    if p.media == 0 && !p.spotify_tile { return }
+    // Bits of `media`: 1 play, 2 pause, 4 previous, 8 next, 16 playing.
+    let known = p.media != 0
+    let now_playing = if known { (p.media & 16) != 0 } else { playing }
+    let toggle_bit: i32 = if now_playing { 2 } else { 1 }
+    let can_toggle = !known || (p.media & toggle_bit) != 0
+    v.spacer("actions-gap", .Fill, .Fixed(14.0))
+    v.row("actions", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        tbr_preview_action(mut v, pal, "prev", "\u{E892}", "Previous", !known || (p.media & 4) != 0, WidgetMsg.MediaPrev)
+        tbr_preview_action(mut v, pal, "toggle", taskbar_glyph(if now_playing { .Pause } else { .Play }), if now_playing { "Pause" } else { "Play" }, can_toggle, WidgetMsg.MediaPlayPause)
+        tbr_preview_action(mut v, pal, "next", taskbar_glyph(.Next), "Next", !known || (p.media & 8) != 0, WidgetMsg.MediaNext)
+    }
+}
+
+/// One playback button under a player's preview. Without `on` the player cannot do it now.
+priv fn tbr_preview_action(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, glyph: str, label: str, on: bool, move msg: WidgetMsg) {
+    let button_st = if on { tbr_quiet(mut v, pal, false, 4.0) } else { v.style(ui.Style {}) }
+    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: button_st }) { mut v =>
+        wglyph(mut v, "glyph", glyph, 14.0, if on { pal.fg } else { ui.Color.with_alpha(pal.muted, 0.45) })
+    }
+    if on {
+        v.on_click(TaskbarRightMsg.Widget(move msg))
+        v.describe_click_label(label)
     }
 }
 
@@ -3270,4 +3593,115 @@ test "taskbar_battery_and_date_labels" {
     assert taskbar_battery_note(core.BarControls { minutes: .Some(65) }) == "1h 05m remaining"
     assert taskbar_battery_note(core.BarControls {}) == ""
     assert taskbar_long_date(core.CalDay.new(2026, 12, 16)) == "Wednesday, December 16, 2026"
+}
+
+priv fn tbrt_popup(kind: core.TaskbarSurface) -> TaskbarRightState {
+    let st = tbrt_state(2)
+    st.popup = .Some(core.TaskbarPopup.new(kind, 1, ""))
+    st
+}
+
+priv fn tbrt_size_is(size: ui.Size, w: f32, h: f32) -> bool {
+    size.w == w && size.h == h
+}
+
+test "taskbar_weather_flyout_is_as_tall_as_its_forecast" {
+    let st = tbrt_popup(.Weather)
+    assert tbrt_size_is(taskbar_popup_size(st, 1032.0), 380.0, 210.0)
+    let widgets = TaskbarWidgetProps {}
+    // The empty height is already right, so nothing has to move.
+    assert !taskbar_measure_widgets(mut st, widgets)
+    assert taskbar_popup_size(st, 1032.0).h == 210.0
+    widgets.weather = wtest_forecast(24, 6)
+    assert taskbar_measure_widgets(mut st, widgets)
+    assert !taskbar_measure_widgets(mut st, widgets)
+    assert tbrt_size_is(taskbar_popup_size(st, 1032.0), 380.0, std.f32.min(weather_flyout_height(widgets.weather), 568.0))
+    // A short screen caps the panel and its middle scrolls.
+    assert taskbar_popup_size(st, 600.0).h == 504.0
+}
+
+test "taskbar_usage_flyout_follows_its_cards_up_to_a_limit" {
+    let st = tbrt_popup(.AiUsage)
+    let widgets = TaskbarWidgetProps {}
+    assert tbrt_size_is(taskbar_popup_size(st, 1032.0), 396.0, usage_flyout_height(UsageProps {}))
+    let windows: Vec<UsageWindow> = [UsageWindow { name: "5h Session", used: 17 }, UsageWindow { name: "Weekly", used: 90 }]
+    for _ in 0..3u64 { widgets.usage.data.providers.push(UsageProvider { name: "Claude", windows: windows.clone() }) }
+    assert taskbar_measure_widgets(mut st, widgets)
+    assert taskbar_popup_size(st, 1032.0).h == usage_flyout_height(widgets.usage)
+    for _ in 0..3u64 { widgets.usage.data.providers.push(UsageProvider { name: "Codex", windows: windows.clone() }) }
+    let _ = taskbar_measure_widgets(mut st, widgets)
+    assert taskbar_popup_size(st, 1032.0).h == 640.0
+    assert taskbar_popup_size(st, 500.0).h == 404.0
+}
+
+test "taskbar_a_message_resizes_an_open_widget_flyout" {
+    let st = tbrt_popup(.Weather)
+    let widgets = TaskbarWidgetProps { weather: wtest_forecast(24, 6) }
+    let first = taskbar_right_update(mut st, widgets, .Noop, 1600.0, 0)
+    assert tbrt_count(first, "show") == 1
+    assert taskbar_right_update(mut st, widgets, .Noop, 1600.0, 0).is_empty()
+}
+
+test "taskbar_fixed_flyouts_match_the_rust_sizes" {
+    assert tbrt_size_is(taskbar_popup_size(tbrt_popup(.Calendar), 1032.0), 336.0, 440.0)
+    assert tbrt_size_is(taskbar_popup_size(tbrt_popup(.Keyboard), 1032.0), 336.0, 216.0)
+    assert tbrt_size_is(taskbar_popup_size(tbrt_popup(.QuickSettings), 1032.0), 348.0, 370.0)
+    assert tbrt_size_is(taskbar_popup_size(tbrt_popup(.NowPlaying), 1032.0), 320.0, 210.0)
+}
+
+test "taskbar_phone_flyout_grows_to_three_notifications" {
+    let st = tbrt_popup(.Phone)
+    assert tbrt_size_is(taskbar_popup_size(st, 1032.0), 340.0, 296.0)
+    st.notices.push(tbrt_notice(core.NoticeSource.Toast(1), "Mail"))
+    for i in 0..2u64 { st.notices.push(tbrt_notice(core.NoticeSource.Phone(i), "Chat")) }
+    assert tbr_phone_notices(st).len() == 2
+    assert taskbar_popup_size(st, 1032.0).h == 352.0
+    for i in 2..6u64 { st.notices.push(tbrt_notice(core.NoticeSource.Phone(i), "Chat")) }
+    assert taskbar_popup_size(st, 1032.0).h == 408.0
+}
+
+test "taskbar_phone_badge_widens_the_pill_by_its_digits" {
+    let widgets = TaskbarWidgetProps {}
+    let st = tbrt_state(0)
+    st.phone_battery = .Some(72)
+    let plain = tbr_module_width(st, widgets, .Phone, 0)
+    let counts: [u32; 3] = [1, 12, 120]
+    let extras: [f32; 3] = [6.0, 9.0, 12.0]
+    for i in 0..counts.len() {
+        st.phone_unread = counts[i]
+        assert tbr_module_width(st, widgets, .Phone, 0) == plain + extras[i]
+        // The icon-only pill has room for the badge already.
+        assert tbr_module_width(st, widgets, .Phone, 2) == 36.0
+    }
+}
+
+test "taskbar_usage_pill_fits_six_gauges" {
+    let widgets = TaskbarWidgetProps {}
+    for name in usage_default_provider_names() { widgets.usage.data.providers.push(UsageProvider { name: name.clone() }) }
+    let st = tbrt_state(0)
+    for style in [core.AiPillStyle.Rings, core.AiPillStyle.ConcentricRings, core.AiPillStyle.CompactText] {
+        st.prefs.ai_pill_style = style
+        let w = tbr_module_width(st, widgets, .AiUsage, 0)
+        let pitch = tbr_usage_step(st.prefs.size, style)
+        assert w == 8.0 + 6.0 * pitch
+        assert std.f32.floor((w - 7.5) / pitch) == 6.0
+        // Six cells and five gaps stay inside the pill.
+        assert 6.0 * (pitch - TBR_USAGE_GAP) + 5.0 * TBR_USAGE_GAP <= w
+    }
+}
+
+test "taskbar_every_flyout_declares_without_dropping_canvas_shapes" {
+    let widgets = TaskbarWidgetProps { dark: true, weather: wtest_forecast(24, 6) }
+    let apps: Vec<core.App> = []
+    for kind in [core.TaskbarSurface.Weather, core.TaskbarSurface.AiUsage, core.TaskbarSurface.NowPlaying, core.TaskbarSurface.Phone, core.TaskbarSurface.Calendar, core.TaskbarSurface.Keyboard, core.TaskbarSurface.QuickSettings, core.TaskbarSurface.Overflow, core.TaskbarSurface.Notifications, core.TaskbarSurface.Settings] {
+        let st = tbrt_popup(kind)
+        st.phone_battery = .Some(72)
+        st.notices.push(core.Notice { id: core.NoticeSource.Phone(1), app: "Chat", title: "Hello", body: "How are you?", time: "10:24" })
+        let _ = taskbar_measure_widgets(mut st, widgets)
+        let size = taskbar_popup_size(st, 1032.0)
+        let v = ui.View.new<TaskbarRightMsg>(1024, size.w, size.h)
+        draw_taskbar_flyout(st, widgets, apps.view_of(), 1032.0, mut v)
+        assert v.decl.len() > 3
+        for i in 0..v.decl.canvases.len() { assert v.decl.canvases[i].dropped == 0u32 }
+    }
 }

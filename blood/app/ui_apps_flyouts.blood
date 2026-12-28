@@ -19,6 +19,9 @@ pub const FLYOUT_ROW_H: f32 = 32.0
 pub const FLYOUT_SHEET_ROW_H: f32 = 42.0
 pub const FLYOUT_DIVIDER_H: f32 = 9.0
 pub const FLYOUT_PALETTE_W: f32 = 214.0
+/// From the window's bottom to the tooltip: the 14 point margin, the 52 point footer and a gap.
+pub const APPS_TOOLTIP_BOTTOM: f32 = 74.0
+pub const APPS_VIEW_BUTTON_H: f32 = 24.0
 
 /// Base letters for precomposed Latin names; each entry starts with its base letter.
 pub const APPS_LATIN_GROUPS: [str; 25] = [
@@ -1427,6 +1430,49 @@ priv fn draw_apps_back(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, key: str, mo
 
 // --- All Apps ----------------------------------------------------------------
 
+/// The view switcher's segments in order: name, width in points, and whether it is `current`.
+pub fn apps_view_segments(current: core.AppView) -> Vec<(str, f32, bool)> {
+    let out: Vec<(str, f32, bool)> = []
+    out.push(("Category", 72.0, current == core.AppView.Category))
+    out.push(("Grid", 48.0, current == core.AppView.Grid))
+    out.push(("List", 48.0, current == core.AppView.List))
+    out
+}
+
+/// One segment of `draw_apps_view_buttons`.
+priv fn draw_apps_view_button<M>(mut v: ui.View<M>, pal: Palette, name: str, w: f32, on: bool, move msg: M) {
+    let st = v.style(ui.Style {
+        bg: .Some(if !on { ui.Color.clear() } else if pal.dark { color_rgba(0xFFFFFFu32, 0.12) } else { color_rgb(0xFFFFFFu32) }),
+        hover_bg: .Some(if !on { pal.card_hover } else if pal.dark { color_rgba(0xFFFFFFu32, 0.15) } else { color_rgb(0xFFFFFFu32) }),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
+        border: .Some(if on { pal.border } else { ui.Color.clear() }),
+        border_w: 1.0,
+        radius: APPS_VIEW_BUTTON_H / 2.0,
+        color: .Some(if on { pal.fg } else { pal.muted }),
+        font: ui.Font.aligned(12.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, ui.TextAlign.Center),
+        pad: ui.Insets.zero(),
+    })
+    v.button_box("view-$name", name, .Fixed(w), .Fixed(APPS_VIEW_BUTTON_H), st, move msg)
+    v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "")
+}
+
+/// The Category, Grid and List switcher: one 28 point pill with the current view filled in.
+/// Each segment sends its own message, so that any host can use it.
+pub fn draw_apps_view_buttons<M>(mut v: ui.View<M>, pal: Palette, current: core.AppView, move on_cat: M, move on_grid: M, move on_list: M) {
+    let seg = apps_view_segments(current)
+    let pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(pal.fg, 0.05)),
+        border: .Some(pal.border),
+        border_w: 1.0,
+        radius: 14.0,
+    })
+    let g = v.open_row("view-switcher", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(2.0, 0.0), style: pill_st })
+    draw_apps_view_button(mut v, pal, seg[0].0, seg[0].1, seg[0].2, move on_cat)
+    draw_apps_view_button(mut v, pal, seg[1].0, seg[1].1, seg[1].2, move on_grid)
+    draw_apps_view_button(mut v, pal, seg[2].0, seg[2].1, seg[2].2, move on_list)
+    v.end(move g)
+}
+
 /// The All Apps viewport: `panel.w` points of content and a 14-point scrollbar lane.
 pub fn draw_apps_panel(
     mut v: ui.View<AppsFlyoutMsg>,
@@ -1901,7 +1947,8 @@ pub fn flyout_swatch(c: FlyoutChoice, ctx: FlyoutContext, dark: bool) -> Option<
 
 /// Every overlay this module owns, over a `w` by `h` window: the expanded category, the menu
 /// with its submenu and palette, the notification preview and the confirmation dialog.
-/// Call it last, as the top child of a window-filling `stack`.
+/// Call it last, as the top child of a window-filling `stack`. `tooltip` is the text for what the
+/// pointer rests on; it gives way to any menu, sheet or dialog.
 pub fn draw_apps_overlays(
     mut v: ui.View<AppsFlyoutMsg>,
     pal: Palette,
@@ -1911,7 +1958,9 @@ pub fn draw_apps_overlays(
     images: Map<str, ui.ImageId>,
     w: f32,
     h: f32,
+    tooltip: str = "",
 ) {
+    if apps_tooltip_visible(state, tooltip) { draw_apps_tooltip(mut v, pal, tooltip, w) }
     if state.panel.category is .Some(name) {
         draw_category_detail(mut v, pal, state.panel, name, apps, images, w, h)
     }
@@ -1928,6 +1977,46 @@ pub fn draw_apps_overlays(
     if state.confirm is .Some(c) {
         draw_confirm(mut v, pal, c, w)
     }
+}
+
+/// Whether the tooltip shows: there is text, and nothing else lies over the window.
+pub fn apps_tooltip_visible(state: AppsFlyoutState, tooltip: str) -> bool {
+    !tooltip.trim().is_empty()
+        && state.fly.root.is_none()
+        && state.confirm.is_none()
+        && state.recent.is_none()
+        && state.panel.category.is_none()
+        && state.panel.jump.is_none()
+}
+
+/// A small text pill in the bottom left corner, above the footer. It never takes the pointer.
+priv fn draw_apps_tooltip(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, text: str, w: f32) {
+    let veil_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let pill_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        bg: .Some(flyout_surface(pal)),
+        border: .Some(pal.fg.with_alpha(0.12)),
+        border_w: 1.0,
+        radius: 4.0,
+        shadow_blur: 5.0,
+        shadow_dy: 3.0,
+        shadow_alpha: 0.18,
+    })
+    let text_st = apps_text_style(mut v, pal.fg, 12.0, ui.FACE_REGULAR)
+    let room = std.f32.max(std.f32.min(w - 48.0, 320.0), 40.0)
+    v.col("tooltip-place", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        style: veil_st,
+        pad: ui.Insets { left: 14.0, bottom: APPS_TOOLTIP_BOTTOM },
+    }) { mut v =>
+        v.row("tooltip", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: pill_st }) { mut v =>
+            v.text("tooltip-text", fit_line(text, 12.0, room), text_st)
+        }
+    }
+    v.decorative()
 }
 
 priv fn draw_flyout(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, fly: FlyoutState, root: FlyoutPanel, ctx: FlyoutContext, w: f32, h: f32) {
@@ -2161,7 +2250,7 @@ priv fn draw_confirm(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, c: FlyoutConfi
 
 /// The Phone Link card: the published card when there is one, else what Windows knows.
 /// (`x`, `y`) is the card's corner in the window; its menu opens above the More button.
-/// `wallpaper` fills the drawn phone's screen, which is a plain accent color without it.
+/// `wallpaper` fills the drawn phone's screen, which is a warm dark gradient without it.
 pub fn draw_phone_companion(
     mut v: ui.View<AppsFlyoutMsg>,
     pal: Palette,
@@ -2355,7 +2444,11 @@ priv fn draw_phone_fallback(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, status:
     let y = top + ph + 9.0
     let start = y + if compact { 61.0 } else { 76.0 }
     let frame_st = v.style(ui.Style { bg: .Some(color_rgb(0x202020u32)), border: .Some(color_rgba(0xFFFFFFu32, 0.16)), border_w: 1.0, radius: 9.0, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.25 })
-    let screen_st = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(pal.accent.with_alpha(1.0), color_rgb(0x101830u32), 0.45)), radius: 7.0, clip_children: true })
+    let screen_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: color_rgb(0x6B3A2Eu32), to: color_rgb(0x1A1014u32), vertical: true }),
+        radius: 7.0,
+        clip_children: true,
+    })
     let lens_st = v.style(ui.Style { bg: .Some(color_rgb(0x000000u32)), radius: 2.0 })
     let split_st = v.style(ui.Style { bg: .Some(pal.fg.with_alpha(0.18)) })
     let name_st = apps_centered_style(mut v, pal.fg, 17.0, ui.FACE_SEMIBOLD)
@@ -2881,4 +2974,30 @@ test "every folder and phone symbol has a Fluent glyph" {
     assert phone_battery_codepoint(.None) == 0xE996u32
     assert phone_battery_codepoint(.Some(0u8)) == 0xE850u32
     assert phone_battery_codepoint(.Some(100u8)) == 0xE85Au32
+}
+
+test "the view switcher marks only the current view" {
+    for view in [core.AppView.Category, core.AppView.Grid, core.AppView.List] {
+        let seg = apps_view_segments(view)
+        assert seg.len() == 3u64
+        let on: u64 = 0u64
+        for i in 0..seg.len() {
+            if !seg[i].2 { continue }
+            on += 1u64
+            assert seg[i].0 == view.name()
+        }
+        assert on == 1u64
+    }
+}
+
+test "the tooltip gives way to menus and dialogs" {
+    let s = AppsFlyoutState.new()
+    assert apps_tooltip_visible(s, "To-do or not to do")
+    assert !apps_tooltip_visible(s, "") && !apps_tooltip_visible(s, "  ")
+    s.show_panel(flyout_power_panel(), 10.0, 10.0, false)
+    assert !apps_tooltip_visible(s, "To-do or not to do")
+    s.dismiss()
+    assert apps_tooltip_visible(s, "To-do or not to do")
+    s.panel.category = .Some("Games")
+    assert !apps_tooltip_visible(s, "To-do or not to do")
 }

@@ -135,6 +135,8 @@ pub struct WeatherDay {
 }
 
 pub struct WeatherData {
+    /// Where the forecast is for; the panel is titled "Weather" while it is empty.
+    pub city: str = ""
     pub temp: str = "--°"
     pub temp_val: f32 = 0.0
     pub condition: str = ""
@@ -1057,24 +1059,25 @@ pub fn paint_temp_range(mut c: ui.canvas.Ctx, lo: f32, hi: f32, week_min: f32, w
     }
 }
 
-/// A flat progress bar: hairline track, 3 pt indicator and an optional even-pace tick.
+/// A rounded progress bar: a 4 pt track over the full width, its fill and an optional even-pace tick.
 priv fn wpaint_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, pct: u32, target: Option<u32>, track: ui.Color, fill: ui.Color, tick: ui.Color) {
     let cy = h * 0.5
-    c.line(ui.canvas.Pt.new(0.5, cy), ui.canvas.Pt.new(w - 0.5, cy), ws(1.0, track))
+    // Round caps add 2 points at each end.
+    c.line(ui.canvas.Pt.new(2.0, cy), ui.canvas.Pt.new(w - 2.0, cy), ws(4.0, track))
     if pct > 0u32 {
-        let len = std.f32.max(w * std.num.min<u32>(pct, 100u32).to_f32() / 100.0, 3.2)
-        c.line(ui.canvas.Pt.new(1.5, cy), ui.canvas.Pt.new(std.f32.max(len - 1.5, 1.6), cy), ws(3.0, fill))
+        let len = w * std.num.min<u32>(pct, 100u32).to_f32() / 100.0
+        c.line(ui.canvas.Pt.new(2.0, cy), ui.canvas.Pt.new(std.f32.max(len - 2.0, 2.1), cy), ws(4.0, fill))
     }
     if target is .Some(t) {
         if t >= 1u32 && t <= 99u32 {
             let tx = w * t.to_f32() / 100.0
-            c.line(ui.canvas.Pt.new(tx, cy - 3.5), ui.canvas.Pt.new(tx, cy + 3.5), ws(2.0, tick))
+            c.line(ui.canvas.Pt.new(tx, cy - 4.0), ui.canvas.Pt.new(tx, cy + 4.0), ws(2.0, tick))
         }
     }
 }
 
 pub fn paint_usage_bar(mut c: ui.canvas.Ctx, w: f32, h: f32, used: u32, left: bool, target: Option<u32>, dark: bool) {
-    let track = if dark { color_rgba(0xffffffu32, 0.545) } else { color_rgba(0x000000u32, 0.446) }
+    let track = if dark { color_rgba(0xffffffu32, 0.16) } else { color_rgba(0x000000u32, 0.11) }
     let tick = if dark { color_rgba(0xffffffu32, 0.79) } else { color_rgba(0x1a1a1au32, 0.79) }
     wpaint_bar(mut c, w, h, usage_percent(used, left), target, track, usage_color(used, dark), tick)
 }
@@ -1094,12 +1097,14 @@ priv fn wpaint_usage_rings(mut c: ui.canvas.Ctx, size: f32, rings: Vec<UsageRing
     let track_ink = if dark { color_rgba(0xf5f5f5u32, 0.204) } else { color_rgba(0x1a1a1au32, 0.141) }
     let tick_ink = if dark { color_rgb(0xffffffu32) } else { color_rgb(0x111111u32) }
     let overhang: f32 = if count <= 1u64 { 0.075 } else { 0.032 }
-    let tick_w: f32 = 1.2
+    let tick_w: f32 = 1.5
+    // One ring is 2.2 points thick. Nested rings are thinner, or they would touch at bar size.
+    let least: f32 = if count <= 1u64 { 2.2 } else if count == 2u64 { 1.7 } else { 1.35 }
     for i in 0..count {
         let spec = layout[i]
         let ring = rings[i]
         let radius = spec.radius * half
-        let thick = std.f32.max(spec.half_width * size, 1.0)
+        let thick = std.f32.max(spec.half_width * size, least)
         let start = usage_arc_start()
         let sweep = usage_arc_sweep(ring.pct)
         let track_st = ws(thick, track_ink)
@@ -1120,8 +1125,9 @@ priv fn wpaint_usage_rings(mut c: ui.canvas.Ctx, size: f32, rings: Vec<UsageRing
         let angle = usage_tick_angle(tick)
         let dx = std.f32.cos(angle)
         let dy = std.f32.sin(angle)
-        let r0 = std.f32.max((spec.radius - spec.half_width - overhang) * half, 0.0) + tick_w * 0.5
-        let r1 = std.f32.min(spec.radius + spec.half_width + overhang, 0.99) * half - tick_w * 0.5
+        // The tick crosses the whole ring and sticks out a little on both sides.
+        let r0 = std.f32.max(radius - thick * 0.5 - overhang * half, 0.0) + tick_w * 0.5
+        let r1 = std.f32.min(radius + thick * 0.5 + overhang * half, half * 0.99) - tick_w * 0.5
         c.line(ui.canvas.Pt.new(half + dx * r0, half + dy * r0), ui.canvas.Pt.new(half + dx * r1, half + dy * r1), ws(tick_w, tick_ink))
     }
 }
@@ -1324,9 +1330,17 @@ pub fn draw_weather_pill(pal: Palette, props: WeatherProps, mut v: ui.View<Widge
 const WEATHER_PAD: f32 = 16.0
 const WEATHER_CARD_W: f32 = 348.0
 const WEATHER_GAP: f32 = 10.0
+/// The top bar: 16 points of padding, 28-point buttons, then 8 points of air.
+const WEATHER_HEAD_H: f32 = 52.0
+const WEATHER_HERO_H: f32 = 114.0
 const WEATHER_HOURLY_H: f32 = 178.0
+const WEATHER_HOUR_W: f32 = 54.0
+const WEATHER_DAILY_HEAD_H: f32 = 44.0
 const WEATHER_DAY_H: f32 = 34.0
 const WEATHER_TILE_H: f32 = 64.0
+const WEATHER_FOOT_H: f32 = 32.0
+/// The panel while no forecast has arrived.
+const WEATHER_EMPTY_H: f32 = 210.0
 
 /// The detail tiles that have something to show: 0 humidity, 1 wind, 2 UV, 3 daylight.
 priv fn wweather_tiles(data: WeatherData) -> Vec<u64> {
@@ -1338,37 +1352,43 @@ priv fn wweather_tiles(data: WeatherData) -> Vec<u64> {
     out
 }
 
-/// The hours shown: up to six from the next twelve, evenly spaced. The panel cannot scroll sideways.
+/// The hours shown: the next six, with none skipped. The panel cannot scroll sideways.
 priv fn wweather_hours(count: u64) -> Vec<u64> {
-    let near = std.num.min<u64>(count, 12u64)
-    let step = if near > 6u64 { 2u64 } else { 1u64 }
     let out: Vec<u64> = []
-    for i in 0..near {
-        if i % step == 0u64 { out.push(i) }
-    }
+    for i in 0..std.num.min<u64>(count, 6u64) { out.push(i) }
     out
+}
+
+/// Width of one hour's column. Six columns of 54 points fill the card between its 12-point margins.
+priv fn wweather_slot_w(count: u64) -> f32 {
+    WEATHER_HOUR_W * 6.0 / std.f32.max(count.to_f32(), 1.0)
 }
 
 priv fn wweather_day_count(data: WeatherData) -> u64 {
     std.num.min<u64>(data.days.len(), 6u64)
 }
 
-/// Height of the whole weather panel; its sky is painted to exactly this size.
-priv fn wweather_height(props: WeatherProps) -> f32 {
-    if !props.has_data { return 46.0 + 200.0 + 26.0 }
-    let h: f32 = 46.0 + 114.0
-    if !props.data.hourly.is_empty() { h += WEATHER_GAP + WEATHER_HOURLY_H }
-    let days = wweather_day_count(props.data)
-    if days > 0u64 { h += WEATHER_GAP + 44.0 + WEATHER_DAY_H * days.to_f32() }
-    let rows = (wweather_tiles(props.data).len() + 1u64) / 2u64
+/// Height of the scrolling part, between the top bar and the footer.
+priv fn wweather_body_height(data: WeatherData) -> f32 {
+    let h: f32 = WEATHER_HERO_H
+    if !data.hourly.is_empty() { h += WEATHER_GAP + WEATHER_HOURLY_H }
+    let days = wweather_day_count(data)
+    if days > 0u64 { h += WEATHER_GAP + WEATHER_DAILY_HEAD_H + WEATHER_DAY_H * days.to_f32() }
+    let rows = (wweather_tiles(data).len() + 1u64) / 2u64
     if rows > 0u64 { h += WEATHER_GAP + WEATHER_TILE_H * rows.to_f32() + 8.0 * (rows - 1u64).to_f32() }
-    h + 26.0
+    h
+}
+
+/// Height of the whole weather panel with everything visible, for `taskbar_popup_size`.
+pub fn weather_flyout_height(props: WeatherProps) -> f32 {
+    if !props.has_data { return WEATHER_EMPTY_H }
+    WEATHER_HEAD_H + wweather_body_height(props.data) + WEATHER_FOOT_H
 }
 
 priv fn wwhite(alpha: f32) -> ui.Color { color_rgba(0xffffffu32, alpha) }
 
 priv fn wglass_style() -> ui.Style {
-    ui.Style { bg: .Some(color_rgba(0x091224u32, 0.267)), border: .Some(wwhite(0.165)), border_w: 1.0, radius: 12.0 }
+    ui.Style { bg: .Some(color_rgba(0x000000u32, 0.16)), border: .Some(wwhite(0.165)), border_w: 1.0, radius: 12.0 }
 }
 
 priv fn wglass_button_style() -> ui.Style {
@@ -1383,49 +1403,77 @@ priv fn wglass_button_style() -> ui.Style {
     }
 }
 
-pub fn draw_weather_flyout(pal: Palette, props: WeatherProps, mut v: ui.View<WidgetMsg>) {
-    let code = if props.has_data { props.data.weather_code } else { 2u64 }
+/// The forecast over its sky. It fills its window; `max_h` is that window's height, or 0 for the
+/// natural one. A window shorter than the forecast scrolls the middle and keeps the bars in place.
+pub fn draw_weather_flyout(pal: Palette, props: WeatherProps, mut v: ui.View<WidgetMsg>, max_h: f32 = 0.0) {
+    let code = if props.has_data { props.data.weather_code } else { 1u64 }
     let day = !props.has_data || props.data.is_day
-    let height = wweather_height(props)
+    let natural = weather_flyout_height(props)
+    let height = if max_h > 0.0 { std.f32.max(max_h, 1.0) } else { natural }
+    let mood = mood_for(code, day)
+    let top = color_rgb(sky_top_hex(mood))
     let (_, edge) = pill_surface_colors(pal.dark)
-    let panel_st = v.style(ui.Style { bg: .Some(color_rgb(sky_mid_hex(mood_for(code, day)))), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true })
-    v.stack("wdg-weather-flyout", ui.Box { w: .Fixed(WEATHER_WIDTH), h: .Fixed(height), style: panel_st }) { mut v =>
+    // The gradient reaches every edge even while the window is still being resized; the painted sky
+    // adds the sun, moon, clouds and stars on top.
+    let panel_st = v.style(ui.Style {
+        bg: .Some(top),
+        gradient: .Some(ui.Gradient { from: top, to: color_rgb(sky_bottom_hex(mood)), vertical: true }),
+        border: .Some(edge),
+        border_w: 1.0,
+        radius: 8.0,
+        clip_children: true,
+    })
+    v.stack("wdg-weather-flyout", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
         v.canvas_static("wdg-weather-sky", ui.Size { w: WEATHER_WIDTH, h: height }, { mut c =>
             paint_weather_sky(mut c, code, day, WEATHER_WIDTH, height)
         })
-        v.col("wdg-weather-body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(WEATHER_PAD, 0.0) }) { mut v =>
-            wweather_header(props, mut v)
-            if props.has_data {
-                wweather_hero(props.data, mut v)
-                if !props.data.hourly.is_empty() {
-                    v.spacer("wdg-weather-gap-hourly", .Fill, .Fixed(WEATHER_GAP))
-                    wweather_hourly(props.data, mut v)
+        if !props.has_data {
+            wweather_empty(mut v)
+        } else {
+            v.col("wdg-weather-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                wweather_header(props, mut v)
+                // Only a window that is really too short scrolls: rounding must not show a scroll bar.
+                if height + 0.5 < natural {
+                    v.scroll("wdg-weather-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v => wweather_body(props.data, mut v) }
+                } else {
+                    v.col("wdg-weather-fixed", ui.Box { w: .Fill, h: .Fill }) { mut v => wweather_body(props.data, mut v) }
                 }
-                if !props.data.days.is_empty() {
-                    v.spacer("wdg-weather-gap-daily", .Fill, .Fixed(WEATHER_GAP))
-                    wweather_daily(props.data, mut v)
+                let small = ui.Font.sized(11.0, ui.FACE_REGULAR)
+                v.row("wdg-weather-foot", ui.Box { w: .Fill, h: .Fixed(WEATHER_FOOT_H), align: .Center, pad: ui.Insets.xy(WEATHER_PAD, 0.0) }) { mut v =>
+                    wtext(mut v, "wdg-weather-source", "Open-Meteo", .Fill, 15.0, small, wwhite(0.64))
+                    wtext(mut v, "wdg-weather-when", if day { "Day" } else { "Night" }, .Hug, 15.0, small, wwhite(0.64))
                 }
-                if weather_has_details(props.data) {
-                    v.spacer("wdg-weather-gap-details", .Fill, .Fixed(WEATHER_GAP))
-                    wweather_details(props.data, mut v)
-                }
-            } else {
-                wweather_empty(mut v)
-            }
-            let small = ui.Font.sized(10.5, ui.FACE_REGULAR)
-            v.row("wdg-weather-foot", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center }) { mut v =>
-                wtext(mut v, "wdg-weather-source", if props.has_data { "Open-Meteo" } else { " " }, .Fill, 14.0, small, wwhite(0.64))
-                let when = if !props.has_data { " " } else if day { "Daytime" } else { "Night" }
-                wtext(mut v, "wdg-weather-when", when, .Hug, 14.0, small, wwhite(0.64))
             }
         }
     }
 }
 
+/// Everything between the top bar and the footer, `wweather_body_height` points tall.
+priv fn wweather_body(data: WeatherData, mut v: ui.View<WidgetMsg>) {
+    v.col("wdg-weather-cards", ui.Box { w: .Fill, h: .Fixed(wweather_body_height(data)), pad: ui.Insets.xy(WEATHER_PAD, 0.0) }) { mut v =>
+        wweather_hero(data, mut v)
+        if !data.hourly.is_empty() {
+            v.spacer("wdg-weather-gap-hourly", .Fill, .Fixed(WEATHER_GAP))
+            wweather_hourly(data, mut v)
+        }
+        if !data.days.is_empty() {
+            v.spacer("wdg-weather-gap-daily", .Fill, .Fixed(WEATHER_GAP))
+            wweather_daily(data, mut v)
+        }
+        if weather_has_details(data) {
+            v.spacer("wdg-weather-gap-details", .Fill, .Fixed(WEATHER_GAP))
+            wweather_details(data, mut v)
+        }
+    }
+}
+
 priv fn wweather_header(props: WeatherProps, mut v: ui.View<WidgetMsg>) {
-    v.row("wdg-weather-head", ui.Box { w: .Fill, h: .Fixed(46.0), gap: 8.0, align: .Center }) { mut v =>
+    v.row("wdg-weather-head", ui.Box { w: .Fill, h: .Fixed(WEATHER_HEAD_H), gap: 6.0, align: .Center, pad: ui.Insets { left: WEATHER_PAD, top: 16.0, right: WEATHER_PAD, bottom: 8.0 } }) { mut v =>
         wglyph(mut v, "wdg-weather-pin", "\u{E707}", 14.0, wwhite(0.92))
-        wtext(mut v, "wdg-weather-title", "Weather", .Fill, 22.0, ui.Font.sized(16.5, ui.FACE_SEMIBOLD), wwhite(1.0))
+        let font = ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        let place = if props.data.city.trim().is_empty() { "Weather" } else { props.data.city.trim() }
+        let title = wfit_text(mut v, place, font, if weather_flyout_has_close(props) { 210.0 } else { 244.0 })
+        wtext(mut v, "wdg-weather-title", title, .Fill, 20.0, font, wwhite(1.0))
         v.describe_heading()
         wicon_button(mut v, "wdg-weather-refresh", "\u{E72C}", "Refresh weather", 28.0, 12.0, wglass_button_style(), WidgetMsg.WeatherRefresh)
         wicon_button(mut v, "wdg-weather-open", "\u{E8A7}", "Open Weather", 28.0, 12.0, wglass_button_style(), WidgetMsg.WeatherOpenApp)
@@ -1435,30 +1483,38 @@ priv fn wweather_header(props: WeatherProps, mut v: ui.View<WidgetMsg>) {
     }
 }
 
+/// No forecast yet: one message in the middle of the sky, with a way to ask again.
 priv fn wweather_empty(mut v: ui.View<WidgetMsg>) {
-    let glass_st = v.style(wglass_style())
-    let text_st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(wwhite(0.84)) })
-    v.col("wdg-weather-empty", ui.Box { w: .Fill, h: .Fixed(200.0), gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(24.0, 16.0), style: glass_st }) { mut v =>
-        wglyph(mut v, "wdg-weather-empty-icon", "\u{E706}", 30.0, color_rgb(0xfde047u32))
+    v.col("wdg-weather-empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.xy(24.0, 16.0) }) { mut v =>
+        v.canvas_static("wdg-weather-empty-icon", ui.Size { w: 48.0, h: 48.0 }, { mut c => weather_icon_paint(mut c, 0u64, true, 48.0) })
         wtext(mut v, "wdg-weather-empty-title", "Weather", .Fill, 22.0, ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center), wwhite(1.0))
-        v.text_box("wdg-weather-empty-text", "Enable a live Weather tile in Start to see current conditions, hourly trends, and the 6-day forecast here.", .Fill, .Hug, text_st)
+        v.describe_heading()
+        wtext(mut v, "wdg-weather-empty-text", "Waiting for live forecast…", .Fill, 18.0, ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), wwhite(0.84))
+        v.spacer("wdg-weather-empty-gap", .Fill, .Fixed(4.0))
+        let button_st = v.style(wglass_button_style())
+        v.row("wdg-weather-refresh", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: button_st }) { mut v =>
+            wglyph(mut v, "icon", "\u{E72C}", 12.0, wwhite(1.0))
+            wtext(mut v, "text", "Refresh", .Hug, 17.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), wwhite(1.0))
+        }
+        v.on_click(WidgetMsg.WeatherRefresh)
+        v.describe_click_label("Refresh weather")
     }
 }
 
 priv fn wweather_hero(data: WeatherData, mut v: ui.View<WidgetMsg>) {
     let code = data.weather_code
     let day = data.is_day
-    v.row("wdg-weather-hero", ui.Box { w: .Fill, h: .Fixed(114.0), gap: 8.0, align: .Center }) { mut v =>
+    v.row("wdg-weather-hero", ui.Box { w: .Fill, h: .Fixed(WEATHER_HERO_H), gap: 8.0, align: .Center }) { mut v =>
         v.col("wdg-weather-hero-left", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
-            wtext(mut v, "wdg-weather-big", wweather_temp(data), .Fill, 62.0, ui.Font.sized(52.0, ui.FACE_LIGHT), wwhite(1.0))
+            wtext(mut v, "wdg-weather-big", wweather_temp(data), .Fill, 56.0, ui.Font.sized(46.0, ui.FACE_LIGHT), wwhite(1.0))
             let high = compact_temp(data.high)
             let low = compact_temp(data.low)
-            let range = if high.is_empty() && low.is_empty() { data.range.clone() } else { "↑ $high   ↓ $low" }
+            let range = if high.is_empty() && low.is_empty() { data.range.clone() } else { "↑ $high  ↓ $low" }
             if !range.is_empty() {
                 wtext(mut v, "wdg-weather-range", range, .Fill, 17.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), wwhite(0.84))
             }
             if !data.feels_like.is_empty() {
-                wtext(mut v, "wdg-weather-feels", "Feels like ${data.feels_like}", .Fill, 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), wwhite(0.74))
+                wtext(mut v, "wdg-weather-feels", "Feels like ${compact_temp(data.feels_like)}", .Fill, 16.0, ui.Font.sized(12.0, ui.FACE_REGULAR), wwhite(0.74))
             }
         }
         v.col("wdg-weather-hero-right", ui.Box { w: .Fixed(140.0), h: .Hug, gap: 4.0, align: .End }) { mut v =>
@@ -1477,7 +1533,7 @@ priv fn wweather_hourly(data: WeatherData, mut v: ui.View<WidgetMsg>) {
     let temps: Vec<f32> = []
     for i in hours { temps.push(data.hourly[i].temp_val) }
     let slots_w = WEATHER_CARD_W - 24.0
-    let slot_w = slots_w / std.f32.max(hours.len().to_f32(), 1.0)
+    let slot_w = wweather_slot_w(hours.len())
     let card_st = v.style(wglass_style())
     v.col("wdg-weather-hourly", ui.Box { w: .Fill, h: .Fixed(WEATHER_HOURLY_H), style: card_st }) { mut v =>
         v.row("wdg-weather-summary-row", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
@@ -1528,7 +1584,7 @@ priv fn wweather_daily(data: WeatherData, mut v: ui.View<WidgetMsg>) {
     let fahrenheit = data.fahrenheit
     let card_st = v.style(wglass_style())
     let rule_st = v.style(ui.Style { bg: .Some(wwhite(0.10)) })
-    v.col("wdg-weather-daily", ui.Box { w: .Fill, h: .Fixed(44.0 + WEATHER_DAY_H * count.to_f32()), style: card_st }) { mut v =>
+    v.col("wdg-weather-daily", ui.Box { w: .Fill, h: .Fixed(WEATHER_DAILY_HEAD_H + WEATHER_DAY_H * count.to_f32()), style: card_st }) { mut v =>
         v.row("wdg-weather-daily-head", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
             wglyph(mut v, "wdg-weather-calendar", "\u{E787}", 11.0, wwhite(0.74))
             wtext(mut v, "wdg-weather-daily-title", "${count}-Day Forecast", .Fill, 16.0, ui.Font.sized(11.5, ui.FACE_SEMIBOLD), wwhite(0.80))
@@ -1539,13 +1595,14 @@ priv fn wweather_daily(data: WeatherData, mut v: ui.View<WidgetMsg>) {
             let low = item.low_val
             let high = item.high_val
             let now: Option<f32> = if i == 0u64 { .Some(data.temp_val) } else { .None }
-            let chance = if item.has_precip && item.precip_prob >= 15u32 { "${item.precip_prob}%" } else { " " }
+            let chance = if item.has_precip { "${item.precip_prob}%" } else { " " }
+            let chance_ink = if item.precip_prob > 0u32 { color_rgb(0x7dd3fcu32) } else { wwhite(0.55) }
             v.col_at("wdg-weather-day", i, ui.Box { w: .Fill, h: .Fixed(WEATHER_DAY_H), pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
                 v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
                 v.row("cells", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
                     wtext(mut v, "label", item.label, .Fixed(56.0), 17.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), wwhite(1.0))
                     v.canvas_static("icon", ui.Size { w: 22.0, h: 22.0 }, { mut c => weather_icon_paint(mut c, code, true, 22.0) })
-                    wtext(mut v, "chance", chance, .Fixed(34.0), 14.0, ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Right), color_rgb(0x7dd3fcu32))
+                    wtext(mut v, "chance", chance, .Fixed(34.0), 14.0, ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Right), chance_ink)
                     wtext(mut v, "low", compact_temp(item.low), .Fixed(38.0), 17.0, ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Right), wwhite(0.72))
                     v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
                     v.canvas_static("range", ui.Size { w: 114.0, h: 12.0 }, { mut c =>
@@ -1658,6 +1715,18 @@ priv fn weather_has_details(data: WeatherData) -> bool {
     !data.humidity.is_empty() || !data.wind.is_empty() || data.has_uv || (!data.sunrise.is_empty() && !data.sunset.is_empty())
 }
 
+/// "H 10°, L 4°.", or nothing when the forecast has no range.
+priv fn weather_range_note(data: WeatherData) -> str {
+    let high = compact_temp(data.high)
+    let low = compact_temp(data.low)
+    if data.days.len() > 0u64 {
+        if high.is_empty() { high = compact_temp(data.days[0].high) }
+        if low.is_empty() { low = compact_temp(data.days[0].low) }
+    }
+    if high.is_empty() || low.is_empty() { return "" }
+    "H $high, L $low."
+}
+
 priv fn weather_summary(data: WeatherData) -> str {
     for i in 0..data.hourly.len() {
         let h = data.hourly[i]
@@ -1669,12 +1738,12 @@ priv fn weather_summary(data: WeatherData) -> str {
             } else {
                 "Rain"
             }
-            return "$kind likely around ${h.time} (${h.precip_prob}%)."
+            return "$kind likely around ${h.time} (${h.precip_prob}%). ${weather_range_note(data)}".trim()
         }
     }
     if data.days.len() > 0u64 {
         let today = data.days[0]
-        return "${data.condition}. Highs near ${today.high} and lows around ${today.low}."
+        return "${data.condition}. Highs near ${compact_temp(today.high)} and lows around ${compact_temp(today.low)}."
     }
     if data.condition.is_empty() { return data.range.clone() }
     "${data.condition}. ${data.range}"
@@ -1793,11 +1862,43 @@ pub fn draw_usage_pill(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg
 }
 
 const USAGE_CARD_W: f32 = 364.0
+const USAGE_HEAD_H: f32 = 56.0
+const USAGE_FOOT_H: f32 = 48.0
+const USAGE_GAP: f32 = 8.0
+const USAGE_LIST_BOTTOM: f32 = 12.0
+const USAGE_LIMIT_H: f32 = 58.0
+/// The View menu: five rows, a caption, a rule, six gaps of 2 and its padding.
+const USAGE_MENU_H: f32 = 209.0
 
 priv fn wusage_caption() -> ui.Font { ui.Font.sized(12.0, ui.FACE_REGULAR) }
 priv fn wusage_body() -> ui.Font { ui.Font.sized(14.0, ui.FACE_REGULAR) }
 priv fn wusage_strong() -> ui.Font { ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }
 
+/// The reason a provider has no readings, as the lines its card shows.
+priv fn wusage_reason(p: UsageProvider) -> Vec<str> {
+    wwrap_words(p.reason, 48u64, 2u64)
+}
+
+/// Height of one provider's card: 12 points of padding around the name and its limits.
+priv fn wusage_card_height(p: UsageProvider) -> f32 {
+    if !p.windows.is_empty() { return 12.0 + 20.0 + 4.0 + USAGE_LIMIT_H * p.windows.len().to_f32() + 6.0 }
+    let lines = wusage_reason(p).len()
+    if lines == 0u64 { return 44.0 }
+    12.0 + 20.0 + 4.0 + 16.0 * lines.to_f32() + 12.0
+}
+
+/// Height of the whole AI Usage panel with every card visible, for `taskbar_popup_size`. It never
+/// drops below what the View menu needs.
+pub fn usage_flyout_height(props: UsageProps) -> f32 {
+    let cards: f32 = 0.0
+    for i in 0..props.data.providers.len() {
+        if i > 0u64 { cards += USAGE_GAP }
+        cards += wusage_card_height(props.data.providers[i])
+    }
+    std.f32.max(USAGE_HEAD_H + cards + USAGE_LIST_BOTTOM + USAGE_FOOT_H, USAGE_HEAD_H + USAGE_MENU_H + 8.0)
+}
+
+/// The usage panel. It fills its window: the header and footer stay put and the cards scroll.
 pub fn draw_usage_flyout(pal: Palette, props: UsageProps, mut v: ui.View<WidgetMsg>) {
     let panel_st = v.style(wpanel_style(pal))
     let stamp = if props.data.loading {
@@ -1809,46 +1910,46 @@ pub fn draw_usage_flyout(pal: Palette, props: UsageProps, mut v: ui.View<WidgetM
     } else {
         "No readings"
     }
-    v.col("wdg-usage-flyout", ui.Box { w: .Fixed(USAGE_WIDTH), h: .Fill, style: panel_st }) { mut v =>
-        v.row("wdg-usage-head", ui.Box { w: .Fill, h: .Fixed(56.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, right: 12.0 } }) { mut v =>
-            wtext(mut v, "wdg-usage-title", "AI Usage", .Fill, 28.0, ui.Font.sized(20.0, ui.FACE_SEMIBOLD), pal.fg)
-            v.describe_heading()
-            let view_st = v.style(wquiet_style(pal, 4.0))
-            v.row("wdg-usage-view", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: view_st }) { mut v =>
-                wtext(mut v, "text", "View", .Hug, 20.0, wusage_body(), pal.fg)
-                wglyph(mut v, "chevron", if props.view_menu_open { "\u{E70E}" } else { "\u{E70D}" }, 12.0, pal.muted)
+    v.stack("wdg-usage-flyout", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
+        v.col("wdg-usage-panel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("wdg-usage-head", ui.Box { w: .Fill, h: .Fixed(USAGE_HEAD_H), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, right: 12.0 } }) { mut v =>
+                wtext(mut v, "wdg-usage-title", "AI Usage", .Fill, 24.0, ui.Font.sized(18.0, ui.FACE_SEMIBOLD), pal.fg)
+                v.describe_heading()
+                let view_st = v.style(wquiet_style(pal, 4.0))
+                v.row("wdg-usage-view", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: view_st }) { mut v =>
+                    wtext(mut v, "text", "View", .Hug, 20.0, wusage_body(), pal.fg)
+                    wglyph(mut v, "chevron", if props.view_menu_open { "\u{E70E}" } else { "\u{E70D}" }, 12.0, pal.muted)
+                }
+                v.on_click(WidgetMsg.UsageViewToggle)
+                v.describe_click_label("View")
             }
-            v.on_click(WidgetMsg.UsageViewToggle)
-            v.describe_click_label("View")
-            wicon_button(mut v, "wdg-usage-close", "\u{E8BB}", "Close", 32.0, 10.0, wquiet_style(pal, 4.0), WidgetMsg.UsageClose)
-        }
-        v.stack("wdg-usage-content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if props.data.providers.is_empty() {
-                v.row("wdg-usage-none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
+                v.row("wdg-usage-none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                     let note = if props.data.loading { "Reading usage…" } else { "No provider data available" }
-                    wtext(mut v, "wdg-usage-empty-msg", note, .Fill, 20.0, wusage_body(), pal.muted)
+                    wtext(mut v, "wdg-usage-empty-msg", note, .Fill, 20.0, ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center), pal.muted)
                 }
             } else {
-                v.scroll("wdg-usage-list", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+                v.scroll("wdg-usage-list", ui.Box { w: .Fill, h: .Fill, gap: USAGE_GAP, pad: ui.Insets { left: 16.0, right: 16.0, bottom: USAGE_LIST_BOTTOM } }) { mut v =>
                     for i in 0..props.data.providers.len() { wusage_card(pal, props, i, mut v) }
                 }
             }
-            if props.view_menu_open {
-                v.row("wdg-usage-menu-row", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { right: 16.0 } }) { mut v =>
-                    wusage_view_menu(pal, props, mut v)
+            v.rect("wdg-usage-foot-rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(pal.border) }) })
+            let foot_st = v.style(ui.Style { bg: .Some(pal.surface_alt) })
+            v.row("wdg-usage-footer", ui.Box { w: .Fill, h: .Fixed(USAGE_FOOT_H - 1.0), align: .Center, pad: ui.Insets { left: 16.0, right: 12.0 }, style: foot_st }) { mut v =>
+                wtext(mut v, "wdg-usage-stamp", stamp, .Fill, 16.0, wusage_caption(), pal.muted)
+                if props.data.loading {
+                    v.row("wdg-usage-refreshing", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                        wglyph(mut v, "glyph", "\u{E72C}", 16.0, ui.Color.with_alpha(pal.fg, 0.36))
+                    }
+                } else {
+                    wicon_button(mut v, "wdg-usage-footer-refresh", "\u{E72C}", "Refresh", 32.0, 16.0, wquiet_style(pal, 4.0), WidgetMsg.UsageRefresh)
                 }
             }
         }
-        v.rect("wdg-usage-foot-rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(pal.border) }) })
-        let foot_st = v.style(ui.Style { bg: .Some(color_rgba(0x000000u32, if pal.dark { 0.12 } else { 0.03 })) })
-        v.row("wdg-usage-footer", ui.Box { w: .Fill, h: .Fixed(47.0), align: .Center, pad: ui.Insets { left: 16.0, right: 16.0 }, style: foot_st }) { mut v =>
-            wtext(mut v, "wdg-usage-stamp", stamp, .Fill, 16.0, wusage_caption(), pal.muted)
-            if props.data.loading {
-                v.row("wdg-usage-refreshing", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
-                    wglyph(mut v, "glyph", "\u{E72C}", 16.0, ui.Color.with_alpha(pal.fg, 0.36))
-                }
-            } else {
-                wicon_button(mut v, "wdg-usage-footer-refresh", "\u{E72C}", "Refresh", 32.0, 16.0, wquiet_style(pal, 4.0), WidgetMsg.UsageRefresh)
+        if props.view_menu_open {
+            // Over the whole panel, so a short list cannot cut the menu.
+            v.row("wdg-usage-menu-row", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { top: USAGE_HEAD_H - 4.0, right: 12.0 } }) { mut v =>
+                wusage_view_menu(pal, props, mut v)
             }
         }
     }
@@ -1893,9 +1994,9 @@ priv fn wusage_card(pal: Palette, props: UsageProps, index: u64, mut v: ui.View<
     let p = props.data.providers[index]
     let empty = p.windows.is_empty()
     let stale = props.data.failed || std.text.lower(p.status) == "stale"
-    let card_st = v.style(ui.Style { bg: .Some(pal.card), border: .Some(pal.border), border_w: 1.0, radius: 4.0 })
-    v.col_at("wdg-usage-card", index, ui.Box { w: .Fixed(USAGE_CARD_W), h: .Hug, pad: ui.Insets { bottom: 4.0 }, style: card_st }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, h: .Fixed(if empty { 40.0 } else { 44.0 }), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+    let card_st = v.style(ui.Style { bg: .Some(pal.card), border: .Some(pal.border), border_w: 1.0, radius: 8.0 })
+    v.col_at("wdg-usage-card", index, ui.Box { w: .Fixed(USAGE_CARD_W), h: .Fixed(wusage_card_height(p)), pad: ui.Insets { top: 12.0 }, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             let none: Vec<UsageRing> = []
             wusage_gauge_view(mut v, "logo", 20.0, p, none, pal.dark)
             wtext(mut v, "name", p.name, .Fill, 20.0, wusage_strong(), if empty { pal.muted } else { pal.fg })
@@ -1905,17 +2006,23 @@ priv fn wusage_card(pal: Palette, props: UsageProps, index: u64, mut v: ui.View<
                 wtext(mut v, "status", status, .Hug, 16.0, wusage_caption(), if urgent { pal.warning } else { pal.muted })
             }
         }
+        v.spacer("head-gap", .Fill, .Fixed(4.0))
         if empty {
-            let lines = wwrap_words(p.reason, 44u64, 2u64)
+            let lines = wusage_reason(p)
             for i in 0..lines.len() {
-                v.row_at("reason", i, ui.Box { w: .Fill, h: .Fixed(16.0), pad: ui.Insets { left: 48.0, right: 16.0 } }) { mut v =>
+                v.row_at("reason", i, ui.Box { w: .Fill, h: .Fixed(16.0), pad: ui.Insets { left: 42.0, right: 12.0 } }) { mut v =>
                     wtext(mut v, "text", lines[i], .Fill, 16.0, wusage_caption(), pal.muted)
                 }
             }
-            if !lines.is_empty() { v.spacer("end", .Fill, .Fixed(8.0)) }
         }
         for i in 0..p.windows.len() { wusage_limit(pal, props, index, i, mut v) }
     }
+}
+
+/// "83% left", or "17% used" when the panel counts what is spent.
+priv fn wusage_amount(used: u32, left: bool) -> str {
+    let word = if left { "left" } else { "used" }
+    "${usage_percent(used, left)}% $word"
 }
 
 /// One limit of a provider: name and percentage, its bar, then the reset time and pace.
@@ -1929,29 +2036,27 @@ priv fn wusage_limit(pal: Palette, props: UsageProps, provider: u64, index: u64,
         usage_even_pace_percent(usage_total_for_name(limit.name), .Some(limit.remaining_seconds), elapsed, props.left)
     } else { .None }
     let tier = usage_tier(limit.used)
-    let alert = if tier == 2u8 { pal.danger } else { pal.warning }
-    let bar_w = USAGE_CARD_W - 32.0
-    let track = if pal.dark { color_rgba(0xffffffu32, 0.545) } else { color_rgba(0x000000u32, 0.446) }
-    let fill = if tier == 0u8 { pal.accent } else { alert }
-    let tick = ui.Color.with_alpha(pal.fg, 0.79)
+    let bar_w = USAGE_CARD_W - 24.0
+    let track = color_rgba(if pal.dark { 0xffffffu32 } else { 0x000000u32 }, if pal.dark { 0.16 } else { 0.11 })
+    let fill = if tier == 0u8 { pal.accent } else if tier == 1u8 { color_rgb(if pal.dark { 0xfbbf24u32 } else { 0xf29500u32 }) } else { pal.danger }
+    let tick = ui.Color.with_alpha(pal.fg, 0.86)
     let row_st = v.style(if multi { wquiet_style(pal, 4.0) } else { ui.Style {} })
-    // The row is inset by 4 points and its contents by 16, both counted from the card's edge.
-    v.row_at("limit", index, ui.Box { w: .Fill, h: .Fixed(60.0), pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-        v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0 }, style: row_st }) { mut v =>
+    // The row is inset by 4 points and its contents by 12, both counted from the card's edge.
+    v.row_at("limit", index, ui.Box { w: .Fill, h: .Fixed(USAGE_LIMIT_H), pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0 }, style: row_st }) { mut v =>
             v.row("top", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
-                let name = wfit_text(mut v, limit.name, wusage_body(), 190.0)
+                let name = wfit_text(mut v, limit.name, wusage_body(), 180.0)
                 wtext(mut v, "name", name, .Hug, 20.0, wusage_body(), pal.fg)
                 if multi && props.style == UsagePillStyle.Concentric {
                     let tag = usage_ring_tag(p, index)
                     if !tag.is_empty() { wtext(mut v, "ring", tag, .Hug, 16.0, wusage_caption(), pal.muted) }
                 } else if multi && usage_selected_window_index(p, usage_pick_for(props, provider)) == .Some(index) {
-                    wglyph(mut v, "shown", "\u{E840}", 12.0, pal.accent)
+                    wglyph(mut v, "shown", "\u{E718}", 12.0, pal.accent)
                 }
                 v.spacer("space", .Fill, .Fixed(1.0))
-                wtext(mut v, "percent", "${pct}%", .Hug, 20.0, wusage_strong(), if tier == 0u8 { pal.fg } else { alert })
-                wtext(mut v, "mode", if props.left { "left" } else { "used" }, .Hug, 16.0, wusage_caption(), pal.muted)
+                wtext(mut v, "percent", wusage_amount(limit.used, props.left), .Hug, 20.0, wusage_strong(), if tier == 2u8 { pal.danger } else { pal.fg })
             }
-            v.canvas_static("bar", ui.Size { w: bar_w, h: 13.0 }, { mut c => wpaint_bar(mut c, bar_w, 13.0, pct, target, track, fill, tick) })
+            v.canvas_static("bar", ui.Size { w: bar_w, h: 14.0 }, { mut c => wpaint_bar(mut c, bar_w, 14.0, pct, target, track, fill, tick) })
             v.row("bottom", ui.Box { w: .Fill, h: .Fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
                 let reset = usage_reset_label(limit.used, limit.remaining_seconds, limit.has_remaining, limit.reset_local, elapsed)
                 wtext(mut v, "reset", reset, .Fill, 16.0, wusage_caption(), pal.muted)
@@ -2120,8 +2225,9 @@ pub fn draw_media_pill(pal: Palette, props: MediaProps, mut v: ui.View<WidgetMsg
     v.describe_click_label("Now playing")
 }
 
-const MEDIA_HEIGHT: f32 = 280.0
-const MEDIA_SEEK_W: f32 = 296.0
+const MEDIA_HEIGHT: f32 = 210.0
+/// The 280-point track of the Rust player, with room for the thumb at both ends.
+const MEDIA_SEEK_W: f32 = 292.0
 
 /// The seek bar: a 4 pt track, its accent fill and a round thumb.
 priv fn wpaint_seek(mut c: ui.canvas.Ctx, w: f32, h: f32, progress: f32, seekable: bool, pal: Palette) {
@@ -2143,20 +2249,24 @@ priv fn wseek_ratio(x: f32, left: f32, width: f32) -> f32 {
     std.f32.clamp((x - left - 6.0) / run, 0.0, 1.0)
 }
 
+/// The Now Playing panel, 320 by 210 points as in player() of widgets.rs. It fills its window.
 pub fn draw_media_flyout(pal: Palette, props: MediaProps, mut v: ui.View<WidgetMsg>) {
     let panel_st = v.style(wpanel_style(pal))
-    v.col("wdg-media-flyout", ui.Box { w: .Fixed(MEDIA_WIDTH), h: .Fixed(MEDIA_HEIGHT), justify: .SpaceBetween, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 14.0 }, style: panel_st }) { mut v =>
-        v.row("wdg-media-head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 4.0 } }) { mut v =>
-            wtext(mut v, "wdg-media-head-title", "Now Playing", .Fill, 16.0, ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pal.muted)
-            v.describe_heading()
-            wicon_button(mut v, "wdg-media-close", "\u{E8BB}", "Close", 28.0, 10.0, wquiet_style(pal, 4.0), WidgetMsg.MediaClose)
-        }
+    v.col("wdg-media-flyout", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
         if props.data.has_track {
-            wmedia_track(pal, props.data, mut v)
-            wmedia_seek(pal, props.data, mut v)
-            wmedia_controls(pal, props.data.playing, mut v)
+            v.col("wdg-media-body", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
+                wmedia_track(pal, props.data, mut v)
+                v.spacer("wdg-media-gap-seek", .Fill, .Fixed(3.0))
+                wmedia_seek(pal, props.data, mut v)
+                v.spacer("wdg-media-gap-controls", .Fill, .Fixed(12.0))
+                wmedia_controls(pal, props.data.playing, mut v)
+            }
         } else {
-            v.col("wdg-media-none", ui.Box { w: .Fill, h: .Fixed(210.0), gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+            v.row("wdg-media-head", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                wtext(mut v, "wdg-media-head-title", "Now Playing", .Fill, 20.0, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pal.fg)
+                v.describe_heading()
+            }
+            v.col("wdg-media-none", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets { bottom: 44.0 } }) { mut v =>
                 wglyph(mut v, "wdg-media-none-icon", "\u{E8D6}", 33.0, pal.accent)
                 wtext(mut v, "wdg-media-none-text", "Nothing playing", .Fill, 20.0, ui.Font.aligned(14.0, ui.FACE_MEDIUM, .Center), pal.muted)
             }
@@ -2164,38 +2274,33 @@ pub fn draw_media_flyout(pal: Palette, props: MediaProps, mut v: ui.View<WidgetM
     }
 }
 
-/// Large cover, title, artist, album and source. A click shows the player.
+/// Cover, title, artist and source. A click shows the player.
 priv fn wmedia_track(pal: Palette, data: MediaData, mut v: ui.View<WidgetMsg>) {
     let card_st = v.style(wquiet_style(pal, 8.0))
     let clip_st = v.style(ui.Style { clip_children: true })
-    // 296 wide, less 8 of padding on both sides, the 96 cover and a gap of 14.
-    let text_w: f32 = 170.0
-    v.row("wdg-media-main", ui.Box { w: .Fill, h: .Fixed(112.0), gap: 14.0, align: .Center, pad: ui.Insets.all(8.0), style: card_st }) { mut v =>
-        wmedia_art_view(mut v, "wdg-media-art", 96.0, 6.0, data.art, pal)
-        v.col("wdg-media-meta", ui.Box { w: .Fixed(text_w), h: .Fixed(96.0), gap: 2.0, justify: .Center, style: clip_st }) { mut v =>
+    // 300 wide, less 8 of padding on both sides, the 80 cover and a gap of 15.
+    let text_w: f32 = 189.0
+    v.row("wdg-media-main", ui.Box { w: .Fixed(300.0), h: .Fixed(96.0), gap: 15.0, align: .Center, pad: ui.Insets.all(8.0), style: card_st }) { mut v =>
+        wmedia_art_view(mut v, "wdg-media-art", 80.0, 13.0, data.art, pal)
+        v.col("wdg-media-meta", ui.Box { w: .Fixed(text_w), h: .Fixed(80.0), gap: 2.0, justify: .Center, style: clip_st }) { mut v =>
             v.row("wdg-media-title-row", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 4.0, align: .Center, style: clip_st }) { mut v =>
                 let font = ui.Font { line_height: 22.0, ..ui.Font.sized(17.0, ui.FACE_SEMIBOLD) }
                 let title = wfit_text(mut v, data.title, font, text_w - 20.0)
                 wtext(mut v, "wdg-media-title", title, .Fill, 22.0, font, pal.fg)
-                wglyph(mut v, "wdg-media-open", "\u{E8A7}", 11.0, pal.muted)
+                wglyph(mut v, "wdg-media-open", "\u{E8A7}", 11.0, ui.Color.with_alpha(pal.muted, 0.75))
             }
             if !data.artist.is_empty() {
                 let font = ui.Font { line_height: 18.0, ..ui.Font.sized(13.0, ui.FACE_REGULAR) }
                 let artist = wfit_text(mut v, data.artist, font, text_w - 1.0)
                 wtext(mut v, "wdg-media-artist", artist, .Fill, 18.0, font, pal.muted)
             }
-            if !data.album.is_empty() {
-                let font = ui.Font { line_height: 15.0, ..ui.Font.sized(11.5, ui.FACE_REGULAR) }
-                let album = wfit_text(mut v, data.album, font, text_w - 1.0)
-                wtext(mut v, "wdg-media-album", album, .Fill, 16.0, font, pal.muted)
-            }
             if !data.source.is_empty() {
-                let badge_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(pal.fg, 0.12)), radius: 5.0, clip_children: true })
+                let badge_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(pal.accent, 0.12)), radius: 5.0, clip_children: true })
                 v.spacer("wdg-media-badge-gap", .Fill, .Fixed(3.0))
-                v.row("wdg-media-badge", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: badge_st }) { mut v =>
+                v.row("wdg-media-badge", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: badge_st }) { mut v =>
                     let font = ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
-                    let source = wfit_text(mut v, data.source, font, text_w - 18.0)
-                    wtext(mut v, "wdg-media-source", source, .Hug, 15.0, font, pal.fg)
+                    let source = wfit_text(mut v, data.source, font, text_w - 20.0)
+                    wtext(mut v, "wdg-media-source", source, .Hug, 15.0, font, pal.accent)
                 }
             }
         }
@@ -2208,8 +2313,8 @@ priv fn wmedia_seek(pal: Palette, data: MediaData, mut v: ui.View<WidgetMsg>) {
     let progress = std.f32.clamp(data.progress, 0.0, 1.0)
     // Sources without a timeline report no duration; there is nothing to seek in then.
     let seekable = !data.duration.is_empty()
-    v.col("wdg-media-progress", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 2.0 }) { mut v =>
-        v.canvas_static("wdg-media-progress-bar", ui.Size { w: MEDIA_SEEK_W, h: 18.0 }, { mut c => wpaint_seek(mut c, MEDIA_SEEK_W, 18.0, progress, seekable, pal) })
+    v.col("wdg-media-progress", ui.Box { w: .Fixed(MEDIA_SEEK_W), h: .Fixed(35.0), gap: 1.0 }) { mut v =>
+        v.canvas_static("wdg-media-progress-bar", ui.Size { w: MEDIA_SEEK_W, h: 20.0 }, { mut c => wpaint_seek(mut c, MEDIA_SEEK_W, 20.0, progress, seekable, pal) })
         if seekable {
             v.on_drag { ev =>
                 match ev.kind {
@@ -2219,7 +2324,7 @@ priv fn wmedia_seek(pal: Palette, data: MediaData, mut v: ui.View<WidgetMsg>) {
             }
             v.describe_range(progress, 0.0, 1.0, true, true)
         }
-        v.row("wdg-media-times", ui.Box { w: .Fill, h: .Fixed(14.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.row("wdg-media-times", ui.Box { w: .Fill, h: .Fixed(14.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
             wtext(mut v, "wdg-media-pos", if seekable { data.position.clone() } else { " " }, .Fill, 14.0, ui.Font.sized(11.0, ui.FACE_MEDIUM), pal.muted)
             wtext(mut v, "wdg-media-dur", if seekable { data.duration.clone() } else { " " }, .Hug, 14.0, ui.Font.sized(11.0, ui.FACE_MEDIUM), pal.muted)
         }
@@ -2415,7 +2520,7 @@ test "weather art fits the canvas budget for every condition" {
                 weather_icon_paint(mut icon, code, day, size)
                 assert icon.len() + icon.tri_len() > 0u64 && icon.dropped() == 0u64
             }
-            for h in [272.0f32, 640.0f32, 796.0f32] {
+            for h in [WEATHER_EMPTY_H, 640.0f32, 796.0f32] {
                 let sky = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, WEATHER_WIDTH, h), 0u64)
                 paint_weather_sky(mut sky, code, day, WEATHER_WIDTH, h)
                 assert sky.len() > 0u64 && sky.dropped() == 0u64
@@ -2526,4 +2631,61 @@ test "every widget pill and flyout declares without dropping canvas shapes" {
         assert v.decl.len() > 20u64
         for i in 0..v.decl.canvases.len() { assert v.decl.canvases[i].dropped == 0u32 }
     }
+}
+
+priv fn wtest_forecast(hours: u64, days: u64) -> WeatherProps {
+    let data = WeatherData { temp: "7°C", city: "Prague", condition: "Cloudy", high: "10°C", low: "4°C", weather_code: 3u64, is_day: false }
+    for i in 0..hours { data.hourly.push(WeatherHour { time: "0$i:00", temp: "7°", temp_val: 7.0 - i.to_f32() }) }
+    for _ in 0..days { data.days.push(WeatherDay { label: "Mon", high: "10°", low: "4°", high_val: 10.0, low_val: 4.0 }) }
+    WeatherProps { data, has_data: true, open: true, hide_close: true }
+}
+
+test "weather shows six consecutive hours in 54-point columns" {
+    let hours = wweather_hours(24u64)
+    assert hours.len() == 6u64
+    for i in 0..hours.len() { assert hours[i] == i }
+    assert wweather_slot_w(6u64) == 54.0
+    // The columns fill the card exactly, between its two margins.
+    assert wweather_slot_w(6u64) * 6.0 + 24.0 == WEATHER_CARD_W
+    assert wweather_slot_w(4u64) * 4.0 + 24.0 == WEATHER_CARD_W
+    assert wweather_hours(2u64) == [0u64, 1u64]
+}
+
+test "weather height is exactly its visible sections" {
+    assert weather_flyout_height(WeatherProps {}) == 210.0
+    let waiting = wtest_forecast(24u64, 6u64)
+    waiting.has_data = false
+    assert weather_flyout_height(waiting) == 210.0
+    let bare = WEATHER_HEAD_H + WEATHER_HERO_H + WEATHER_FOOT_H
+    assert weather_flyout_height(wtest_forecast(0u64, 0u64)) == bare
+    assert weather_flyout_height(wtest_forecast(24u64, 0u64)) == bare + 188.0
+    assert weather_flyout_height(wtest_forecast(24u64, 6u64)) == bare + 188.0 + 258.0
+    // A seventh day is not shown and takes no room.
+    assert weather_flyout_height(wtest_forecast(24u64, 9u64)) == bare + 188.0 + 258.0
+    let detailed = wtest_forecast(24u64, 6u64)
+    detailed.data.humidity = "65%"
+    detailed.data.wind = "12 km/h"
+    detailed.data.has_uv = true
+    assert weather_flyout_height(detailed) == bare + 188.0 + 258.0 + 146.0
+}
+
+test "weather summary names the rain and the day's range" {
+    let props = wtest_forecast(6u64, 1u64)
+    assert weather_summary(props.data) == "Cloudy. Highs near 10° and lows around 4°."
+    props.data.hourly[5].has_precip = true
+    props.data.hourly[5].precip_prob = 60u32
+    props.data.hourly[5].weather_code = 61u64
+    assert weather_summary(props.data) == "Rain likely around 05:00 (60%). H 10°, L 4°."
+}
+
+test "usage height follows the cards and leaves room for the View menu" {
+    let props = UsageProps {}
+    assert usage_flyout_height(props) == USAGE_HEAD_H + USAGE_MENU_H + 8.0
+    let windows: Vec<UsageWindow> = [UsageWindow { name: "5h Session", used: 17u32 }, UsageWindow { name: "Weekly", used: 90u32 }]
+    for _ in 0..3u64 { props.data.providers.push(UsageProvider { name: "Claude", windows: windows.clone() }) }
+    // Three cards of 158, two gaps of 8, then the header, the list's margin and the footer.
+    assert usage_flyout_height(props) == 3.0 * 158.0 + 16.0 + 56.0 + 12.0 + 48.0
+    assert wusage_card_height(UsageProvider { name: "Devin" }) == 44.0
+    assert wusage_card_height(UsageProvider { name: "Devin", reason: "Sign in" }) == 64.0
+    assert wusage_amount(17u32, true) == "83% left" && wusage_amount(17u32, false) == "17% used"
 }

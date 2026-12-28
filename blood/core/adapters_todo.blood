@@ -7,7 +7,8 @@ namespace core
 //   2. the "to-do-or-not-to-do" desktop replica (`cache.sqlite`, snapshot plus event tail)
 //   3. Microsoft To Do's cache (`todosqlite.db`), only when a grant names it
 //
-// The databases are opened read-only. Titles leave this file only when the grant allows it.
+// Both databases belong to programs that are usually running, so they are read through
+// `win32.WinSqlite`, always read-only. Titles leave this file only when the grant allows it.
 
 pub const TODO_SCHEMA: str = "windowsill.todo-summary.v1"
 pub const TODO_LEGACY_SCHEMA: str = "fluent-metro.todo-summary.v1"
@@ -529,60 +530,35 @@ pub fn TodoReplica.project(r: TodoReplica, date: str, file: str, now: u64) -> Op
     .Some(todo_build(move lists, move tasks, date, false, file, now))
 }
 
-priv fn todo_cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    cell.as_i64()
-}
-
-priv fn todo_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    cell.as_str()
-}
-
-priv fn todo_cell_size(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 {
-    let .Some(cell) = rows.cell(row, column) else { return 0u64 }
-    match cell {
-        .Text(b) => b.len()
-        .Blob(b) => b.len()
-        _ => 0u64
-    }
-}
-
-priv fn todo_cell_json(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<SVal> {
-    let .Some(cell) = rows.cell(row, column) else { return .None }
-    match cell {
-        .Text(b) => sval_parse(b.view_of())
-        .Blob(b) => sval_parse(b.view_of())
-        _ => .None
-    }
-}
-
-priv fn todo_replica_state(mut db: bsqlite.Database) -> Option<TodoReplica> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let version = db.query("PRAGMA user_version")?
-    if todo_cell_int(version, 0u64, 0u64) != .Some(2i64) { return .None }
+priv fn todo_replica_state(db: win32.WinSqlite) -> Option<TodoReplica> needs { win32.WinSqliteCall } {
+    let version = db.query("PRAGMA user_version", [], 1u64, 64u64) ?? []
+    if version.is_empty() || version[0].int_at(0u64) != .Some(2i64) { return .None }
     // One transaction, so the snapshot and the events after it belong together.
-    let _ = db.exec("BEGIN DEFERRED")?
-    let snapshot = db.query("SELECT cursor, state FROM snapshot WHERE id = 1")?
-    let cursor = todo_cell_int(snapshot, 0u64, 0u64) ?? 0i64
-    let events = db.query_params("SELECT seq, event FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT 100001", [bsqlite.OwnedVal.Int(cursor)])?
-    let _ = db.exec("COMMIT")?
-    if cursor < 0i64 || events.len() > TODO_MAX_ROWS { return .None }
+    if !db.exec("BEGIN DEFERRED") { return .None }
+    let snapshot_rows = db.query("SELECT cursor, state FROM snapshot WHERE id = 1", [], 1u64, TODO_MAX_BYTES)
+    let .Some(snapshot) = snapshot_rows else { return .None }
+    let cursor = 0i64
+    let used = 0u64
     let state = TodoReplica {}
-    let total = 0u64
     if !snapshot.is_empty() {
-        total = todo_cell_size(snapshot, 0u64, 1u64)
-        if total > TODO_MAX_BYTES { return .None }
-        let .Some(doc) = todo_cell_json(snapshot, 0u64, 1u64) else { return .None }
+        let .Some(at) = snapshot[0].int_at(0u64) else { return .None }
+        if at < 0i64 { return .None }
+        cursor = at
+        let .Some(text) = snapshot[0].text_at(1u64) else { return .None }
+        used = text.len()
+        let .Some(doc) = sval_parse_str(text) else { return .None }
         let .Some(loaded) = TodoReplica.from_state(doc) else { return .None }
         state = loaded
     }
-    for i in 0..events.len() {
-        total += todo_cell_size(events, i, 1u64)
-        if total > TODO_MAX_BYTES { return .None }
-        let .Some(seq) = todo_cell_int(events, i, 0u64) else { return .None }
+    let event_rows = db.query("SELECT seq, event FROM events WHERE seq > ?1 ORDER BY seq ASC", [cursor], TODO_MAX_ROWS, TODO_MAX_BYTES - used)
+    let .Some(events) = event_rows else { return .None }
+    if !db.exec("COMMIT") { return .None }
+    for row in events {
+        let .Some(seq) = row.int_at(0u64) else { return .None }
         // A gap means events are missing, so the counts would be wrong.
         if seq - cursor != 1i64 { return .None }
-        let .Some(event) = todo_cell_json(events, i, 1u64) else { return .None }
+        let .Some(text) = row.text_at(1u64) else { return .None }
+        let .Some(event) = sval_parse_str(text) else { return .None }
         if !state.replay(event.get("payload") ?? SVal.Null) { return .None }
         cursor = seq
     }
@@ -590,19 +566,16 @@ priv fn todo_replica_state(mut db: bsqlite.Database) -> Option<TodoReplica> need
 }
 
 /// Read the desktop replica from an open database.
-pub fn todo_replica_read(mut db: bsqlite.Database, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
-    let found = todo_replica_state(mut db) catch { _ => return .None }
-    let .Some(state) = found else { return .None }
+pub fn todo_replica_read(db: win32.WinSqlite, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { win32.WinSqliteCall } {
+    let .Some(state) = todo_replica_state(db) else { return .None }
     state.project(date, file, now)
 }
 
 /// Read the desktop replica at `path`.
-pub fn todo_replica_load(path: str, date: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
-    let file = todo_file_id(path)
-    let db = bsqlite.Database.open(path) catch { _ => return .None }
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(1000))
-    todo_replica_read(mut db, date, file, now)
+pub fn todo_replica_load(path: str, date: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs, win32.WinSqliteCall } {
+    let .Some(db) = win32.WinSqlite.open(path) else { return .None }
+    defer win32.WinSqlite.close(db)
+    todo_replica_read(db, date, todo_file_id(path), now)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -624,47 +597,42 @@ priv fn todo_date_part(raw: Option<str>) -> Option<str> {
     .Some(day)
 }
 
-priv fn todo_microsoft_rows(mut db: bsqlite.Database, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("BEGIN DEFERRED")?
-    let folders = db.query("SELECT local_id, name FROM task_folders WHERE (deleted IS NULL OR deleted = 0) AND (delete_after_sync IS NULL OR delete_after_sync = 0) ORDER BY position ASC LIMIT 1001")?
+/// Read Microsoft To Do's cache from an open database.
+pub fn todo_microsoft_read(db: win32.WinSqlite, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { win32.WinSqliteCall } {
+    if !db.exec("BEGIN DEFERRED") { return .None }
+    let folder_rows = db.query("SELECT local_id, name FROM task_folders WHERE (deleted IS NULL OR deleted = 0) AND (delete_after_sync IS NULL OR delete_after_sync = 0) ORDER BY position ASC", [], 1000u64, TODO_MAX_BYTES)
+    let .Some(folders) = folder_rows else { return .None }
     // New tasks are added on top, so the newest position comes first.
-    let open = db.query("SELECT local_id, task_folder_local_id, subject, due_date, committed_date, importance FROM tasks WHERE (deleted IS NULL OR deleted = 0) AND (delete_after_sync IS NULL OR delete_after_sync = 0) AND (status IS NULL OR status <> 'Completed') AND completed_datetime IS NULL ORDER BY position DESC LIMIT 100001")?
-    let _ = db.exec("COMMIT")?
-    if folders.len() > 1000u64 || open.len() > TODO_MAX_ROWS { return .None }
+    let task_rows = db.query("SELECT local_id, task_folder_local_id, subject, due_date, committed_date, importance FROM tasks WHERE (deleted IS NULL OR deleted = 0) AND (delete_after_sync IS NULL OR delete_after_sync = 0) AND (status IS NULL OR status <> 'Completed') AND completed_datetime IS NULL ORDER BY position DESC", [], TODO_MAX_ROWS, TODO_MAX_BYTES)
+    let .Some(open) = task_rows else { return .None }
+    if !db.exec("COMMIT") { return .None }
     let lists: Vec<TodoListRow> = []
     for i in 0..folders.len() {
-        let .Some(id) = todo_cell_text(folders, i, 0u64) else { return .None }
-        lists.push(TodoListRow { id, name: todo_cell_text(folders, i, 1u64) ?? "", position: todo_rank(i) })
+        let .Some(id) = folders[i].text_at(0u64) else { return .None }
+        lists.push(TodoListRow { id, name: folders[i].text_at(1u64) ?? "", position: todo_rank(i) })
     }
     let tasks: Vec<TodoRow> = []
     for i in 0..open.len() {
-        let .Some(id) = todo_cell_text(open, i, 0u64) else { return .None }
-        let .Some(list) = todo_cell_text(open, i, 1u64) else { continue }
+        let .Some(id) = open[i].text_at(0u64) else { return .None }
+        let .Some(list) = open[i].text_at(1u64) else { continue }
         tasks.push(TodoRow {
             id,
             list,
-            title: todo_cell_text(open, i, 2u64) ?? "",
-            due: todo_date_part(todo_cell_text(open, i, 3u64)),
-            my_day: todo_date_part(todo_cell_text(open, i, 4u64)),
+            title: open[i].text_at(2u64) ?? "",
+            due: todo_date_part(open[i].text_at(3u64)),
+            my_day: todo_date_part(open[i].text_at(4u64)),
             position: todo_rank(i),
-            important: (todo_cell_int(open, i, 5u64) ?? 0i64) > 0i64,
+            important: (open[i].int_at(5u64) ?? 0i64) > 0i64,
         })
     }
     .Some(todo_build(move lists, move tasks, date, true, file, now))
 }
 
-/// Read Microsoft To Do's cache from an open database.
-pub fn todo_microsoft_read(mut db: bsqlite.Database, date: str, file: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
-    todo_microsoft_rows(mut db, date, file, now) catch { _ => .None }
-}
-
 /// Read Microsoft To Do's cache at `path`.
-pub fn todo_microsoft_load(path: str, date: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs } {
-    let file = todo_file_id(path)
-    let db = bsqlite.Database.open(path) catch { _ => return .None }
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(1000))
-    todo_microsoft_read(mut db, date, file, now)
+pub fn todo_microsoft_load(path: str, date: str, now: u64) -> Option<TodoSnapshot> needs { std.sys.Fs, win32.WinSqliteCall } {
+    let .Some(db) = win32.WinSqlite.open(path) else { return .None }
+    defer win32.WinSqlite.close(db)
+    todo_microsoft_read(db, date, todo_file_id(path), now)
 }
 
 /// The most recently written `todosqlite.db`. The app keeps one per account under
@@ -779,7 +747,7 @@ pub fn todo_discover(g: SVal, simulated: bool) -> Option<TodoSource> needs { std
 }
 
 /// Read a source. A fresh exported summary wins over the database.
-pub fn TodoSource.read(s: TodoSource, now: u64) -> Option<TodoFound> needs { std.sys.Fs, win32.Kernel32 } {
+pub fn TodoSource.read(s: TodoSource, now: u64) -> Option<TodoFound> needs { std.sys.Fs, win32.Kernel32, win32.WinSqliteCall } {
     for path in s.summaries {
         let .Some(export) = todo_read(path) else { continue }
         if todo_fresh(export.generated_at, now) { return .Some(TodoFound { export, replica: false }) }
@@ -825,7 +793,7 @@ priv fn todo_picked(path: str) -> Option<TodoFound> needs { std.sys.Fs, win32.Ke
 }
 
 /// Build the tile for a grant. `source` is used only by automatic grants, which have no path.
-pub fn todo_project(key: AdapterBinding, generation: u64, grant: Option<SVal>, limit: u64, now: u64, now_ns: u64, source: Option<TodoSource>) -> TileSnapshot needs { std.sys.Fs, win32.Kernel32 } {
+pub fn todo_project(key: AdapterBinding, generation: u64, grant: Option<SVal>, limit: u64, now: u64, now_ns: u64, source: Option<TodoSource>) -> TileSnapshot needs { std.sys.Fs, win32.Kernel32, win32.WinSqliteCall } {
     let g = grant.clone() ?? SVal.Null
     let found: Option<TodoFound> = .None
     if todo_grant_valid(g) {
@@ -1104,55 +1072,90 @@ test "todo refresh is due only after a change" {
 
 priv const TODO_T_REPLICA: str = "CREATE TABLE snapshot(id INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, state TEXT NOT NULL); CREATE TABLE events(seq INTEGER PRIMARY KEY, event TEXT NOT NULL); PRAGMA user_version = 2;"
 
-priv fn todo_t_event(mut db: bsqlite.Database, seq: i64, event: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("INSERT INTO events VALUES(?1, ?2)", [bsqlite.OwnedVal.Int(seq), bsqlite.OwnedVal.text(event)])?
+// `event` must not hold a single quote.
+priv fn todo_t_event(db: win32.WinSqlite, seq: i64, event: str) needs { win32.WinSqliteCall } {
+    assert db.exec("INSERT INTO events VALUES($seq, '$event')")
 }
 
 test "todo replica replays the snapshot and its tail" {
-    provide { std.sys.MemFs } {
-        let db = bsqlite.Database.open_memory_rw()?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec(TODO_T_REPLICA)?
-        let state = r#"{"collections":{"c":{"id":"c","name":"Design"}},"lists":{"desk":{"id":"desk","name":"Desk","collection":"c","position":"a"},"gone":{"id":"gone","name":"Gone","deleted":{},"position":"b"}},"tasks":{
-            "a":{"id":"a","list":"desk","title":"Late","due":"2026-03-01","position":"1"},
-            "b":{"id":"b","list":"desk","title":"Now","due":"2026-03-04","position":"2"},
-            "d":{"id":"d","list":"desk","title":"Loose","position":"3"},
-            "e":{"id":"e","list":"desk","title":"Done","completed_at":"2026-03-02","position":"4"},
-            "f":{"id":"f","list":"gone","title":"Hidden","position":"5"}}}"#
-        let _ = db.exec_params("INSERT INTO snapshot VALUES(1, ?1, ?2)", [bsqlite.OwnedVal.Int(506), bsqlite.OwnedVal.text(state)])?
-        todo_t_event(mut db, 507, r#"{"payload":{"op":"updated","target":{"kind":"task","id":"d"},"changes":[{"field":"my_day","new":"2026-03-04"},{"field":"unknown"}]}}"#)?
-        let v = todo_replica_read(mut db, "2026-03-04", "f", 9u64) ?? TodoSnapshot {}
-        assert todo_t_shape(v) == "my_day=3/1 planned=2/1 all=3/1 desk=3/1 "
-        let rows = v.views[0].summary.upcoming.clone()
-        assert rows[0].title == "Late" && rows[0].overdue && rows[0].due_label == .Some("2026-03-01")
-        assert rows[1].title == "Now" && !rows[1].overdue && rows[1].due_label == .Some("Today")
-        assert rows[2].title == "Loose" && rows[2].due_label.is_none()
-        // My Day belongs to one date. Tomorrow "Now" is late and "Loose" has left the view.
-        let next = todo_replica_read(mut db, "2026-03-05", "f", 9u64) ?? TodoSnapshot {}
-        assert todo_t_shape(next) == "my_day=2/2 planned=2/2 all=3/2 desk=3/2 "
+    provide { std.Unsafe } {
+        provide { win32.WinSqliteCall } {
+            let opened = win32.WinSqlite.open_with(":memory:", win32.SQLITE_OPEN_CREATE)
+            assert opened.is_some()
+            let .Some(db) = opened else { return }
+            defer win32.WinSqlite.close(db)
+            assert db.exec(TODO_T_REPLICA)
+            let state = r#"{"collections":{"c":{"id":"c","name":"Design"}},"lists":{"desk":{"id":"desk","name":"Desk","collection":"c","position":"a"},"gone":{"id":"gone","name":"Gone","deleted":{},"position":"b"}},"tasks":{
+                "a":{"id":"a","list":"desk","title":"Late","due":"2026-03-01","position":"1"},
+                "b":{"id":"b","list":"desk","title":"Now","due":"2026-03-04","position":"2"},
+                "d":{"id":"d","list":"desk","title":"Loose","position":"3"},
+                "e":{"id":"e","list":"desk","title":"Done","completed_at":"2026-03-02","position":"4"},
+                "f":{"id":"f","list":"gone","title":"Hidden","position":"5"}}}"#
+            assert db.exec("INSERT INTO snapshot VALUES(1, 506, '$state')")
+            todo_t_event(db, 507, r#"{"payload":{"op":"updated","target":{"kind":"task","id":"d"},"changes":[{"field":"my_day","new":"2026-03-04"},{"field":"unknown"}]}}"#)
+            let v = todo_replica_read(db, "2026-03-04", "f", 9u64) ?? TodoSnapshot {}
+            assert todo_t_shape(v) == "my_day=3/1 planned=2/1 all=3/1 desk=3/1 "
+            let rows = v.views[0].summary.upcoming.clone()
+            assert rows[0].title == "Late" && rows[0].overdue && rows[0].due_label == .Some("2026-03-01")
+            assert rows[1].title == "Now" && !rows[1].overdue && rows[1].due_label == .Some("Today")
+            assert rows[2].title == "Loose" && rows[2].due_label.is_none()
+            // My Day belongs to one date. Tomorrow "Now" is late and "Loose" has left the view.
+            let next = todo_replica_read(db, "2026-03-05", "f", 9u64) ?? TodoSnapshot {}
+            assert todo_t_shape(next) == "my_day=2/2 planned=2/2 all=3/2 desk=3/2 "
+        }
     }
 }
 
 test "todo replica without a snapshot, with gaps, and with another version" {
-    provide { std.sys.MemFs } {
-        let db = bsqlite.Database.open_memory_rw()?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec(TODO_T_REPLICA)?
-        todo_t_event(mut db, 1, r#"{"payload":{"op":"created","entity":{"kind":"collection","data":{"id":"c","name":"Design"}}}}"#)?
-        todo_t_event(mut db, 2, r#"{"payload":{"op":"created","entity":{"kind":"list","data":{"id":"l","name":"Office","collection":"c"}}}}"#)?
-        todo_t_event(mut db, 3, r#"{"payload":{"op":"created","entity":{"kind":"task","data":{"id":"t","list":"l","title":"Sample","due":"2026-03-04"}}}}"#)?
-        let one = todo_replica_read(mut db, "2026-03-04", "", 9u64) ?? TodoSnapshot {}
-        assert todo_t_shape(one) == "my_day=1/0 planned=1/0 all=1/0 l=1/0 "
-        todo_t_event(mut db, 4, r#"{"payload":{"op":"deleted","target":{"kind":"collection","id":"c"},"tombstone":{}}}"#)?
-        let none = todo_replica_read(mut db, "2026-03-04", "", 9u64) ?? TodoSnapshot {}
-        assert todo_t_shape(none) == "my_day=0/0 planned=0/0 all=0/0 "
-        todo_t_event(mut db, 6, r#"{"payload":{"op":"restored","target":{"kind":"collection","id":"c"}}}"#)?
-        assert todo_replica_read(mut db, "2026-03-04", "", 9u64) is .None
-        let _ = db.exec("DELETE FROM events WHERE seq = 6")?
-        let _ = db.exec("PRAGMA user_version = 1")?
-        assert todo_replica_read(mut db, "2026-03-04", "", 9u64) is .None
-        let _ = db.exec("PRAGMA user_version = 2")?
-        assert todo_replica_read(mut db, "2026-03-04", "", 9u64) is .Some(_)
+    provide { std.Unsafe } {
+        provide { win32.WinSqliteCall } {
+            let opened = win32.WinSqlite.open_with(":memory:", win32.SQLITE_OPEN_CREATE)
+            assert opened.is_some()
+            let .Some(db) = opened else { return }
+            defer win32.WinSqlite.close(db)
+            assert db.exec(TODO_T_REPLICA)
+            todo_t_event(db, 1, r#"{"payload":{"op":"created","entity":{"kind":"collection","data":{"id":"c","name":"Design"}}}}"#)
+            todo_t_event(db, 2, r#"{"payload":{"op":"created","entity":{"kind":"list","data":{"id":"l","name":"Office","collection":"c"}}}}"#)
+            todo_t_event(db, 3, r#"{"payload":{"op":"created","entity":{"kind":"task","data":{"id":"t","list":"l","title":"Sample","due":"2026-03-04"}}}}"#)
+            let one = todo_replica_read(db, "2026-03-04", "", 9u64) ?? TodoSnapshot {}
+            assert todo_t_shape(one) == "my_day=1/0 planned=1/0 all=1/0 l=1/0 "
+            todo_t_event(db, 4, r#"{"payload":{"op":"deleted","target":{"kind":"collection","id":"c"},"tombstone":{}}}"#)
+            let none = todo_replica_read(db, "2026-03-04", "", 9u64) ?? TodoSnapshot {}
+            assert todo_t_shape(none) == "my_day=0/0 planned=0/0 all=0/0 "
+            todo_t_event(db, 6, r#"{"payload":{"op":"restored","target":{"kind":"collection","id":"c"}}}"#)
+            assert todo_replica_read(db, "2026-03-04", "", 9u64) is .None
+            assert db.exec("DELETE FROM events WHERE seq = 6")
+            assert db.exec("PRAGMA user_version = 1")
+            assert todo_replica_read(db, "2026-03-04", "", 9u64) is .None
+            assert db.exec("PRAGMA user_version = 2")
+            assert todo_replica_read(db, "2026-03-04", "", 9u64) is .Some(_)
+        }
+    }
+}
+
+test "todo replica is read while the desktop app has it open" {
+    provide { std.Unsafe } {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, win32.WinSqliteCall } {
+            let tmp = std.r#test.TempDir.with_prefix("windowsill-todo-live")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let path = "$dir\\cache.sqlite"
+            let opened = win32.WinSqlite.open_with(path, win32.SQLITE_OPEN_CREATE)
+            assert opened.is_some()
+            let .Some(app) = opened else { return }
+            // Runs before the folder is removed. Windows keeps open files.
+            defer win32.WinSqlite.close(app)
+            assert app.exec("PRAGMA journal_mode = WAL; $TODO_T_REPLICA")
+            todo_t_event(app, 1, r#"{"payload":{"op":"created","entity":{"kind":"list","data":{"id":"l","name":"Office"}}}}"#)
+            // The state of a running app: every row is still in the log, and the `-shm` file exists.
+            assert std.sys.Fs.exists("$path-shm")?
+            let one = todo_replica_load(path, "2026-03-04", 9u64) ?? TodoSnapshot {}
+            assert todo_t_shape(one) == "my_day=0/0 planned=0/0 all=0/0 l=0/0 "
+            todo_t_event(app, 2, r#"{"payload":{"op":"created","entity":{"kind":"task","data":{"id":"t","list":"l","title":"Sample","due":"2026-03-04"}}}}"#)
+            let two = todo_replica_load(path, "2026-03-04", 9u64) ?? TodoSnapshot {}
+            assert todo_t_shape(two) == "my_day=1/0 planned=1/0 all=1/0 l=1/0 "
+            assert todo_replica_load("${path}.missing", "2026-03-04", 9u64) is .None
+        }
     }
 }
 
@@ -1170,56 +1173,61 @@ test "todo replica rejects events that do not fit" {
 }
 
 test "Microsoft To Do lists, due dates, importance and completion" {
-    provide { std.sys.MemFs } {
-        let db = bsqlite.Database.open_memory_rw()?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("CREATE TABLE task_folders(local_id TEXT, name TEXT, position TEXT, deleted INTEGER, delete_after_sync INTEGER)")?
-        let _ = db.exec("CREATE TABLE tasks(local_id TEXT, subject TEXT, task_folder_local_id TEXT, status TEXT, importance INTEGER, due_date TEXT, committed_date TEXT, completed_datetime TEXT, position TEXT, deleted INTEGER, delete_after_sync INTEGER)")?
-        let _ = db.exec("INSERT INTO task_folders VALUES('l2','Errands','2026-01-02T00:00:00Z',0,0),('l1','Tasks',NULL,0,0),('l3','Old','2026-01-01T00:00:00Z',1,0)")?
-        let _ = db.exec("INSERT INTO tasks VALUES('t1','Pay','l1','NotStarted',100,'2026-03-03',NULL,NULL,'2026-01-01T00:00:00Z',0,0),('t2','Older','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-02T00:00:00Z',0,0),('t3','Newer','l2','NotStarted',0,NULL,'2026-03-04T00:00:00Z',NULL,'2026-01-03T00:00:00Z',0,0)")?
-        let _ = db.exec("INSERT INTO tasks VALUES('t4','Done','l1','Completed',0,NULL,NULL,'2026-03-01','2026-01-04T00:00:00Z',0,0),('t5','Deleted','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-05T00:00:00Z',1,0),('t6','Leaving','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-06T00:00:00Z',0,1),('t7','Orphan','l3','NotStarted',0,NULL,NULL,NULL,'2026-01-07T00:00:00Z',0,0)")?
-        let v = todo_microsoft_read(mut db, "2026-03-04", "f", 9u64) ?? TodoSnapshot {}
-        assert todo_t_shape(v) == "my_day=2/1 planned=1/1 all=3/1 important=1/1 l1=2/1 l2=1/0 "
-        assert v.views[4].summary.label == "Tasks"
-        let all = v.views[2].summary.upcoming.clone()
-        assert all[0].title == "Pay" && all[0].important && all[0].overdue
-        assert all[1].title == "Newer" && all[2].title == "Older"
-        // A schema this reader does not know is refused, not shown as an empty list.
-        let other = bsqlite.Database.open_memory_rw()?
-        defer bsqlite.Database.close(move other)
-        assert todo_microsoft_read(mut other, "2026-03-04", "f", 9u64) is .None
+    provide { std.Unsafe } {
+        provide { win32.WinSqliteCall } {
+            let opened = win32.WinSqlite.open_with(":memory:", win32.SQLITE_OPEN_CREATE)
+            assert opened.is_some()
+            let .Some(db) = opened else { return }
+            defer win32.WinSqlite.close(db)
+            assert db.exec("CREATE TABLE task_folders(local_id TEXT, name TEXT, position TEXT, deleted INTEGER, delete_after_sync INTEGER)")
+            assert db.exec("CREATE TABLE tasks(local_id TEXT, subject TEXT, task_folder_local_id TEXT, status TEXT, importance INTEGER, due_date TEXT, committed_date TEXT, completed_datetime TEXT, position TEXT, deleted INTEGER, delete_after_sync INTEGER)")
+            assert db.exec("INSERT INTO task_folders VALUES('l2','Errands','2026-01-02T00:00:00Z',0,0),('l1','Tasks',NULL,0,0),('l3','Old','2026-01-01T00:00:00Z',1,0)")
+            assert db.exec("INSERT INTO tasks VALUES('t1','Pay','l1','NotStarted',100,'2026-03-03',NULL,NULL,'2026-01-01T00:00:00Z',0,0),('t2','Older','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-02T00:00:00Z',0,0),('t3','Newer','l2','NotStarted',0,NULL,'2026-03-04T00:00:00Z',NULL,'2026-01-03T00:00:00Z',0,0)")
+            assert db.exec("INSERT INTO tasks VALUES('t4','Done','l1','Completed',0,NULL,NULL,'2026-03-01','2026-01-04T00:00:00Z',0,0),('t5','Deleted','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-05T00:00:00Z',1,0),('t6','Leaving','l1','NotStarted',0,NULL,NULL,NULL,'2026-01-06T00:00:00Z',0,1),('t7','Orphan','l3','NotStarted',0,NULL,NULL,NULL,'2026-01-07T00:00:00Z',0,0)")
+            let v = todo_microsoft_read(db, "2026-03-04", "f", 9u64) ?? TodoSnapshot {}
+            assert todo_t_shape(v) == "my_day=2/1 planned=1/1 all=3/1 important=1/1 l1=2/1 l2=1/0 "
+            assert v.views[4].summary.label == "Tasks"
+            let all = v.views[2].summary.upcoming.clone()
+            assert all[0].title == "Pay" && all[0].important && all[0].overdue
+            assert all[1].title == "Newer" && all[2].title == "Older"
+            // A schema this reader does not know is refused, not shown as an empty list.
+            assert db.exec("ALTER TABLE tasks RENAME TO items")
+            assert todo_microsoft_read(db, "2026-03-04", "f", 9u64) is .None
+        }
     }
 }
 
 test "todo source prefers fresh exports and needs a paired replica" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, win32.Kernel32 } {
-        let tmp = std.r#test.TempDir.with_prefix("windowsill-todo")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp)
-        let id = "0123456789abcdef0123456789abcdef"
-        let root = "$dir\\pairings\\$id"
-        std.sys.Fs.make_dir_all(root)?
-        std.sys.Fs.write("$dir\\device-token.bin", std.bytes.of_str("synthetic"))?
-        std.sys.Fs.write("$root\\cache.sqlite", std.bytes.of_str("synthetic"))?
-        std.sys.Fs.write("$dir\\config.json", std.bytes.of_str("{\"pairing\":\"$id\"}"))?
-        let source = todo_source_at(dir, dir, "2026-03-04")
-        assert source.db == .Some("$root\\cache.sqlite")
-        assert source.read(TODO_T_NOW) is .None
+    provide { std.Unsafe } {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, win32.Kernel32, win32.WinSqliteCall } {
+            let tmp = std.r#test.TempDir.with_prefix("windowsill-todo")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let id = "0123456789abcdef0123456789abcdef"
+            let root = "$dir\\pairings\\$id"
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.write("$dir\\device-token.bin", std.bytes.of_str("synthetic"))?
+            std.sys.Fs.write("$root\\cache.sqlite", std.bytes.of_str("synthetic"))?
+            std.sys.Fs.write("$dir\\config.json", std.bytes.of_str("{\"pairing\":\"$id\"}"))?
+            let source = todo_source_at(dir, dir, "2026-03-04")
+            assert source.db == .Some("$root\\cache.sqlite")
+            assert source.read(TODO_T_NOW) is .None
 
-        std.sys.Fs.write("$root\\recovery.json", std.bytes.of_str("{}"))?
-        assert todo_source_at(dir, dir, "2026-03-04").db.is_none()
-        std.sys.Fs.remove("$root\\recovery.json")?
-        for bad in ["../escape", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef"] {
-            std.sys.Fs.write("$dir\\config.json", std.bytes.of_str("{\"pairing\":\"$bad\"}"))?
+            std.sys.Fs.write("$root\\recovery.json", std.bytes.of_str("{}"))?
             assert todo_source_at(dir, dir, "2026-03-04").db.is_none()
-        }
+            std.sys.Fs.remove("$root\\recovery.json")?
+            for bad in ["../escape", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef"] {
+                std.sys.Fs.write("$dir\\config.json", std.bytes.of_str("{\"pairing\":\"$bad\"}"))?
+                assert todo_source_at(dir, dir, "2026-03-04").db.is_none()
+            }
 
-        std.sys.Fs.write("$dir\\windowsill-summary.json", std.bytes.of_str(sval_encode(todo_t_doc())))?
-        let exported = todo_source_at(dir, dir, "2026-03-04")
-        assert exported != source
-        let found = exported.read(TODO_T_NOW) ?? TodoFound {}
-        assert !found.replica && found.export.views.len() == 2u64
-        assert exported.read(TODO_T_NOW + 900u64) is .None
+            std.sys.Fs.write("$dir\\windowsill-summary.json", std.bytes.of_str(sval_encode(todo_t_doc())))?
+            let exported = todo_source_at(dir, dir, "2026-03-04")
+            assert exported != source
+            let found = exported.read(TODO_T_NOW) ?? TodoFound {}
+            assert !found.replica && found.export.views.len() == 2u64
+            assert exported.read(TODO_T_NOW + 900u64) is .None
+        }
     }
 }
 

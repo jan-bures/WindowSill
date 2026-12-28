@@ -1440,23 +1440,25 @@ priv enum AuOpenCodeRow {
     Failed
 }
 
-priv fn au_opencode_row(mut db: bsqlite.Database) -> AuOpenCodeRow needs { std.sys.Fs } fails { bsqlite.Error } {
-    let table = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential'")?
-    if table.is_empty() { return AuOpenCodeRow.Missing }
-    let rows = db.query("SELECT value FROM credential WHERE integration_id = 'opencode' AND active = 1 ORDER BY time_updated DESC LIMIT 1")?
+// A database without the table belongs to a version that has not stored a login yet.
+priv fn au_opencode_row(db: win32.WinSqlite) -> AuOpenCodeRow needs { win32.WinSqliteCall } {
+    let table = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'credential'", [], 9, 64)
+    let .Some(found) = table else { return AuOpenCodeRow.Failed }
+    if found.is_empty() { return AuOpenCodeRow.Missing }
+    let active = db.query("SELECT value FROM credential WHERE integration_id = 'opencode' AND active = 1 ORDER BY time_updated DESC LIMIT 1", [], 1, 65536)
+    let .Some(rows) = active else { return AuOpenCodeRow.Failed }
     if rows.is_empty() { return AuOpenCodeRow.Missing }
-    let .Some(cell) = rows.cell(0, 0) else { return AuOpenCodeRow.Failed }
-    let .Some(text) = cell.as_str() else { return AuOpenCodeRow.Failed }
-    if text.len() > 65536 { return AuOpenCodeRow.Failed }
+    let .Some(text) = rows[0].text_at(0) else { return AuOpenCodeRow.Failed }
     let .Some(v) = sval_parse_str(text) else { return AuOpenCodeRow.Failed }
     AuOpenCodeRow.Found(v)
 }
 
-priv fn au_opencode_read(path: str) -> AuOpenCodeRow needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(path) catch { _ => return AuOpenCodeRow.Failed }
-    defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(1000))
-    au_opencode_row(mut db) catch { _ => AuOpenCodeRow.Failed }
+// OpenCode keeps its sessions in the same database, which grows past a gigabyte and is usually
+// open. `WinSqlite` reads the few pages of this row and leaves the rest on disk.
+priv fn au_opencode_read(path: str) -> AuOpenCodeRow needs { win32.WinSqliteCall } {
+    let .Some(db) = win32.WinSqlite.open(path) else { return AuOpenCodeRow.Failed }
+    defer win32.WinSqlite.close(db)
+    au_opencode_row(db)
 }
 
 priv fn au_opencode_response(resp: Option<Response>, now: i64) -> RawUsageProvider needs { win32.Kernel32Time } {
@@ -1473,7 +1475,7 @@ priv fn au_opencode_response(resp: Option<Response>, now: i64) -> RawUsageProvid
     failed
 }
 
-pub fn opencode_usage(home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+pub fn opencode_usage(home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Env, std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, win32.WinSqliteCall, std.Unsafe } {
     let missing = RawUsageProvider.sign_in("OpenCode Go", "Not signed in — run `opencode auth login`")
     let path = au_opencode_db(std.sys.Env.var("XDG_DATA_HOME"), home) ?? ""
     if path.is_empty() || !au_is_file(path) {
@@ -1781,7 +1783,7 @@ priv fn au_task_antigravity(env_map: std.sys.EnvMap, home: Option<str>, verified
     provide { std.sys.Env.Fixed(move map) } { au_agy_usage(home, verified, now) }
 }
 
-priv fn au_task_opencode(env_map: std.sys.EnvMap, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, std.Unsafe } {
+priv fn au_task_opencode(env_map: std.sys.EnvMap, home: Option<str>, now: i64) -> RawUsageProvider needs { std.sys.Fs, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, win32.WinSqliteCall, std.Unsafe } {
     let map = env_map.clone()
     provide { std.sys.Env.Fixed(move map) } { opencode_usage(home, now) }
 }
@@ -1800,7 +1802,7 @@ priv fn au_task_grok(env_map: std.sys.EnvMap, home: Option<str>, now: i64) -> Ra
 /// network and child processes until the slowest one answers, so call it from a worker.
 pub fn query_ai_usage(mut pace: PaceTracker, today: BarClock) -> Vec<AiProvider> needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, win32.WinHttp, win32.Kernel32,
-    win32.Kernel32Time, win32.Advapi32Cred, std.Unsafe,
+    win32.Kernel32Time, win32.WinSqliteCall, win32.Advapi32Cred, std.Unsafe,
 } {
     let home = au_home()
     let env_map = std.sys.Env.snapshot()
@@ -2176,18 +2178,20 @@ test "ai usage antigravity SSH variables follow the stored login" {
 test "ai usage checks every provider at once and keeps their order" {
     // No variables means no home folder, no PATH, and so no login, network or child process.
     let nothing = std.sys.EnvMap.empty()
-    provide {
-        std.sys.Env.Fixed(move nothing), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
-        std.tasks.PoolTasks, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, win32.Advapi32Cred, std.Unsafe,
-    } {
-        let pace = PaceTracker { agy_verified: "kept" }
-        let rows = query_ai_usage(mut pace, BarClock { hour: 12, day: 18, month: 12, year: 2026 })
-        let names: [str; 6] = ["Claude", "Codex", "Antigravity", "OpenCode Go", "Devin", "Grok Build"]
-        assert rows.len() == names.len()
-        for i in 0..names.len() {
-            assert rows[i].name == names[i] && rows[i].windows.is_empty()
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Env.Fixed(move nothing), std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+            std.tasks.PoolTasks, win32.WinHttp, win32.Kernel32, win32.Kernel32Time, win32.WinSqliteCall, win32.Advapi32Cred,
+        } {
+            let pace = PaceTracker { agy_verified: "kept" }
+            let rows = query_ai_usage(mut pace, BarClock { hour: 12, day: 18, month: 12, year: 2026 })
+            let names: [str; 6] = ["Claude", "Codex", "Antigravity", "OpenCode Go", "Devin", "Grok Build"]
+            assert rows.len() == names.len()
+            for i in 0..names.len() {
+                assert rows[i].name == names[i] && rows[i].windows.is_empty()
+            }
+            assert pace.agy_verified == "kept"
         }
-        assert pace.agy_verified == "kept"
     }
 }
 
@@ -2236,21 +2240,33 @@ test "ai usage opencode login, origin and path" {
 }
 
 test "ai usage opencode reads the active database row" {
-    provide { std.sys.MemFs } {
-        let db = bsqlite.Database.open_memory_rw()?
-        defer bsqlite.Database.close(move db)
-        let before = au_opencode_row(mut db)?
-        assert before is .Missing
-        let _ = db.exec("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL, value TEXT NOT NULL, active INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)")?
-        let empty = au_opencode_row(mut db)?
-        assert empty is .Missing
-        let _ = db.exec(r#"INSERT INTO credential VALUES ('other', 'anthropic', 'a', '{"type":"key","key":"nope"}', 1, 1, 500)"#)?
-        let _ = db.exec(r#"INSERT INTO credential VALUES ('inactive', 'opencode', 'old', '{"type":"key","key":"old"}', 0, 1, 900)"#)?
-        let _ = db.exec(r#"INSERT INTO credential VALUES ('active', 'opencode', 'me', '{"type":"oauth","access":"tok_db","expires":9999999999999,"metadata":{"server":"https://opencode.ai/console","orgID":"org_db"}}', 1, 1, 200)"#)?
-        let stored = SVal.Null
-        let row = au_opencode_row(mut db)?
-        if row is .Found(v) { stored = v.clone() }
-        assert au_opencode_login(stored, 1797700000) == AuOpenCodeCred.Ready(AuOpenCodeLogin { token: "tok_db", org_id: .Some("org_db"), origin: "https://opencode.ai" })
+    provide { std.Unsafe } {
+        provide { std.sys.SystemEnv, std.sys.SystemFs, win32.WinSqliteCall } {
+            let tmp = std.r#test.TempDir.with_prefix("windowsill-opencode")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let path = "$dir\\opencode.db"
+            assert au_opencode_read(path) is .Failed
+            let opened = win32.WinSqlite.open_with(path, win32.SQLITE_OPEN_CREATE)
+            assert opened.is_some()
+            // This connection stays open, like OpenCode itself, so the log and its index exist.
+            let .Some(db) = opened else { return }
+            defer win32.WinSqlite.close(db)
+            assert db.exec("PRAGMA journal_mode = WAL; CREATE TABLE other(n INTEGER)")
+            assert std.sys.Fs.exists("$path-shm")?
+            let before = au_opencode_read(path)
+            assert before is .Missing
+            assert db.exec("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL, value TEXT NOT NULL, active INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)")
+            let empty = au_opencode_read(path)
+            assert empty is .Missing
+            assert db.exec(r#"INSERT INTO credential VALUES ('other', 'anthropic', 'a', '{"type":"key","key":"nope"}', 1, 1, 500)"#)
+            assert db.exec(r#"INSERT INTO credential VALUES ('inactive', 'opencode', 'old', '{"type":"key","key":"old"}', 0, 1, 900)"#)
+            assert db.exec(r#"INSERT INTO credential VALUES ('active', 'opencode', 'me', '{"type":"oauth","access":"tok_db","expires":9999999999999,"metadata":{"server":"https://opencode.ai/console","orgID":"org_db"}}', 1, 1, 200)"#)
+            let stored = SVal.Null
+            let row = au_opencode_read(path)
+            if row is .Found(v) { stored = v.clone() }
+            assert au_opencode_login(stored, 1797700000) == AuOpenCodeCred.Ready(AuOpenCodeLogin { token: "tok_db", org_id: .Some("org_db"), origin: "https://opencode.ai" })
+        }
     }
 }
 

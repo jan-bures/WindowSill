@@ -26,6 +26,86 @@ pub struct Icon {
     pub rgba: Vec<u8> = []
 }
 
+// An sRGB value from 0 to 1 in linear light.
+priv fn icon_linear(c: f64) -> f64 {
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+// The sRGB byte nearest to a linear value. `steps[i]` is where byte `i` becomes byte `i + 1`.
+priv fn icon_srgb_byte(steps: [f64], v: f64) -> u8 {
+    let low = 0u64
+    let high = steps.len()
+    while low < high {
+        let mid = (low + high) / 2u64
+        if v >= steps[mid] { low = mid + 1u64 } else { high = mid }
+    }
+    low.to_u8()
+}
+
+/// Shrink `icon` so that its longest side is `target_side`. An icon that is small enough already
+/// is returned as it is.
+///
+/// Port of `Icon::at` in `src/catalog.rs` and `rune::downsample_rgba`: every new pixel is the
+/// average of the area it covers, with partly covered pixels counted by their share. Colors are
+/// averaged in linear light and weighted by alpha, so thin lines keep their brightness and
+/// transparent borders add no dark or colored fringe.
+pub fn downsample_rgba(icon: Icon, target_side: u32) -> Icon {
+    let longest = std.num.max(icon.w, icon.h).to_u64()
+    let side = target_side.to_u64()
+    if side == 0u64 || icon.w == 0u32 || icon.h == 0u32 || longest <= side { return icon.clone() }
+    let sw = icon.w.to_u64()
+    let sh = icon.h.to_u64()
+    if icon.rgba.len() != sw * sh * 4u64 { return icon.clone() }
+    let dw = std.num.max((sw * side + longest / 2u64) / longest, 1u64)
+    let dh = std.num.max((sh * side + longest / 2u64) / longest, 1u64)
+    let linear: Vec<f64> = Vec.with_capacity(256u64)
+    for i in 0..256u64 { linear.push(srgb_lin(i.to_u8())) }
+    let steps: Vec<f64> = Vec.with_capacity(255u64)
+    for i in 0..255u64 { steps.push(icon_linear((i.to_f64() + 0.5) / 255.0)) }
+    // Scaled by `dw` and `dh`, all edges are whole numbers. A source pixel is `dw` wide, a new
+    // pixel `sw`, and the weights of one new pixel add up to `sw * sh`.
+    let whole = (sw * sh).to_f64()
+    let out: Vec<u8> = Vec.with_capacity(dw * dh * 4u64)
+    for dy in 0..dh {
+        let top = dy * sh
+        let bottom = top + sh
+        let y0 = top / dh
+        let y1 = (bottom + dh - 1u64) / dh
+        for dx in 0..dw {
+            let left = dx * sw
+            let right = left + sw
+            let x0 = left / dw
+            let x1 = (right + dw - 1u64) / dw
+            let red = 0.0
+            let green = 0.0
+            let blue = 0.0
+            let alpha = 0.0
+            for y in y0..y1 {
+                let high = std.num.min((y + 1u64) * dh, bottom) - std.num.max(y * dh, top)
+                for x in x0..x1 {
+                    let wide = std.num.min((x + 1u64) * dw, right) - std.num.max(x * dw, left)
+                    let at = (y * sw + x) * 4u64
+                    let a = (wide * high).to_f64() * icon.rgba[at + 3u64].to_f64()
+                    red += linear[icon.rgba[at].to_u64()] * a
+                    green += linear[icon.rgba[at + 1u64].to_u64()] * a
+                    blue += linear[icon.rgba[at + 2u64].to_u64()] * a
+                    alpha += a
+                }
+            }
+            let opacity = (alpha / whole).round().to_u64().to_u8()
+            if opacity == 0u8 {
+                for _ in 0..4u64 { out.push(0u8) }
+            } else {
+                out.push(icon_srgb_byte(steps.view_of(), red / alpha))
+                out.push(icon_srgb_byte(steps.view_of(), green / alpha))
+                out.push(icon_srgb_byte(steps.view_of(), blue / alpha))
+                out.push(opacity)
+            }
+        }
+    }
+    Icon { w: dw.to_u32(), h: dh.to_u32(), rgba: out }
+}
+
 /// FNV-1a 64-bit stable persistence key for an Entry (`target.to_lowercase() + "\0" + args`).
 @overflow(wrap)
 pub fn Entry.key(e: Entry) -> str {
@@ -321,14 +401,7 @@ pub fn App.set_icon(mut a: App, move bmp: Bitmap) {
     a.art_missing = false
 }
 
-priv fn srgb_lin(v: u8) -> f64 {
-    let x = v.to_f64() / 255.0
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        std.f64.pow((x + 0.055) / 1.055, 2.4)
-    }
-}
+priv fn srgb_lin(v: u8) -> f64 { icon_linear(v.to_f64() / 255.0) }
 
 pub fn luminance(r: u8, g: u8, b: u8) -> f64 {
     srgb_lin(r) * 0.2126 + srgb_lin(g) * 0.7152 + srgb_lin(b) * 0.0722
@@ -638,4 +711,70 @@ test "catalog alias shortcut names and ranking" {
     assert apps[0].alias_folded == ["yt-dlp gui"]
     assert is_teams("MSTeams_8wekyb3d8bbwe!MSTeams")
     assert !is_teams("TeamSpeak.exe")
+}
+
+// `w` by `h` pixels, repeating the RGBA colors of `pattern` along each row.
+priv fn icon_t_rows(w: u32, h: u32, pattern: [u8]) -> Icon {
+    let rgba: Vec<u8> = []
+    for _ in 0..h.to_u64() {
+        for i in 0..w.to_u64() * 4u64 { rgba.push(pattern[i % pattern.len()]) }
+    }
+    Icon { w, h, rgba }
+}
+
+test "icon downsampling keeps the aspect ratio and exact sizes" {
+    let gray: Vec<u8> = [90u8, 120u8, 200u8, 255u8]
+    let cases: [(u32, u32, u32, u32, u32); 6] = [
+        (64, 64, 16, 16, 16), (64, 32, 16, 16, 8), (32, 64, 24, 12, 24),
+        (100, 37, 16, 16, 6), (64, 1, 16, 16, 1), (48, 48, 20, 20, 20),
+    ]
+    for c in cases {
+        let small = downsample_rgba(icon_t_rows(c.0, c.1, gray.view_of()), c.2)
+        assert small.w == c.3 && small.h == c.4
+        assert small.rgba.len() == c.3.to_u64() * c.4.to_u64() * 4u64
+        // One color stays exactly that color, also where pixels are only partly covered.
+        for i in 0..small.rgba.len() { assert small.rgba[i] == gray[i % 4u64] }
+    }
+}
+
+test "icon downsampling leaves small, empty and damaged icons alone" {
+    let dirty: Vec<u8> = [123u8, 45u8, 67u8, 0u8, 17u8, 128u8, 254u8, 128u8]
+    let icon = icon_t_rows(4u32, 2u32, dirty.view_of())
+    for side in [0u32, 4u32, 9u32] {
+        let same = downsample_rgba(icon, side)
+        assert same.w == 4u32 && same.h == 2u32 && same.rgba == icon.rgba
+    }
+    let empty = downsample_rgba(Icon {}, 16u32)
+    assert empty.w == 0u32 && empty.rgba.is_empty()
+    let short = downsample_rgba(Icon { w: 64u32, h: 64u32, rgba: [1u8, 2u8] }, 16u32)
+    assert short.w == 64u32 && short.rgba.len() == 2u64
+}
+
+test "icon downsampling adds no fringe at transparent edges" {
+    // Transparent pixels change the alpha, never the color.
+    for green in [0u8, 255u8] {
+        let edge: Vec<u8> = [255u8, 200u8, 40u8, 255u8, 0u8, green, 0u8, 0u8]
+        let small = downsample_rgba(icon_t_rows(4u32, 4u32, edge.view_of()), 2u32)
+        assert small.rgba.len() == 16u64
+        for i in 0..4u64 {
+            let at = i * 4u64
+            assert small.rgba[at] == 255u8 && small.rgba[at + 1u64] == 200u8 && small.rgba[at + 2u64] == 40u8
+            assert small.rgba[at + 3u64] == 128u8
+        }
+    }
+    // The middle pixel is transparent and belongs to both halves: (2 * 255 + 0) / 3.
+    let gap: Vec<u8> = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8]
+    let halves = downsample_rgba(icon_t_rows(3u32, 1u32, gap.view_of()), 2u32)
+    assert halves.rgba == [255u8, 255u8, 255u8, 170u8, 255u8, 255u8, 255u8, 170u8]
+    let clear: Vec<u8> = [255u8, 128u8, 64u8, 0u8]
+    assert downsample_rgba(icon_t_rows(2u32, 2u32, clear.view_of()), 1u32).rgba == [0u8, 0u8, 0u8, 0u8]
+}
+
+test "icon downsampling averages in linear light like Rune" {
+    let checker: Vec<u8> = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    let half = downsample_rgba(icon_t_rows(4u32, 4u32, checker.view_of()), 2u32)
+    assert half.rgba[0] == 188u8 && half.rgba[3] == 255u8
+    let third: Vec<u8> = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    let dim = downsample_rgba(icon_t_rows(6u32, 6u32, third.view_of()), 2u32)
+    assert dim.rgba[0] >= 155u8 && dim.rgba[0] <= 157u8
 }

@@ -727,6 +727,7 @@ pub fn worker_bar_controls(
 /// A forecast for the weather pill and flyout.
 pub fn worker_weather(f: core.Forecast) -> WeatherData {
     let out = WeatherData {
+        city: f.city.clone(),
         temp: f.temp.clone(),
         temp_val: f.temp_val,
         condition: f.condition.clone(),
@@ -909,6 +910,7 @@ pub fn worker_lane_thread(move job: WkJob) -> u64 needs {
     win32.Kernel32Mem,
     win32.Kernel32Sys,
     win32.Kernel32Time,
+    win32.WinSqliteCall,
     win32.User32Win,
     win32.User32Clip,
     win32.User32Icon,
@@ -1471,7 +1473,7 @@ priv fn wk_live_loop(
     remote: bool,
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Sys,
-    win32.Kernel32Time, win32.User32Win, win32.DwmEx, win32.Shell32, win32.Ole32, win32.Crypt32, win32.WinHttp,
+    win32.Kernel32Time, win32.WinSqliteCall, win32.User32Win, win32.DwmEx, win32.Shell32, win32.Ole32, win32.Crypt32, win32.WinHttp,
     win32.ComCall, win32.MediaTraySys, win32.MediaTrayWinRt, win32.MediaTrayWinRtCall, std.Unsafe
 } {
     wk_background()
@@ -1616,7 +1618,7 @@ priv fn wk_new_source(store: core.Store, tile: WorkerTile, gate: core.RemoteGate
 
 /// Run one source once and set when it is due again.
 priv fn wk_run_source(store: core.Store, mut s: WkSource, mut media: WkMedia) -> Vec<core.TileUpdate> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time,
+    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time, win32.WinSqliteCall,
     win32.User32Win, win32.DwmEx, win32.Crypt32, win32.WinHttp, win32.ComCall, win32.MediaTraySys,
     win32.MediaTrayWinRt, win32.MediaTrayWinRtCall, std.Unsafe
 } {
@@ -1810,7 +1812,7 @@ priv fn wk_run_remote(store: core.Store, mut s: WkSource) -> Vec<core.TileUpdate
 }
 
 priv fn wk_run_todo(mut s: WkSource) -> Vec<core.TileUpdate> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Time
+    std.sys.Fs, std.sys.Env, std.sys.Clock, win32.Kernel32, win32.Kernel32Time, win32.WinSqliteCall
 } {
     let now = core.store_now()
     let now_ns = std.sys.Clock.now()
@@ -1971,7 +1973,7 @@ priv fn wk_usage_loop(
     grants: Option<str>,
 ) needs {
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks, win32.Kernel32,
-    win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Time, win32.User32Win, win32.Shell32, win32.Advapi32,
+    win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Time, win32.WinSqliteCall, win32.User32Win, win32.Shell32, win32.Advapi32,
     win32.Advapi32Cred, win32.BCrypt, win32.Crypt32, win32.Secur32, win32.WinHttp, std.Unsafe
 } {
     wk_background()
@@ -2200,7 +2202,9 @@ pub fn worker_setup(hwnd: u64, apps: [core.App], move priority: Vec<str>, state_
         out.entries.push(a.source.clone())
         if a.icon.is_none() { out.iconless.push(a.key.clone()) }
     }
-    if state_path is .Some(path) {
+    if state_path is .Some(raw) {
+        // `state_path` joins with `/`, but LOCALAPPDATA uses `\`.
+        let path = raw.replace("/", "\\")
         let cut = std.text.rfind(path, "\\") catch { NotFound => 0u64 }
         if cut > 0u64 {
             let dir = path[0..cut].clone()
@@ -2617,6 +2621,7 @@ test "worker setup finds its files next to the preferences" {
     assert s.entries.len() == 2u64 && s.iconless == [apps[1].key.clone()]
     assert s.cache_dir == .Some("C:\\Data\\WindowSill\\cache")
     assert s.grants == .Some("C:\\Data\\WindowSill\\grants.bin")
+    assert worker_setup(9u64, [], [], .Some("C:\\Data\\Local/WindowSill/state.json")).grants == .Some("C:\\Data\\Local\\WindowSill\\grants.bin")
     assert worker_setup(9u64, [], [], .None).cache_dir.is_none()
 }
 

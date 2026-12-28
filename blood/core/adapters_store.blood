@@ -289,9 +289,10 @@ priv fn sval_from_node(n: std.json.DocNode) -> Option<SVal> {
     }
     if n.is_array() {
         let out: Vec<SVal> = []
-        let count = n.len()
-        for i in 0..count {
-            let .Some(node) = n.at(i) else { return .None }
+        // `n.at` and `n.get` search from the start each time, which a synced to-do list with
+        // thousands of keys turns into seconds.
+        let it = n.elems()
+        while it.next(n) is .Some(node) {
             let .Some(v) = sval_from_node(node) else { return .None }
             out.push(v)
         }
@@ -302,8 +303,7 @@ priv fn sval_from_node(n: std.json.DocNode) -> Option<SVal> {
         let it = n.fields()
         while it.next(n) is .Some(fld) {
             let key = fld.key_str()
-            let .Some(node) = n.get(key) else { return .None }
-            let .Some(v) = sval_from_node(node) else { return .None }
+            let .Some(v) = sval_from_node(fld.value) else { return .None }
             out.push((key, v))
         }
         return .Some(.Obj(out))
@@ -1399,5 +1399,36 @@ test "store roundtrip in memory store" {
     provide { std.sys.MemFs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
         assert s.get("missing") is .None
         assert s.read() is .None
+    }
+}
+
+test "json parsing keeps nested values, order and text outside ASCII" {
+    let raw = r#"{"a":[],"b":{},"c":[1,[2.5,null],{"x":-7}],"d":"Žižkov \"q\" \u00e9","big":9007199254740993,"t":true}"#
+    let v = sval_parse_str(raw) ?? SVal.Null
+    assert sval_encode(v) == r#"{"a":[],"b":{},"c":[1,[2.5,null],{"x":-7}],"d":"Žižkov \"q\" é","big":9007199254740993,"t":true}"#
+}
+
+test "store reads, replaces and removes grants on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, win32.Crypt32, win32.Kernel32Mem, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("windowsill-grants")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir\\WindowSill\\grants.bin"
+        let s = Store.new(.Some(path.clone()))
+        // No file means no grants. A damaged one is an error and is never replaced.
+        assert s.read() is .Some(_) && s.get("w") is .None
+        let g = sval_parse_str(r#"{"provider":"Weather","fahrenheit":false,"city":{"name":"Zürich","latitude":47.36667,"longitude":8.55}}"#) ?? SVal.Null
+        assert s.put("w", g).is_some()
+        assert s.put("m", SVal.Obj([("provider", SVal.Str("Mail")), ("expires", SVal.Int(1798421470))])).is_some()
+        let kept = Store.new(.Some(path.clone())).get("w") ?? SVal.Null
+        assert SVal.eq(kept, g)
+        // Only the grant that was read may be replaced.
+        assert s.replace("m", g, SVal.Null).is_none()
+        assert s.replace("w", kept, kept.set("fahrenheit", SVal.Bool(true))).is_some()
+        assert (s.get("w") ?? SVal.Null).bool_field("fahrenheit") == .Some(true)
+        assert s.disconnect("w").is_some() && s.get("w") is .None && s.get("m") is .Some(_)
+        std.sys.Fs.write(path, std.bytes.of_str("damaged"))?
+        assert s.read() is .None && s.put("w", g).is_none()
+        assert std.sys.Fs.read_text(path)? == "damaged"
     }
 }

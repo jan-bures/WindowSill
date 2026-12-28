@@ -13,19 +13,31 @@ priv const HOST_PAD: f32 = 14.0
 priv const HOST_GAP: f32 = 10.0
 priv const HOST_SEARCH_H: f32 = 48.0
 priv const HOST_FOOTER_H: f32 = 52.0
-priv const HOST_HEAD_H: f32 = 30.0
-/// `draw_recent_section`: a 28 point heading, a gap and one row of 46 points.
-priv const HOST_RECENT_H: f32 = 84.0
+priv const HOST_HEAD_H: f32 = 28.0
 /// Icons uploaded per turn, so a cold catalog cannot stall a frame.
 priv const HOST_UPLOADS: u64 = 48u64
+/// `ui` holds 256 images in one window. Start keeps this many app icons; the rest is for the
+/// account picture, the background and the photos.
+priv const HOST_START_IMG_CAP: u64 = 200u64
+/// Pixels of the icons in Start, on the bars and of the provider logos. `ui` has no mipmaps, so
+/// a much larger picture would look jagged.
+priv const HOST_START_PX: u32 = 64u32
+priv const HOST_GROUP_PX: u32 = 40u32
+priv const HOST_LOGO_PX: u32 = 32u32
+/// A bar frees the icons of closed apps once it holds this many more than it shows.
+priv const HOST_GROUP_SPARE: u64 = 24u64
+/// A new flyout ignores a lost focus for this long: Start is closing at the same time.
+priv const HOST_POPUP_GRACE_NS: u64 = 150000000u64
 priv const HOST_MAX_FILES: u64 = 8u64
 priv const HOST_MAX_QUERY: u64 = 256u64
 priv const HOST_NOTICE_NS: u64 = 4000000000u64
 /// Longest side of the picture behind the tiles, and the largest file it is read from.
 priv const HOST_IMAGE_SIDE: u32 = 1920u32
 priv const HOST_IMAGE_BYTES: u64 = 67108864u64
-/// Longest side of a provider logo and of the account picture, and the largest file for either.
-priv const HOST_ICON_SIDE: u32 = 96u32
+/// Longest side a provider logo and the account picture are decoded at, before they are scaled
+/// down to what is shown, and the largest file for either.
+priv const HOST_LOGO_SIDE: u32 = 512u32
+priv const HOST_AVATAR_SIDE: u32 = 128u32
 priv const HOST_ICON_BYTES: u64 = 16777216u64
 // Windows' own flyouts (`src/taskbar/native_flyout.rs`): what `NativeWatch.kind` holds, how often
 // an open one is looked at, when a click or a second attempt to close it counts, how long one may
@@ -79,6 +91,13 @@ pub enum Msg {
     ActivateSelection
     Escape
     ToggleEditing
+    // Start's home page
+    ToggleCollapsed
+    ToggleRecentAll
+    /// How far the top of the app list is above the visible part of the page.
+    HomeSeen(f32)
+    /// From the app list on the home page, with the scroll view it is in.
+    HomeApps(ui.Id, AppsFlyoutMsg)
     // Windows
     /// Width, height and whether Start has the focus.
     StartInfo(f32, f32, bool)
@@ -140,6 +159,9 @@ priv fn host_zero_pair() -> (u64, u64) { (0u64, 0u64) }
 pub struct AppState {
     pub apps: Vec<core.App> = []
     pub app_images: Map<str, ui.ImageId> = Map.new()
+    /// Icons extracted from Windows for pinned or running taskbar groups without a catalog app.
+    pub pin_icons: Map<str, core.Icon> = Map.new()
+    pub pin_tried: Set<str> = Set.new()
     pub settings: Vec<core.SettingEntry> = []
     pub commands: Vec<core.CommandEntry> = []
     pub board: core.BoardState = core.BoardState {}
@@ -180,6 +202,16 @@ pub struct AppState {
     pub files: Vec<WorkerFile> = []
     pub notice: str = ""
     pub notice_until: u64 = 0u64
+    /// "Show less" cut the board to its first rows.
+    pub collapsed: bool = false
+    pub recent_all: bool = false
+    /// The name of the tile under the pointer.
+    pub hover_tip: str = ""
+    /// The last `HomeSeen`. Icons near that part of the app list are uploaded first.
+    pub home_seen: f32 = 0.0
+    /// The pictures of the Photos tiles by instance ID, and a hash of each one's pixels.
+    pub tile_photos: Map<str, ui.ImageId> = Map.new()
+    pub tile_photo_keys: Map<str, u64> = Map.new()
 
     // Taskbar
     pub taskbar_right: TaskbarRightState = TaskbarRightState {}
@@ -208,6 +240,8 @@ pub struct AppState {
     pub usage_pick: (u64, u64) = host_zero_pair()
     pub controls: core.BarControls = core.BarControls {}
     pub popup_focused: bool = false
+    /// When the open flyout got the focus for the first time; 0 until then.
+    pub popup_opened_ns: u64 = 0u64
     /// The Windows flyout on show, and the one the bar asked for that `main` still has to open.
     pub native: NativeWatch = NativeWatch {}
     pub native_want: i32 = 0i32
@@ -242,6 +276,10 @@ pub struct AppState {
     pub media_dirty: bool = false
     pub place_dirty: bool = false
     pub raise_start: bool = false
+    pub raise_popup: bool = false
+    /// The icons Start needs may have changed.
+    pub start_dirty: bool = true
+    pub photos_dirty: bool = false
     pub ticked: bool = false
     pub shell_wanted: bool = false
     pub task: Option<HostTask> = .None
@@ -264,35 +302,39 @@ pub struct AppState {
 @derive(Copy)
 priv struct HostLayout {
     main_w: f32 = 0.0
-    tiles_h: f32 = 0.0
-    apps_w: f32 = 0.0
-    apps_h: f32 = 0.0
+    /// The visible part of the home page: its top in the window and its height.
+    view_y: f32 = 0.0
+    view_h: f32 = 0.0
     footer_y: f32 = 0.0
-    recent: bool = false
 }
 
 priv fn host_layout(s: AppState) -> HostLayout {
-    let main_w = std.f32.max(s.start_w - 2.0 * HOST_PAD, 200.0)
-    let recent = !s.board.recent.is_empty()
-    let recent_h: f32 = if recent { HOST_RECENT_H + HOST_GAP } else { 0.0 }
-    let chrome = 2.0 * HOST_PAD + HOST_SEARCH_H + HOST_FOOTER_H + 2.0 * HOST_HEAD_H + 5.0 * HOST_GAP
-    let body = std.f32.max(s.start_h - chrome - recent_h, 200.0)
-    let tiles_h: f32 = if s.board.groups.is_empty() { 120.0 } else { std.f32.floor(body * 0.56) }
+    let view_y = HOST_PAD + HOST_SEARCH_H + HOST_GAP
+    let footer_y = s.start_h - HOST_PAD - HOST_FOOTER_H
     HostLayout {
-        main_w: main_w,
-        tiles_h: tiles_h,
-        apps_w: main_w - SCROLLBAR_STEP,
-        apps_h: std.f32.max(body - tiles_h, 80.0),
-        footer_y: s.start_h - HOST_PAD - HOST_FOOTER_H,
-        recent: recent,
+        main_w: std.f32.max(s.start_w - 2.0 * HOST_PAD, 200.0),
+        view_y: view_y,
+        view_h: std.f32.max(footer_y - HOST_GAP - view_y, 200.0),
+        footer_y: footer_y,
     }
+}
+
+/// "Show less" is off while editing, so that every tile can be reached.
+priv fn host_collapsed(s: AppState) -> bool { s.collapsed && !s.editor.editing }
+
+/// The top of the app list on the home page, in the order `host_draw_home` stacks the parts.
+priv fn host_home_apps_y(s: AppState) -> f32 {
+    let y = 2.0 * (HOST_HEAD_H + HOST_GAP) + board_height(s.board, s.editor, host_collapsed(s)) + HOST_GAP
+    let recent = recent_section_height(s)
+    if recent > 0.0 { y += recent + HOST_GAP }
+    y
 }
 
 /// Refit the All apps list after the catalog, the view or the window changed.
 priv fn host_sync_panel(mut s: AppState) {
     let lay = host_layout(s)
     let view = s.board.app_view
-    s.apps_flyout.panel.sync(s.apps.view_of(), view, lay.apps_w, lay.apps_h)
+    s.apps_flyout.panel.sync(s.apps.view_of(), view, lay.main_w, lay.view_h)
 }
 
 priv fn host_flyout_context(s: AppState) -> FlyoutContext {
@@ -584,9 +626,9 @@ priv fn host_draw_start(s: AppState, mut v: ui.View<Msg>) {
             if host_phone_menu(s) {
                 let own = s.apps_flyout.clone()
                 own.dismiss()
-                draw_apps_overlays(mut v, pal, own, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h)
+                draw_apps_overlays(mut v, pal, own, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h, s.hover_tip)
             } else {
-                draw_apps_overlays(mut v, pal, s.apps_flyout, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h)
+                draw_apps_overlays(mut v, pal, s.apps_flyout, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h, s.hover_tip)
             }
         })
     }
@@ -619,49 +661,136 @@ priv fn host_edit_hint(s: AppState) -> str {
     if n == 0u64 { "Edit mode · Click or drag to select" } else { "$n selected" }
 }
 
-priv fn host_draw_home(s: AppState, pal: Palette, lay: HostLayout, mut v: ui.View<Msg>) {
+/// A secondary press on the node just closed starts edit mode.
+priv fn host_edit_on_press(mut v: ui.View<Msg>, editing: bool) {
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Right && !editing { .Send(Msg.ToggleEditing) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+/// "Pinned" with the edit hint and "Done", or with "Show less" when the board is tall.
+priv fn host_draw_pinned_head(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
     let heading_st = v.style(ui.Style { color: .Some(pal.fg), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
     let hint_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-    let button_st = v.style(ui.Style {
-        bg: .Some(pal.surface_alt),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        radius: 6.0,
-        pad: ui.Insets.xy(10.0, 4.0),
-        color: .Some(pal.fg),
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-    })
     v.row("pinned-head", ui.Box { w: .Fill, h: .Fixed(HOST_HEAD_H), gap: 10.0, align: .Center }) { mut v =>
         v.text("pinned-title", "Pinned", heading_st)
-        v.text("pinned-hint", host_edit_hint(s), hint_st)
+        v.describe_heading()
+        if s.editor.editing { v.text("pinned-hint", host_edit_hint(s), hint_st) }
         v.spacer("pinned-gap", .Fill, .Fixed(1.0))
-        v.button_styled("edit-toggle", if s.editor.editing { "Done" } else { "Edit" }, button_st, Msg.ToggleEditing)
-    }
-    let area_st = v.style(ui.Style { radius: 8.0, clip_children: true })
-    v.stack("tiles-area", ui.Box { w: .Fill, h: .Fixed(lay.tiles_h), style: area_st }) { mut v =>
-        if s.editor.tile_style == core.TileStyle.BackgroundImage && !s.tile_image.is_none() {
-            // Fill the whole area and keep the picture's proportions. The rest is clipped.
-            let k = std.f32.max(lay.main_w / s.tile_image_w, lay.tiles_h / s.tile_image_h)
-            v.image("tiles-image", ui.Size { w: s.tile_image_w * k, h: s.tile_image_h * k }, s.tile_image)
+        if s.editor.editing {
+            let done_st = v.style(ui.Style {
+                bg: .Some(pal.accent),
+                hover_bg: .Some(pal.accent.with_alpha(0.88)),
+                radius: 5.0,
+                pad: ui.Insets.zero(),
+                color: .Some(pal.accent_fg),
+                font: ui.Font.aligned(14.0, ui.FACE_REGULAR, ui.TextAlign.Center),
+            })
+            v.button_box("edit-done", "Done", .Fixed(78.0), .Fixed(HOST_HEAD_H), done_st, Msg.ToggleEditing)
+        } else if board_has_overflow(s.board) {
+            let toggle_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()),
+                hover_bg: .Some(pal.card_hover),
+                pressed_bg: .Some(pal.card_pressed),
+                radius: 5.0,
+            })
+            let label_st = v.style(ui.Style { color: .Some(pal.fg), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+            let arrow_st = v.style(ui.Style { color: .Some(pal.fg), font: icon_font(11.0) })
+            let label = if s.collapsed { "Show more" } else { "Show less" }
+            v.row("expand", ui.Box { w: .Hug, h: .Fixed(HOST_HEAD_H), gap: 9.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: toggle_st }) { mut v =>
+                v.text("expand-label", label, label_st)
+                v.text("expand-arrow", if s.collapsed { "\u{E70D}" } else { "\u{E70E}" }, arrow_st)
+            }
+            v.on_click(Msg.ToggleCollapsed)
+            v.describe_click_label(label)
         }
-        v.scroll("tiles-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.scope("tiles", { move m => Msg.Tiles(move m) }, { mut v =>
-                let clock = TileClock { bar: s.clock, epoch: s.epoch_sec }
-                draw_tile_board_live(mut v, pal, s.board, s.apps.view_of(), s.app_images, s.editor, s.attention, s.live_tiles, clock, s.now_ns)
+    }
+    host_edit_on_press(mut v, s.editor.editing)
+}
+
+/// The home page: the pinned tiles, the recent apps and every app, in one scroll view.
+priv fn host_draw_home(s: AppState, pal: Palette, lay: HostLayout, mut v: ui.View<Msg>) {
+    let heading_st = v.style(ui.Style { color: .Some(pal.fg), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let area_st = v.style(ui.Style { radius: 8.0, clip_children: true })
+    let collapsed = host_collapsed(s)
+    let tiles_h = board_height(s.board, s.editor, collapsed)
+    let home = ui.Id.none()
+    v.stack("home-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("home", ui.Box { w: .Fill, h: .Fill, gap: HOST_GAP }) { mut v =>
+            let here = v.scope_id()
+            home = here
+            host_draw_pinned_head(s, pal, mut v)
+            v.stack("tiles-area", ui.Box { w: .Fill, h: .Fixed(tiles_h), style: area_st }) { mut v =>
+                if s.editor.tile_style == core.TileStyle.BackgroundImage && !s.tile_image.is_none() {
+                    // Fill the whole area and keep the picture's proportions. The rest is clipped.
+                    let k = std.f32.max(lay.main_w / s.tile_image_w, tiles_h / s.tile_image_h)
+                    v.image("tiles-image", ui.Size { w: s.tile_image_w * k, h: s.tile_image_h * k }, s.tile_image)
+                }
+                v.scope("tiles", { move m => Msg.Tiles(move m) }, { mut v =>
+                    let clock = TileClock { bar: s.clock, epoch: s.epoch_sec }
+                    draw_tile_board_live(
+                        mut v,
+                        pal,
+                        s.board,
+                        s.apps.view_of(),
+                        s.app_images,
+                        s.editor,
+                        s.attention,
+                        s.live_tiles,
+                        clock,
+                        s.now_ns,
+                        s.tile_photos,
+                        collapsed,
+                        s.hover_tip,
+                    )
+                })
+            }
+            host_edit_on_press(mut v, s.editor.editing)
+            if !s.board.recent.is_empty() { draw_recent_section(s, pal, mut v) }
+            v.row("apps-head", ui.Box { w: .Fill, h: .Fixed(HOST_HEAD_H), gap: 6.0, align: .Center }) { mut v =>
+                v.text("apps-title", "All apps", heading_st)
+                v.describe_heading()
+                v.spacer("apps-head-gap", .Fill, .Fixed(1.0))
+                draw_apps_view_buttons(
+                    mut v,
+                    pal,
+                    s.board.app_view,
+                    Msg.SetAppView(core.AppView.Category),
+                    Msg.SetAppView(core.AppView.Grid),
+                    Msg.SetAppView(core.AppView.List),
+                )
+            }
+            // `draw_apps_panel` scrolls by itself and takes the wheel. Here the page scrolls, so
+            // the rows are laid out at their full height.
+            v.col("apps-body", ui.Box { w: .Fixed(lay.main_w), h: .Hug }) { mut v =>
+                v.scope("apps", { move m => Msg.HomeApps(here, move m) }, { mut v =>
+                    for r in 0..s.apps_flyout.panel.rows.len() {
+                        v.col_ix(r, ui.Box { w: .Fill, h: .Fixed(s.apps_flyout.panel.rows[r].h) }) { mut v =>
+                            draw_apps_row(mut v, pal, s.apps_flyout.panel, r, s.apps.view_of(), s.app_images)
+                        }
+                    }
+                })
+            }
+            // The place of the list tells how far the page is scrolled.
+            let seen = s.home_seen
+            let top = lay.view_y
+            let step = lay.view_h * 0.25
+            v.on_input({ move e =>
+                match e.kind {
+                    .Move => if std.f32.abs(top - e.rect.y - seen) > step { .Send(Msg.HomeSeen(top - e.rect.y)) } else { .Pass }
+                    _ => .Pass
+                }
+            })
+        }
+        if s.apps_flyout.panel.jump is .Some(jump) {
+            v.scope("apps-index", { move m => Msg.HomeApps(home, move m) }, { mut v =>
+                draw_letter_index(mut v, pal, jump, lay.main_w, lay.view_h)
             })
         }
     }
-    if lay.recent { draw_recent_section(s, pal, mut v) }
-    v.row("apps-head", ui.Box { w: .Fill, h: .Fixed(HOST_HEAD_H), gap: 6.0, align: .Center }) { mut v =>
-        v.text("apps-title", "All apps", heading_st)
-        v.spacer("apps-head-gap", .Fill, .Fixed(1.0))
-        v.button_styled("view-category", "Category", button_st, Msg.SetAppView(core.AppView.Category))
-        v.button_styled("view-grid", "Grid", button_st, Msg.SetAppView(core.AppView.Grid))
-        v.button_styled("view-list", "List", button_st, Msg.SetAppView(core.AppView.List))
-    }
-    v.scope("apps", { move m => Msg.Apps(move m) }, { mut v =>
-        draw_apps_panel(mut v, pal, s.apps_flyout, s.apps.view_of(), s.app_images)
-    })
 }
 
 priv fn host_draw_results(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
@@ -702,6 +831,7 @@ priv fn host_draw_results(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
 priv fn host_bar_state(s: AppState, m: core.BarMonitor) -> (TaskbarRightState, TaskbarWidgetProps) {
     let st = s.taskbar_right.clone()
     let widgets = s.widgets.clone()
+    st.start_open = s.start_visible
     if st.monitor.id != m.id {
         st.popup = .None
         st.task_drag = .None
@@ -766,7 +896,8 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
                 visible: s.start_visible,
             },
             theme,
-            capacity: 4096u64,
+            // The home page lays out every app, not only the visible ones.
+            capacity: 8192u64,
         },
     )
     sh.on_change({ info => Msg.StartInfo(info.w, info.h, info.focused) })
@@ -899,12 +1030,19 @@ priv fn host_send_launch(mut s: AppState, move target: WorkerTarget) {
     s.pending_cmds.push(WorkerCmd.Launch(move target))
 }
 
+/// Show or hide Start. The bar marks its button while Start is open.
+priv fn host_show_start(mut s: AppState, on: bool) {
+    s.start_visible = on
+    s.taskbar_right.start_open = on
+}
+
 /// Start closes after a launch, unless it is the only window.
 priv fn host_hide_start(mut s: AppState) {
     s.apps_flyout.dismiss()
     s.menu = .None
+    s.hover_tip = ""
     if !s.taskbar_enabled { return }
-    s.start_visible = false
+    host_show_start(mut s, false)
     if !s.query.is_empty() { host_set_query(mut s, "") }
 }
 
@@ -1083,6 +1221,8 @@ priv fn host_phone(s: AppState) -> Option<core.PhoneCard> {
 priv fn host_refresh_notices(mut s: AppState) {
     s.taskbar_right.notices = s.taskbar_right.right.merged(host_phone(s))
     s.taskbar_right.phone_battery = if s.phone_ready { s.phone_card.battery() } else { .None }
+    s.taskbar_right.phone_unread = if s.phone_ready { s.phone_card.notification_count() } else { 0u32 }
+    s.taskbar_right.phone_name = if s.phone_ready { s.phone_card.device_title.clone() } else { "" }
 }
 
 /// The song on show: its slot in `live_tiles` and the track.
@@ -1179,6 +1319,7 @@ priv fn host_refresh_widgets(mut s: AppState) {
         media: MediaProps { data: host_media_data(s), open: host_popup_is(s, core.TaskbarSurface.NowPlaying) },
     }
     host_usage_icons(mut s.widgets, s.ai_images)
+    if taskbar_measure_widgets(mut s.taskbar_right, s.widgets) { s.place_dirty = true }
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,6 +1349,10 @@ priv fn host_bar_tile(s: AppState, provider: str) -> Option<core.AppTile> {
     }
     .None
 }
+
+/// The bar's weather source when no Weather tile is pinned. Only an ID that starts with "auto-"
+/// gets the default options; any other needs a stored grant.
+priv fn host_auto_weather() -> core.AdapterBinding { core.AdapterBinding.Weather("auto-taskbar") }
 
 priv fn host_request_bar(mut requests: Map<core.AdapterBinding, core.TileDemand>, s: AppState, provider: str) {
     let .Some(a) = host_bar_tile(s, provider) else { return }
@@ -1246,7 +1391,7 @@ priv fn host_live_requests(s: AppState) -> Map<core.AdapterBinding, core.TileDem
         if host_bar_tile(s, "Weather").is_some() {
             host_request_bar(mut requests, s, "Weather")
         } else {
-            core.tile_request(mut requests, core.AdapterBinding.Weather("taskbar"), core.TileDetail.Compact, true, .None)
+            core.tile_request(mut requests, host_auto_weather(), core.TileDetail.Compact, true, .None)
         }
     }
     if s.taskbar_right.prefs.layout.contains(core.TaskbarModule.NowPlaying) {
@@ -1441,6 +1586,7 @@ priv fn host_editor(mut s: AppState, cmd: EditorCmd) {
         s.dirty_prefs = true
         host_sync_panel(mut s)
     }
+    if s.editor.editing { s.collapsed = false }
     host_take_editor_notice(mut s)
 }
 
@@ -1504,6 +1650,13 @@ priv fn host_hover_tile(mut s: AppState, id: str) {
     s.editor.drag = .Some(d)
 }
 
+/// A button on a live tile. The worker drops what its source cannot do.
+priv fn host_tile_action(mut s: AppState, id: str, action: core.TileAction) {
+    let .Some(tile) = app_tile_of(s.board, id) else { return }
+    if tile.adapter == core.AdapterBinding.None { return }
+    s.pending_cmds.push(WorkerCmd.TileAction { binding: tile.adapter.clone(), action: action, checked_ns: s.now_ns })
+}
+
 priv fn host_tiles(mut s: AppState, move msg: TilesMsg) {
     match move msg {
         .Activate(id) => {
@@ -1554,6 +1707,8 @@ priv fn host_tiles(mut s: AppState, move msg: TilesMsg) {
         .HoverTile(id) => host_hover_tile(mut s, id)
         .DragEnd => host_drop_tile(mut s)
         .DragCancel => s.editor.drag = .None
+        .MediaAction(id, action) => host_tile_action(mut s, id, action)
+        .HoverTip(tip) => s.hover_tip = tip
     }
 }
 
@@ -1692,7 +1847,7 @@ priv fn host_toggle_start(mut s: AppState) {
         return
     }
     s.start_monitor = s.taskbar_right.monitor.id
-    s.start_visible = true
+    host_show_start(mut s, true)
     s.raise_start = true
     // A change of the Windows theme takes the acrylic away. Each opening puts it back.
     s.chrome_applied = false
@@ -1719,11 +1874,11 @@ priv fn host_pick_usage(mut s: AppState, provider: u64, window: u64) {
 priv fn host_widget(mut s: AppState, msg: WidgetMsg) {
     match msg {
         .WeatherRefresh => {
-            if host_bar_tile(s, "Weather") is .Some(a) {
-                // The next tick starts the source again, and a new source reads at once.
-                s.live_tiles.invalidate(a.adapter, s.now_ns, mut s.attention)
-                s.pending_cmds.push(WorkerCmd.StopTile(a.adapter.clone()))
-            }
+            let source = host_auto_weather()
+            if host_bar_tile(s, "Weather") is .Some(a) { source = a.adapter.clone() }
+            // The next tick starts the source again, and a new source reads at once.
+            s.live_tiles.invalidate(source, s.now_ns, mut s.attention)
+            s.pending_cmds.push(WorkerCmd.StopTile(source.clone()))
         }
         .WeatherOpenApp => {
             let app: Option<u64> = .None
@@ -1827,6 +1982,7 @@ priv fn host_right_effect(mut s: AppState, move effect: TaskbarRightEffect, mut 
         .OpenNative(which) => {
             // Explorer opens its own flyouts for these shortcuts: Win+A, B, Space and N.
             // `main` opens the two that it then has to watch.
+            if s.start_visible { host_hide_start(mut s) }
             match which {
                 .QuickSettings => s.native_want = HOST_NATIVE_QUICK
                 .Notifications => s.native_want = HOST_NATIVE_NOTICES
@@ -1855,9 +2011,17 @@ priv fn host_right_effect(mut s: AppState, move effect: TaskbarRightEffect, mut 
 priv fn host_right(mut s: AppState, move msg: TaskbarRightMsg, mut cmds: ui.Cmds<Msg>) needs {
     std.sys.Process, win32.User32Win, win32.ShellReplaceApi
 } {
+    let was_open = s.taskbar_right.popup.is_some()
     let strip_w = host_bar_rect(s, s.taskbar_right.monitor).w
     let effects = taskbar_right_update(mut s.taskbar_right, s.widgets, move msg, strip_w, s.now_ns)
     for effect in move effects { host_right_effect(mut s, move effect, mut cmds) }
+    if !was_open && s.taskbar_right.popup.is_some() {
+        // The flyout takes over from Start. `main` gives it the focus once its window is there.
+        s.popup_focused = false
+        s.popup_opened_ns = 0u64
+        s.raise_popup = true
+        if s.start_visible { host_hide_start(mut s) }
+    }
     host_refresh_widgets(mut s)
 }
 
@@ -1885,6 +2049,13 @@ priv fn host_escape(mut s: AppState) -> bool {
         return true
     }
     false
+}
+
+/// The open flyout did not really lose the focus: it is too new, or it has it back already.
+priv fn host_popup_keeps(s: AppState) -> bool needs { win32.User32Win } {
+    if s.popup_opened_ns == 0u64 { return true }
+    if std.u64.saturating_sub(s.now_ns, s.popup_opened_ns) < HOST_POPUP_GRACE_NS { return true }
+    s.popup_hwnd != 0u64 && win32.User32Win.get_foreground_window() == s.popup_hwnd
 }
 
 /// Start closes when another app or a flyout of the bar takes the focus. The bar and the phone card
@@ -1924,6 +2095,7 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
     win32.Kernel32,
     win32.Kernel32Sys,
     win32.Kernel32Time,
+    win32.WinSqliteCall,
     win32.User32Win,
     win32.User32Clip,
     win32.DwmEx,
@@ -1932,11 +2104,15 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
     win32.ShellReplaceApi,
 } {
     s.now_ns = std.sys.Clock.now()
+    // Pins, recent apps, the query and the page all decide which icons Start needs.
+    if !(msg is .Noop) && !(msg is .NativeTick) { s.start_dirty = true }
     match move msg {
         // `main` does the work of a native tick after this turn.
         .Noop | .NativeTick => {}
         .PollTick => {
             s.ticked = true
+            // A photo that expired has to go.
+            if s.tile_photos.len() != 0u64 { s.photos_dirty = true }
             s.battery = win32.read_battery()
             host_refresh_clock(mut s)
             // The system worker reports window changes. Until it has answered, read them here.
@@ -2012,6 +2188,27 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .ToggleEditing => {
             let on = !s.editor.editing
             s.editor.set_editing(on)
+            if on { s.collapsed = false }
+        }
+        .ToggleCollapsed => {
+            if !s.collapsed {
+                s.editor.close_folder(s.board)
+                s.editor.cancel_rename()
+                s.editor.active = .None
+            }
+            s.collapsed = !s.collapsed
+            s.editor.collapsed = s.collapsed
+        }
+        .ToggleRecentAll => s.recent_all = !s.recent_all
+        .HomeSeen(at) => s.home_seen = at
+        .HomeApps(home, m) => {
+            let top: Option<f32> = .None
+            if m is .PickLetter(letter) { top = s.apps_flyout.panel.letter_top(letter) }
+            if top is .Some(y) {
+                s.home_seen = y
+                cmds.animate(home, ui.Prop.Scroll, host_home_apps_y(s) + y, motion.INSTANT)
+            }
+            host_apps(mut s, move m)
         }
         .StartInfo(w, h, focused) => {
             host_start_resized(mut s, w, h)
@@ -2020,10 +2217,12 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
         .StartClosed => host_hide_start(mut s)
         .PopupFocus(on) => {
             // A panel may report itself before it gets the focus, so only a loss closes it.
-            if !on && s.popup_focused {
-                host_right(mut s, TaskbarRightMsg.Dismiss, mut cmds)
-            } else {
+            if on || !s.popup_focused {
                 s.popup_focused = on
+            } else if host_popup_keeps(s) {
+                s.raise_popup = true
+            } else {
+                host_right(mut s, TaskbarRightMsg.Dismiss, mut cmds)
             }
         }
         .PopupClosed => host_right(mut s, TaskbarRightMsg.Dismiss, mut cmds)
@@ -2232,6 +2431,7 @@ priv fn host_apply(mut s: AppState, move event: WorkerEvent) needs {
         }
         .SourceReady { binding, ok, note } => host_source_ready(mut s, binding, ok, note)
         .Tile { binding, generation, update } => {
+            if binding is .Photos(_) { s.photos_dirty = true }
             let note = s.live_tiles.apply(binding, generation, move update, s.now_ns, mut s.attention)
             if note is .Some(text) { host_notify(mut s, text) }
             s.media_dirty = true
@@ -2264,6 +2464,18 @@ priv fn host_upload(mut runner: ui.app.Runner<WinId, Msg>, id: WinId, icon: core
     if open && !img.is_none() { .Some(img) } else { .None }
 }
 
+/// `icon` at most `side` pixels wide and high.
+priv fn host_fit_icon(icon: core.Icon, side: u32) -> core.Icon {
+    if std.num.max(icon.w, icon.h) <= side { icon.clone() } else { core.downsample_rgba(icon, side) }
+}
+
+/// Upload `icon`, first scaled down to `target_px` when it is larger.
+priv fn host_upload_sized(mut runner: ui.app.Runner<WinId, Msg>, id: WinId, icon: core.Icon, target_px: u32) -> Option<ui.ImageId> needs { ui.WindowHost } {
+    if std.num.max(icon.w, icon.h) <= target_px { return host_upload(mut runner, id, icon) }
+    let small = core.downsample_rgba(icon, target_px)
+    host_upload(mut runner, id, small)
+}
+
 priv fn host_free_image(mut runner: ui.app.Runner<WinId, Msg>, id: WinId, img: ui.ImageId) needs { ui.WindowHost } {
     if img.is_none() { return }
     let _ = runner.with_window(id) { mut win =>
@@ -2278,44 +2490,248 @@ priv fn host_swap_image(
     mut images: Map<str, ui.ImageId>,
     key: str,
     icon: core.Icon,
+    target_px: u32,
 ) needs { ui.WindowHost } {
-    let .Some(img) = host_upload(mut runner, id, icon) else { return }
+    let .Some(img) = host_upload_sized(mut runner, id, icon, target_px) else { return }
     let old = images.lookup(key) ?? ui.ImageId.none()
     images.insert(key.clone(), img)
     host_free_image(mut runner, id, old)
 }
 
-/// Upload the next batch of app icons. True when more are waiting.
+/// Replace the icons that changed, in the windows that hold them. `host_sync_start_images` and
+/// `host_sync_images` add the missing ones. True when more are waiting.
 priv fn host_flush_icons(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) -> bool needs { ui.WindowHost } {
     if s.pending_icons.is_empty() { return false }
     let empty: Vec<(str, core.Bitmap)> = []
     let batch = std.mem.replace(mut s.pending_icons, move empty)
-    let at: u64 = 0u64
+    let sent: u64 = 0u64
     for item in batch {
-        at += 1u64
-        if at > HOST_UPLOADS {
+        if sent >= HOST_UPLOADS {
             s.pending_icons.push((item.0.clone(), item.1.clone()))
             continue
         }
         let icon = core.Icon { w: item.1.w, h: item.1.h, rgba: item.1.rgba.clone() }
-        host_swap_image(mut runner, WinId.Start, mut s.app_images, item.0, icon)
+        if s.app_images.contains(item.0) {
+            host_swap_image(mut runner, WinId.Start, mut s.app_images, item.0, icon, HOST_START_PX)
+            sent += 1u64
+        }
         if !s.taskbar_enabled { continue }
-        host_swap_image(mut runner, WinId.Taskbar, mut s.taskbar_right.group_icons, item.0, icon)
-        // The flyout and the other bars only hold the icons they show. `host_sync_images` adds
-        // the missing ones; this replaces those that changed.
+        if s.taskbar_right.group_icons.contains(item.0) {
+            host_swap_image(mut runner, WinId.Taskbar, mut s.taskbar_right.group_icons, item.0, icon, HOST_GROUP_PX)
+            sent += 1u64
+        }
         if s.popup_images.contains(item.0) {
-            host_swap_image(mut runner, WinId.TaskbarPopup, mut s.popup_images, item.0, icon)
+            host_swap_image(mut runner, WinId.TaskbarPopup, mut s.popup_images, item.0, icon, HOST_GROUP_PX)
+            sent += 1u64
         }
         let bars = s.bar_images.keys()
         for id in bars {
             let own = s.bar_images.lookup(id) ?? BarImages {}
             if !own.groups.contains(item.0) { continue }
-            host_swap_image(mut runner, WinId.SecondaryTaskbar(id), mut own.groups, item.0, icon)
+            host_swap_image(mut runner, WinId.SecondaryTaskbar(id), mut own.groups, item.0, icon, HOST_GROUP_PX)
             s.bar_images.insert(id, own)
+            sent += 1u64
         }
     }
-    runner.invalidate_all()
+    if sent != 0u64 { runner.invalidate_all() }
     !s.pending_icons.is_empty()
+}
+
+/// Add app `i` to the icons Start needs, unless the budget is used up or it has none.
+priv fn host_want(apps: [core.App], i: u64, mut seen: Set<u64>, mut out: Vec<u64>) {
+    if i >= apps.len() || out.len() >= HOST_START_IMG_CAP { return }
+    if seen.contains(i) || apps[i].icon.is_none() { return }
+    let _ = seen.insert(i)
+    out.push(i)
+}
+
+/// The apps of the app list from half a page above the visible part on.
+priv fn host_apps_near(s: AppState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from = s.home_seen - s.apps_flyout.panel.h * 0.5
+    let y: f32 = 0.0
+    for r in 0..s.apps_flyout.panel.rows.len() {
+        y += s.apps_flyout.panel.rows[r].h
+        if y < from { continue }
+        let cards = s.apps_flyout.panel.rows[r].kind == AppsRowKind.Cards
+        for i in s.apps_flyout.panel.rows[r].ids {
+            if !cards {
+                out.push(i)
+            } else if i < s.apps_flyout.panel.groups.len() {
+                // A category card shows its first apps.
+                let (direct, preview) = apps_category_slots(s.apps_flyout.panel.groups[i].ids.view_of())
+                for k in direct { out.push(k) }
+                for k in preview { out.push(k) }
+            }
+        }
+    }
+    out
+}
+
+/// The apps whose icons Start needs, the most important first and at most `HOST_START_IMG_CAP`:
+/// pinned, recent, found, in the open category, near the visible part of the app list, others.
+priv fn host_start_wanted(s: AppState) -> Vec<u64> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..s.apps.len() { at.insert(s.apps[i].key.clone(), i) }
+    let none = s.apps.len()
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for g in s.board.groups {
+        for item in g.items {
+            match item {
+                .App(a) => host_want(s.apps.view_of(), at.lookup(a.key) ?? none, mut seen, mut out)
+                .Folder(f) => for a in f.children { host_want(s.apps.view_of(), at.lookup(a.key) ?? none, mut seen, mut out) }
+            }
+        }
+    }
+    for r in s.board.recent { host_want(s.apps.view_of(), at.lookup(r.key) ?? none, mut seen, mut out) }
+    if !s.query.trim().is_empty() {
+        for i in s.outcome.matches { host_want(s.apps.view_of(), i, mut seen, mut out) }
+    }
+    if s.apps_flyout.panel.category is .Some(name) {
+        let ids = s.apps_flyout.panel.category_ids(name)
+        for i in ids { host_want(s.apps.view_of(), i, mut seen, mut out) }
+    }
+    let near = host_apps_near(s)
+    for i in near { host_want(s.apps.view_of(), i, mut seen, mut out) }
+    for i in 0..s.apps.len() { host_want(s.apps.view_of(), i, mut seen, mut out) }
+    out
+}
+
+/// Upload the icons Start needs and lacks. Once the budget is used up, each one takes the place
+/// of an icon that is not needed. True when more are waiting.
+priv fn host_sync_start_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) -> bool needs { ui.WindowHost } {
+    if !s.start_dirty || runner.window_handle(WinId.Start) == 0u64 { return false }
+    let wanted = host_start_wanted(s)
+    let keep: Set<str> = Set.new()
+    for i in wanted { let _ = keep.insert(s.apps[i].key.clone()) }
+    let spare: Vec<str> = []
+    for key in s.app_images.keys() {
+        if !keep.contains(key) { spare.push(key.clone()) }
+    }
+    let sent: u64 = 0u64
+    let more = false
+    for i in wanted {
+        let key = s.apps[i].key.clone()
+        if s.app_images.contains(key) { continue }
+        if sent >= HOST_UPLOADS {
+            more = true
+            break
+        }
+        if s.app_images.len() >= HOST_START_IMG_CAP {
+            let gone = spare.pop() catch { _ => break }
+            let old = s.app_images.lookup(gone) ?? ui.ImageId.none()
+            let _ = s.app_images.remove(gone)
+            host_free_image(mut runner, WinId.Start, old)
+        }
+        sent += 1u64
+        let .Some(icon) = s.apps[i].icon.clone() else { continue }
+        let .Some(img) = host_upload_sized(mut runner, WinId.Start, icon, HOST_START_PX) else { continue }
+        s.app_images.insert(key, img)
+    }
+    if sent != 0u64 { runner.invalidate(WinId.Start) }
+    s.start_dirty = more
+    more
+}
+
+/// Give the Photos tiles the picture their source shows now.
+priv fn host_sync_photos(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs { ui.WindowHost } {
+    s.photos_dirty = false
+    let live: Set<str> = Set.new()
+    let changed = false
+    let tiles = s.board.apps()
+    for a in tiles {
+        if a.live_disabled { continue }
+        let .Some(i) = s.live_tiles.find(a.adapter) else { continue }
+        let photo = s.live_tiles.slots[i].view.payload is .Photos(_)
+        if !photo { continue }
+        let .Some(icon) = s.live_tiles.slots[i].view.artwork.clone() else { continue }
+        let id = a.layout.instance_id.clone()
+        let _ = live.insert(id.clone())
+        let hash = std.num.max(std.hash.fnv1a(icon.rgba.view_of()), 1u64)
+        if (s.tile_photo_keys.lookup(id) ?? 0u64) == hash { continue }
+        let .Some(img) = host_upload(mut runner, WinId.Start, icon) else { continue }
+        let old = s.tile_photos.lookup(id) ?? ui.ImageId.none()
+        s.tile_photos.insert(id.clone(), img)
+        s.tile_photo_keys.insert(id, hash)
+        host_free_image(mut runner, WinId.Start, old)
+        changed = true
+    }
+    let held = s.tile_photos.keys()
+    for id in held {
+        if live.contains(id) { continue }
+        let old = s.tile_photos.lookup(id) ?? ui.ImageId.none()
+        let _ = s.tile_photos.remove(id)
+        let _ = s.tile_photo_keys.remove(id)
+        host_free_image(mut runner, WinId.Start, old)
+        changed = true
+    }
+    if changed { runner.invalidate(WinId.Start) }
+}
+
+/// Build the Calendar flyout's agenda from the first active Calendar tile.
+priv fn host_refresh_agenda(mut s: AppState) needs { win32.Kernel32Time } {
+    if s.live_tiles.locked {
+        s.taskbar_right.right.agenda = .None
+        return
+    }
+    for tile in s.board.apps() {
+        let .Some(i) = s.live_tiles.find(tile.adapter) else { continue }
+        let live = s.live_tiles.slots[i].view.status is .Active | .Stale
+        if !live { continue }
+        if s.live_tiles.slots[i].view.payload is .Calendar(events) {
+            let rows: Vec<core.Appointment> = []
+            for e in events {
+                if core.Appointment.from_event(e.start, e.end, e.all_day, e.title) is .Some(a) {
+                    rows.push(a)
+                }
+            }
+            s.taskbar_right.right.agenda = .Some(rows)
+            return
+        }
+    }
+    s.taskbar_right.right.agenda = .None
+}
+
+/// Extract shell icons once for taskbar groups that do not match a catalog entry
+/// (secondary-tile AUMIDs such as Windows 365 Cloud PCs, or uncataloged executables).
+priv fn host_extract_group_icon(g: core.TaskGroup) -> Option<core.Icon> needs {
+    win32.Shell32, win32.Ole32, win32.Gdi32, win32.ComCall, win32.ComImageCall, std.Unsafe
+} {
+    let raw: Option<win32.RawBitmap> = .None
+    if core.shell_aumid(g.key) {
+        raw = win32.extract_shell_icon(2i32, g.key)
+        if raw.is_none() {
+            let colon = g.key.find(":") catch { NotFound => g.key.len() }
+            if colon < g.key.len() {
+                raw = win32.extract_shell_icon(2i32, g.key[0..colon].clone())
+            }
+        }
+    } else if g.key.contains("\\") {
+        raw = win32.extract_shell_icon(0i32, g.key)
+    } else if !g.windows.is_empty() && !g.windows[0].exe_path.is_empty() {
+        raw = win32.extract_shell_icon(0i32, g.windows[0].exe_path)
+    }
+    let .Some(bmp) = raw else { return .None }
+    .Some(core.Icon { w: bmp.w, h: bmp.h, rgba: bmp.rgba })
+}
+
+priv fn host_resolve_pin_icons(mut s: AppState) needs {
+    win32.Shell32, win32.Ole32, win32.Gdi32, win32.ComCall, win32.ComImageCall, std.Unsafe
+} {
+    for g in s.taskbar_right.groups {
+        if g.app.is_some() || s.pin_tried.contains(g.key) { continue }
+        let _ = s.pin_tried.insert(g.key.clone())
+        if host_extract_group_icon(g) is .Some(icon) { s.pin_icons.insert(g.key.clone(), icon) }
+    }
+    for m in s.secondary_monitors {
+        let groups = s.bar_groups.lookup(m.id) ?? []
+        for g in groups {
+            if g.app.is_some() || s.pin_tried.contains(g.key) { continue }
+            let _ = s.pin_tried.insert(g.key.clone())
+            if host_extract_group_icon(g) is .Some(icon) { s.pin_icons.insert(g.key.clone(), icon) }
+        }
+    }
 }
 
 /// Upload the group icons a window lacks. True when more are waiting.
@@ -2325,15 +2741,31 @@ priv fn host_fill_groups(
     mut images: Map<str, ui.ImageId>,
     groups: [core.TaskGroup],
     apps: [core.App],
+    pin_icons: Map<str, core.Icon>,
 ) -> bool needs { ui.WindowHost } {
+    if images.len() > groups.len() + HOST_GROUP_SPARE {
+        let shown: Set<str> = Set.new()
+        for g in groups { let _ = shown.insert(g.key.clone()) }
+        let held = images.keys()
+        for key in held {
+            if shown.contains(key) { continue }
+            let old = images.lookup(key) ?? ui.ImageId.none()
+            let _ = images.remove(key)
+            host_free_image(mut runner, id, old)
+        }
+    }
     let sent: u64 = 0u64
     for g in groups {
         if images.contains(g.key) { continue }
-        let .Some(i) = g.app else { continue }
-        if i >= apps.len() { continue }
-        let .Some(icon) = apps[i].icon.clone() else { continue }
+        let found: Option<core.Icon> = .None
+        if g.app is .Some(i) && i < apps.len() {
+            found = apps[i].icon.clone()
+        } else {
+            found = pin_icons.lookup(g.key)
+        }
+        let .Some(icon) = found else { continue }
         if sent >= HOST_UPLOADS { return true }
-        let .Some(img) = host_upload(mut runner, id, icon) else { continue }
+        let .Some(img) = host_upload_sized(mut runner, id, icon, HOST_GROUP_PX) else { continue }
         images.insert(g.key.clone(), img)
         sent += 1u64
     }
@@ -2413,7 +2845,7 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
     let more = false
     if runner.window_handle(WinId.Taskbar) != 0u64 {
         let groups = s.bar_groups.lookup(s.primary.id) ?? []
-        if host_fill_groups(mut runner, WinId.Taskbar, mut s.taskbar_right.group_icons, groups.view_of(), s.apps.view_of()) {
+        if host_fill_groups(mut runner, WinId.Taskbar, mut s.taskbar_right.group_icons, groups.view_of(), s.apps.view_of(), s.pin_icons) {
             more = true
         }
         host_fill_tray(mut runner, WinId.Taskbar, mut s.taskbar_right.tray_icons, s.tray_pixels)
@@ -2433,7 +2865,7 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
     }
     if popup != 0u64 {
         let groups = s.taskbar_right.groups.clone()
-        if host_fill_groups(mut runner, WinId.TaskbarPopup, mut s.popup_images, groups.view_of(), s.apps.view_of()) {
+        if host_fill_groups(mut runner, WinId.TaskbarPopup, mut s.popup_images, groups.view_of(), s.apps.view_of(), s.pin_icons) {
             more = true
         }
         host_fill_tray(mut runner, WinId.TaskbarPopup, mut s.popup_tray, s.tray_pixels)
@@ -2449,7 +2881,7 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
         let own = s.bar_images.lookup(m.id) ?? BarImages {}
         if own.hwnd != hwnd { own = BarImages { hwnd } }
         let groups = s.bar_groups.lookup(m.id) ?? []
-        if host_fill_groups(mut runner, id, mut own.groups, groups.view_of(), s.apps.view_of()) { more = true }
+        if host_fill_groups(mut runner, id, mut own.groups, groups.view_of(), s.apps.view_of(), s.pin_icons) { more = true }
         host_fill_tray(mut runner, id, mut own.tray, s.tray_pixels)
         let _ = host_fill_ai(mut runner, id, mut own.ai, s.ai_pixels)
         let _ = host_fill_art(mut runner, id, mut own.art, mut own.art_key, s.media_key, s.media_icon)
@@ -2503,7 +2935,8 @@ priv fn host_load_logos(mut s: AppState) needs { std.sys.Fs, win32.Kernel32Geo }
     for name in names {
         for dir in dirs {
             let raw = std.sys.Fs.read_regular_bounded("$dir\\$name.png", HOST_ICON_BYTES) catch { _ => continue }
-            let .Some(icon) = core.photo_decode_bytes(raw.view_of(), HOST_ICON_SIDE) else { continue }
+            let .Some(full) = core.photo_decode_bytes(raw.view_of(), HOST_LOGO_SIDE) else { continue }
+            let icon = host_fit_icon(full, HOST_LOGO_PX)
             if name == "opencode_light" {
                 s.ai_pixels.insert("opencode", icon)
             } else if name == "opencode_dark" {
@@ -2562,11 +2995,40 @@ priv fn host_picture_in(dir: str) -> Option<str> needs { std.sys.Fs } {
     best
 }
 
-/// Give Start the user's account picture. Without one the footer shows initials
-/// (`native/windows.cpp::fm_user_info`).
+/// The middle of `icon`, as wide as it is high.
+priv fn host_square(icon: core.Icon) -> core.Icon {
+    if icon.w == icon.h { return icon.clone() }
+    let side = std.num.min(icon.w, icon.h)
+    let left = ((icon.w - side) / 2u32).to_u64()
+    let top = ((icon.h - side) / 2u32).to_u64()
+    let wide = icon.w.to_u64()
+    let n = side.to_u64()
+    let out = core.Icon { w: side, h: side }
+    for y in 0..n {
+        let row = ((top + y) * wide + left) * 4u64
+        for x in 0..n * 4u64 { out.rgba.push(icon.rgba[row + x]) }
+    }
+    out
+}
+
+/// Read a picture file and give it to Start as the account picture.
+priv fn host_use_avatar(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState, path: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let raw = std.sys.Fs.read_regular_bounded(path, HOST_ICON_BYTES) catch { _ => return false }
+    let .Some(full) = core.photo_decode_bytes(raw.view_of(), HOST_AVATAR_SIDE) else { return false }
+    let .Some(img) = host_upload_sized(mut runner, WinId.Start, host_square(full), HOST_START_PX) else { return false }
+    s.user_avatar = img
+    runner.invalidate(WinId.Start)
+    true
+}
+
+/// Give Start the user's account picture: the one Windows names in the registry, else the newest
+/// in its folders. Without one the footer shows initials (`native/windows.cpp::fm_user_info`).
 priv fn host_load_avatar(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs {
     std.sys.Fs, std.sys.Env, ui.WindowHost, win32.PowrProf, win32.Kernel32Sys, win32.Kernel32Mem
 } {
+    if win32.user_account_picture_path() is .Some(path) {
+        if host_use_avatar(mut runner, mut s, path) { return }
+    }
     let dirs: Vec<str> = []
     let sid = win32.user_sid()
     if !sid.is_empty() {
@@ -2575,12 +3037,7 @@ priv fn host_load_avatar(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
     if std.sys.Env.var("APPDATA") is .Some(base) { dirs.push("$base\\Microsoft\\Windows\\AccountPictures") }
     for dir in dirs {
         let .Some(path) = host_picture_in(dir) else { continue }
-        let raw = std.sys.Fs.read_regular_bounded(path, HOST_ICON_BYTES) catch { _ => continue }
-        let .Some(icon) = core.photo_decode_bytes(raw.view_of(), HOST_ICON_SIDE) else { continue }
-        let .Some(img) = host_upload(mut runner, WinId.Start, icon) else { continue }
-        s.user_avatar = img
-        runner.invalidate(WinId.Start)
-        return
+        if host_use_avatar(mut runner, mut s, path) { return }
     }
 }
 
@@ -2951,7 +3408,7 @@ priv fn host_run_catalog(jobs: std.sync.Channel<WkCatalogJob>, env_map: std.sys.
 
 priv fn host_run_lane(jobs: std.sync.Channel<WkJob>, env_map: std.sys.EnvMap) -> u64 needs {
     std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
-    win32.Kernel32, win32.Kernel32Fs, win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time,
+    win32.Kernel32, win32.Kernel32Fs, win32.Kernel32Geo, win32.Kernel32Mem, win32.Kernel32Sys, win32.Kernel32Time, win32.WinSqliteCall,
     win32.User32Win, win32.User32Clip, win32.User32Icon, win32.Gdi32, win32.Shell32, win32.Ole32,
     win32.Advapi32, win32.Advapi32Cred, win32.BCrypt, win32.Crypt32, win32.Secur32, win32.DwmEx,
     win32.ComCall, win32.ComShellCall, win32.WinHttp,
@@ -2985,6 +3442,7 @@ pub fn main() -> u8 {
             win32.Kernel32Mem,
             win32.Kernel32Sys,
             win32.Kernel32Time,
+            win32.WinSqliteCall,
             win32.User32Win,
             win32.User32Clip,
             win32.User32Icon,
@@ -3079,15 +3537,11 @@ pub fn main() -> u8 {
                 // The cache is enough to check saved pins. A first run waits for the full scan.
                 state.loading = !state.prefs.prepare_catalog(state.apps.view_of(), false)
             }
-            for i in 0..state.apps.len() {
-                let icon = state.apps[i].icon.clone()
-                let key = state.apps[i].key.clone()
-                if icon is .Some(art) { host_queue_icon(mut state, key, art) }
-            }
 
             // Explorer's bar is only replaced for settings that were read from disk and ask for
             // it. `TaskbarPrefs.replace_shell` defaults to true, so a first run must not count.
             host_adopt_prefs(mut state)
+            state.taskbar_right.start_open = state.start_visible
             state.taskbar_right.can_replace_shell = !start_only && !no_replace
             state.shell_wanted = known && state.taskbar_right.can_replace_shell && state.taskbar_right.prefs.replace_shell
 
@@ -3117,11 +3571,18 @@ pub fn main() -> u8 {
                 return 0u8
             }
 
+            // Before any app icon, so that it always has a place.
             host_load_avatar(mut runner, mut state)
             host_load_logos(mut state)
 
             let hwnd = runner.window_handle(WinId.Start)
-            let setup = worker_setup(hwnd, state.apps.view_of(), state.prefs.keys(), state.prefs.path)
+            // A cold scan reads the icons of the pinned and the recent apps first. Without pins it
+            // picks its own, so recent apps alone must not replace those.
+            let first = state.prefs.keys()
+            if !first.is_empty() {
+                for r in state.board.recent { first.push(r.key.clone()) }
+            }
+            let setup = worker_setup(hwnd, state.apps.view_of(), move first, state.prefs.path)
             let (workers, jobs) = Workers.prepare(move setup)
             let WorkerJobs { catalog, system, local, remote, usage, launch, search } = jobs
             let catalog_jobs = std.sync.Channel.new<WkCatalogJob>(0u64)
@@ -3181,11 +3642,15 @@ pub fn main() -> u8 {
                     let events: Vec<WorkerEvent> = []
                     if workers.drain(mut events) != 0u64 {
                         for event in move events { host_apply(mut state, move event) }
+                        state.start_dirty = true
                         host_sync_live(mut state)
                         host_refresh_widgets(mut state)
+                        host_refresh_agenda(mut state)
                         runner.invalidate_all()
                     }
                     if host_flush_icons(mut runner, mut state) { runner.wake_now() }
+                    if host_sync_start_images(mut runner, mut state) { runner.wake_now() }
+                    if state.photos_dirty { host_sync_photos(mut runner, mut state) }
                     let phone_hwnd = runner.window_handle(WinId.PhonePanel)
                     if phone_hwnd != state.phone_hwnd {
                         // A window that was closed took its images along.
@@ -3201,6 +3666,7 @@ pub fn main() -> u8 {
                         state.media_dirty = false
                         host_take_art(mut state)
                     }
+                    host_resolve_pin_icons(mut state)
                     if host_sync_images(mut runner, mut state) { runner.wake_now() }
                     if state.tile_image_dirty && !host_load_tile_image(mut runner, mut state) {
                         host_notify(mut state, "Couldn’t open the tile background picture")
@@ -3258,6 +3724,16 @@ pub fn main() -> u8 {
                         state.raise_start = false
                         let _ = win32.User32Win.set_foreground_window(runner.window_handle(WinId.Start))
                     }
+                    if state.raise_popup {
+                        let popup = runner.window_handle(WinId.TaskbarPopup)
+                        if state.taskbar_right.popup.is_none() {
+                            state.raise_popup = false
+                        } else if popup != 0u64 {
+                            state.raise_popup = false
+                            if state.popup_opened_ns == 0u64 { state.popup_opened_ns = std.sys.Clock.now() }
+                            let _ = win32.User32Win.set_foreground_window(popup)
+                        }
+                    }
 
                     // Windows' own flyouts.
                     if state.native_want != 0i32 || state.native.kind != 0i32 {
@@ -3296,6 +3772,49 @@ pub fn main() -> u8 {
             std.sync.Channel.close_drain(move catalog_jobs, { move job => host_drop_catalog(move job) })
             std.sync.Channel.close_drain(move lane_jobs, { move job => host_drop_lane(move job) })
             0u8
+        }
+    }
+}
+
+test "Start keeps the icons of recent and found apps within its budget" {
+    let s = AppState {}
+    for i in 0..260u64 {
+        s.apps.push(core.App {
+            source: core.Entry { name: "App $i" },
+            key: "k$i",
+            icon: .Some(core.Icon { w: 1u32, h: 1u32, rgba: [0u8, 0u8, 0u8, 255u8] }),
+        })
+    }
+    // An app without an icon takes no place.
+    s.apps.push(core.App { source: core.Entry { name: "Bare" }, key: "bare" })
+    s.board.recent.push(core.RecentApp { key: "bare", timestamp: 2u64 })
+    s.board.recent.push(core.RecentApp { key: "k259", timestamp: 1u64 })
+    let home = host_start_wanted(s)
+    assert home.len() == HOST_START_IMG_CAP
+    assert home[0] == 259u64 && home[1] == 0u64
+    s.query = "app"
+    s.outcome.matches = [250u64, 259u64]
+    let found = host_start_wanted(s)
+    assert found.len() == HOST_START_IMG_CAP
+    assert found[0] == 259u64 && found[1] == 250u64 && found[2] == 0u64
+}
+
+test "the account picture is cut to its middle square" {
+    let wide = core.Icon { w: 3u32, h: 1u32, rgba: [1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8] }
+    let cut = host_square(wide)
+    assert cut.w == 1u32 && cut.h == 1u32
+    assert cut.rgba == [2u8, 2u8, 2u8, 2u8]
+}
+
+test "a new flyout keeps the focus while Start closes" {
+    provide { std.Unsafe } {
+        provide { win32.User32Win } {
+            let s = AppState { now_ns: 10000000000u64 }
+            assert host_popup_keeps(s)
+            s.popup_opened_ns = s.now_ns - HOST_POPUP_GRACE_NS + 1u64
+            assert host_popup_keeps(s)
+            s.popup_opened_ns = s.now_ns - HOST_POPUP_GRACE_NS
+            assert !host_popup_keeps(s)
         }
     }
 }

@@ -263,6 +263,22 @@ priv fn ndb_app_name(display: str, aumid: str) -> str {
     if tail.is_empty() { aumid.clone() } else { tail }
 }
 
+priv fn ndb_cell_int(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(row, col) else { return .None }
+    match cell {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn ndb_cell_text(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, col) else { return .None }
+    match cell {
+        .Text(b) => .Some(std.text.from_utf8_lossy(b.view_of()))
+        _ => .None
+    }
+}
+
 priv fn ndb_payload(rows: bsqlite.RowSet, row: u64) -> str {
     let .Some(cell) = rows.cell(row, 1) else { return "" }
     match cell {
@@ -276,8 +292,8 @@ priv fn ndb_names(mut db: bsqlite.Database) -> Map<i64, str> needs { std.sys.Fs 
     let names: Map<i64, str> = Map.new()
     let rows = db.query(NDB_NAMES)?
     for i in 0..rows.len() {
-        let .Some(handler) = todo_cell_int(rows, i, 0) else { continue }
-        names.insert(handler, todo_cell_text(rows, i, 1) ?? "")
+        let .Some(handler) = ndb_cell_int(rows, i, 0) else { continue }
+        names.insert(handler, ndb_cell_text(rows, i, 1) ?? "")
     }
     names
 }
@@ -289,22 +305,22 @@ priv fn ndb_notices(mut db: bsqlite.Database, now: u64) -> Vec<Notice> needs { s
     let replaced: Vec<str> = []
     let out: Vec<Notice> = []
     for i in 0..rows.len() {
-        let .Some(id) = todo_cell_int(rows, i, 0) else { continue }
+        let .Some(id) = ndb_cell_int(rows, i, 0) else { continue }
         if id < 0 || id > 4294967295 { continue }
-        let expiry = windows_time_to_epoch(todo_cell_int(rows, i, 3) ?? 0i64)
+        let expiry = windows_time_to_epoch(ndb_cell_int(rows, i, 3) ?? 0i64)
         if expiry != 0 && expiry <= now { continue }
-        let aumid = todo_cell_text(rows, i, 6) ?? ""
+        let aumid = ndb_cell_text(rows, i, 6) ?? ""
         // A toast replaces the older one with its tag and group.
-        let tag = todo_cell_text(rows, i, 4) ?? ""
+        let tag = ndb_cell_text(rows, i, 4) ?? ""
         if !tag.is_empty() {
-            let group = todo_cell_text(rows, i, 5) ?? ""
+            let group = ndb_cell_text(rows, i, 5) ?? ""
             let key = "${aumid}\n${group}\n${tag}"
             if replaced.contains(key) { continue }
             replaced.push(key)
         }
         let .Some(text) = parse_toast_xml(ndb_payload(rows, i)) else { continue }
-        let epoch = windows_time_to_epoch(todo_cell_int(rows, i, 2) ?? 0i64)
-        let handler = todo_cell_int(rows, i, 7) ?? -1i64
+        let epoch = windows_time_to_epoch(ndb_cell_int(rows, i, 2) ?? 0i64)
+        let handler = ndb_cell_int(rows, i, 7) ?? -1i64
         let display = names.lookup(handler) ?? ""
         out.push(Notice {
             id: NoticeSource.Toast(id.to_u32()),

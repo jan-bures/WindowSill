@@ -122,6 +122,31 @@ pub shareable extern service Kernel32Time {
     fn get_local_time(mut st: SystemTime) = "GetLocalTime"
 }
 
+pub shareable extern service WinSqliteCall {
+    fn sqlite_load_library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn sqlite_free_library(module: u64) -> i32 = "FreeLibrary"
+    fn sqlite_proc_address(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn sqlite_copy(@ptr mut dst: [u8], src: u64, len: u64) = "RtlMoveMemory"
+    // sqlite3_open_v2
+    @indirect fn sqlite_open(fp: u64, @ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32
+    // sqlite3_close_v2, sqlite3_step, sqlite3_finalize and sqlite3_column_count
+    @indirect fn sqlite_handle(fp: u64, handle: u64) -> i32
+    // sqlite3_busy_timeout
+    @indirect fn sqlite_busy(fp: u64, db: u64, ms: i32) -> i32
+    // sqlite3_exec
+    @indirect fn sqlite_exec(fp: u64, db: u64, @ptr sql: [u8], callback: u64, ctx: u64, message: u64) -> i32
+    // sqlite3_prepare_v2
+    @indirect fn sqlite_prepare(fp: u64, db: u64, @ptr sql: [u8], len: i32, mut stmt: u64, tail: u64) -> i32
+    // sqlite3_bind_int64
+    @indirect fn sqlite_bind(fp: u64, stmt: u64, index: i32, value: i64) -> i32
+    // sqlite3_column_type and sqlite3_column_bytes
+    @indirect fn sqlite_column(fp: u64, stmt: u64, column: i32) -> i32
+    // sqlite3_column_int64
+    @indirect fn sqlite_column_int(fp: u64, stmt: u64, column: i32) -> i64
+    // sqlite3_column_text
+    @indirect fn sqlite_column_text(fp: u64, stmt: u64, column: i32) -> u64
+}
+
 pub struct HttpResponse {
     pub status: u32
     pub retry_after: str
@@ -437,6 +462,233 @@ pub fn local_date_yyyymmdd() -> i32 needs { Kernel32Time } {
     let st = SystemTime {}
     Kernel32Time.get_local_time(mut st)
     st.year.to_i32() * 10000i32 + st.month.to_i32() * 100i32 + st.day.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// SQLite databases that another program has open
+// ---------------------------------------------------------------------------
+
+pub const SQLITE_OPEN_READONLY: i32 = 1i32
+/// `SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE`, for the tests.
+pub const SQLITE_OPEN_CREATE: i32 = 6i32
+priv const SQLITE_ROW: i32 = 100i32
+priv const SQLITE_DONE: i32 = 101i32
+priv const SQLITE_INTEGER: i32 = 1i32
+priv const SQLITE_NULL: i32 = 5i32
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800u32
+
+/// A connection through Windows' own `winsqlite3.dll`, as in `native/todo_sqlite.cpp`.
+///
+/// `bsqlite` refuses to read any database with a `-shm` file on Windows, and a WAL database has
+/// one for as long as its program runs. This engine shares that file, sees the rows that are only
+/// in the log, and reads single pages, so the size of the database does not matter.
+///
+/// Call `close` exactly once.
+@derive(Copy)
+pub struct WinSqlite {
+    priv dll: u64 = 0u64
+    priv db: u64 = 0u64
+    priv open_fp: u64 = 0u64
+    priv close_fp: u64 = 0u64
+    priv busy_fp: u64 = 0u64
+    priv exec_fp: u64 = 0u64
+    priv prepare_fp: u64 = 0u64
+    priv bind_fp: u64 = 0u64
+    priv step_fp: u64 = 0u64
+    priv finalize_fp: u64 = 0u64
+    priv count_fp: u64 = 0u64
+    priv type_fp: u64 = 0u64
+    priv bytes_fp: u64 = 0u64
+    priv int_fp: u64 = 0u64
+    priv text_fp: u64 = 0u64
+}
+
+/// One value. A real number or a blob arrives as `Text`, which is how SQLite converts it.
+pub enum SqliteCell {
+    Null
+    Int(i64)
+    Text(Vec<u8>)
+}
+
+pub struct SqliteRow {
+    pub cells: Vec<SqliteCell> = []
+}
+
+priv fn sqlite_cell_int(c: SqliteCell) -> Option<i64> {
+    match c {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn sqlite_cell_text(c: SqliteCell) -> Option<str> {
+    match c {
+        .Text(b) => {
+            let s = std.text.from_utf8_slice(b.view_of()) catch { _ => return .None }
+            .Some(s)
+        }
+        _ => .None
+    }
+}
+
+/// The integer in `column`. `.None` for any other type.
+pub fn SqliteRow.int_at(r: SqliteRow, column: u64) -> Option<i64> {
+    if column >= r.cells.len() { return .None }
+    sqlite_cell_int(r.cells[column])
+}
+
+/// The text in `column`. `.None` for NULL, an integer and invalid UTF-8.
+pub fn SqliteRow.text_at(r: SqliteRow, column: u64) -> Option<str> {
+    if column >= r.cells.len() { return .None }
+    sqlite_cell_text(r.cells[column])
+}
+
+// SQLite and GetProcAddress take zero-terminated bytes.
+priv fn sqlite_text(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0u8)
+    out
+}
+
+priv fn sqlite_proc(dll: u64, name: str) -> u64 needs { WinSqliteCall } {
+    WinSqliteCall.sqlite_proc_address(dll, sqlite_text("sqlite3_$name"))
+}
+
+/// Open `path` read-only and wait up to a second for a writer.
+pub fn WinSqlite.open(path: str) -> Option<WinSqlite> needs { WinSqliteCall } {
+    let .Some(s) = WinSqlite.open_with(path, SQLITE_OPEN_READONLY) else { return .None }
+    if !s.exec("PRAGMA query_only = ON") {
+        s.close()
+        return .None
+    }
+    .Some(s)
+}
+
+/// Open `path` with SQLite's own flags.
+pub fn WinSqlite.open_with(path: str, flags: i32) -> Option<WinSqlite> needs { WinSqliteCall } {
+    // SQLite would open a cut-off path as another file, and an empty one as a temporary database.
+    if path.is_empty() || std.text.find_byte_in(path, 0u64, path.len(), 0u8) < path.len() { return .None }
+    let dll = WinSqliteCall.sqlite_load_library(to_utf16("winsqlite3.dll"), 0u64, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if dll == 0u64 { return .None }
+    let s = WinSqlite {
+        dll: dll,
+        open_fp: sqlite_proc(dll, "open_v2"),
+        close_fp: sqlite_proc(dll, "close_v2"),
+        busy_fp: sqlite_proc(dll, "busy_timeout"),
+        exec_fp: sqlite_proc(dll, "exec"),
+        prepare_fp: sqlite_proc(dll, "prepare_v2"),
+        bind_fp: sqlite_proc(dll, "bind_int64"),
+        step_fp: sqlite_proc(dll, "step"),
+        finalize_fp: sqlite_proc(dll, "finalize"),
+        count_fp: sqlite_proc(dll, "column_count"),
+        type_fp: sqlite_proc(dll, "column_type"),
+        bytes_fp: sqlite_proc(dll, "column_bytes"),
+        int_fp: sqlite_proc(dll, "column_int64"),
+        text_fp: sqlite_proc(dll, "column_text"),
+    }
+    let missing = s.open_fp == 0u64 || s.close_fp == 0u64 || s.busy_fp == 0u64 || s.exec_fp == 0u64
+        || s.prepare_fp == 0u64 || s.bind_fp == 0u64 || s.step_fp == 0u64 || s.finalize_fp == 0u64
+        || s.count_fp == 0u64 || s.type_fp == 0u64 || s.bytes_fp == 0u64 || s.int_fp == 0u64 || s.text_fp == 0u64
+    if missing {
+        s.close()
+        return .None
+    }
+    let db: u64 = 0u64
+    let rc = WinSqliteCall.sqlite_open(s.open_fp, sqlite_text(path), mut db, flags, 0u64)
+    // A failed open usually returns a handle too, and it must be closed.
+    s.db = db
+    if rc != 0i32 || db == 0u64 || WinSqliteCall.sqlite_busy(s.busy_fp, db, 1000i32) != 0i32 {
+        s.close()
+        return .None
+    }
+    .Some(s)
+}
+
+/// Close the connection, which also ends an open transaction, and release the library.
+pub fn WinSqlite.close(s: WinSqlite) needs { WinSqliteCall } {
+    if s.db != 0u64 && s.close_fp != 0u64 {
+        let _ = WinSqliteCall.sqlite_handle(s.close_fp, s.db)
+    }
+    let _ = WinSqliteCall.sqlite_free_library(s.dll)
+}
+
+/// Run statements that return nothing.
+pub fn WinSqlite.exec(s: WinSqlite, sql: str) -> bool needs { WinSqliteCall } {
+    WinSqliteCall.sqlite_exec(s.exec_fp, s.db, sqlite_text(sql), 0u64, 0u64, 0u64) == 0i32
+}
+
+/// All rows of one statement, with `args` bound to `?1`, `?2` and so on. `.None` when it fails, or
+/// when it returns more than `max_rows` rows or `max_bytes` bytes of text.
+pub fn WinSqlite.query(s: WinSqlite, sql: str, args: [i64], max_rows: u64, max_bytes: u64) -> Option<Vec<SqliteRow>> needs { WinSqliteCall } {
+    let stmt: u64 = 0u64
+    let prepared = WinSqliteCall.sqlite_prepare(s.prepare_fp, s.db, sqlite_text(sql), -1i32, mut stmt, 0u64)
+    if prepared != 0i32 || stmt == 0u64 { return .None }
+    defer { let _ = WinSqliteCall.sqlite_handle(s.finalize_fp, stmt) }
+    for i in 0..args.len() {
+        if WinSqliteCall.sqlite_bind(s.bind_fp, stmt, (i + 1u64).to_i32(), args[i]) != 0i32 { return .None }
+    }
+    let count = WinSqliteCall.sqlite_handle(s.count_fp, stmt)
+    if count < 0i32 { return .None }
+    let columns = count.to_u64()
+    let out: Vec<SqliteRow> = []
+    let total: u64 = 0u64
+    loop () {
+        let step = WinSqliteCall.sqlite_handle(s.step_fp, stmt)
+        if step == SQLITE_DONE { return .Some(out) }
+        if step != SQLITE_ROW || out.len() >= max_rows { return .None }
+        let row = SqliteRow {}
+        for i in 0..columns {
+            let column = i.to_i32()
+            let kind = WinSqliteCall.sqlite_column(s.type_fp, stmt, column)
+            if kind == SQLITE_NULL {
+                row.cells.push(SqliteCell.Null)
+            } else if kind == SQLITE_INTEGER {
+                row.cells.push(SqliteCell.Int(WinSqliteCall.sqlite_column_int(s.int_fp, stmt, column)))
+            } else {
+                // The text comes first: asking for it can convert the value and change its length.
+                let text = WinSqliteCall.sqlite_column_text(s.text_fp, stmt, column)
+                let size = WinSqliteCall.sqlite_column(s.bytes_fp, stmt, column)
+                if text == 0u64 || size < 0i32 { return .None }
+                let len = size.to_u64()
+                total += len
+                if total > max_bytes { return .None }
+                let bytes = Vec.filled(len, 0u8)
+                if len > 0u64 { WinSqliteCall.sqlite_copy(mut bytes, text, len) }
+                row.cells.push(SqliteCell.Text(bytes))
+            }
+        }
+        out.push(row)
+        continue()
+    }
+}
+
+test "system sqlite returns typed rows and enforces its limits" {
+    provide { std.Unsafe } {
+        provide { WinSqliteCall } {
+            assert WinSqlite.open("") is .None
+            assert WinSqlite.open("C:\\no-such-folder-7f3c1e52\\no.db") is .None
+            let opened = WinSqlite.open_with(":memory:", SQLITE_OPEN_CREATE)
+            assert opened.is_some()
+            let .Some(db) = opened else { return }
+            defer WinSqlite.close(db)
+            assert db.exec("CREATE TABLE t(n INTEGER, s TEXT); INSERT INTO t VALUES(1, 'Žluť'), (-9000000000, NULL), (3, '')")
+            let rows = db.query("SELECT n, s FROM t ORDER BY rowid", [], 3u64, 100u64) ?? []
+            assert rows.len() == 3u64
+            assert rows[0].int_at(0u64) == .Some(1i64) && rows[0].text_at(1u64) == .Some("Žluť")
+            assert rows[1].int_at(0u64) == .Some(-9000000000i64) && rows[1].text_at(1u64).is_none()
+            assert rows[2].text_at(1u64) == .Some("") && rows[2].int_at(1u64).is_none()
+            assert rows[0].int_at(2u64).is_none() && rows[0].text_at(0u64).is_none()
+            let bound = db.query("SELECT n FROM t WHERE n > ?1 AND n < ?2", [1i64, 4i64], 9u64, 9u64) ?? []
+            assert bound.len() == 1u64 && bound[0].int_at(0u64) == .Some(3i64)
+            // No rows is an answer. A failure is not.
+            let none = db.query("SELECT n FROM t WHERE n = 99", [], 9u64, 9u64)
+            assert none.is_some() && (none ?? []).is_empty()
+            assert db.query("SELECT n FROM missing", [], 9u64, 9u64) is .None
+            assert db.query("SELECT n FROM t", [], 2u64, 100u64) is .None
+            assert db.query("SELECT s FROM t", [], 9u64, 3u64) is .None
+            assert !db.exec("INSERT INTO missing VALUES(1)")
+        }
+    }
 }
 
 test "allowed_https and bcrypt sha256" {

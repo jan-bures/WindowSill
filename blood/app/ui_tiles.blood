@@ -14,6 +14,10 @@ pub const TRAY_GAP: f32 = 10.0
 pub const TRAY_EMPTY_H: f32 = 20.0
 /// How far from a tile's center, as a share of its size, a drop still combines with it.
 pub const TILE_COMBINE: f32 = 0.28
+/// How far the pointer may move, in points, before a press on a tile drags it.
+pub const TILE_CLICK_SLOP: f32 = 10.0
+/// The small-unit rows that "Show less" keeps.
+pub const COLLAPSED_ROWS: u16 = 6u16
 pub const BADGE_BG: u32 = 0x263E60u32
 pub const WEEKDAY_NAMES: [str; 7] = [
     "Sunday",
@@ -42,6 +46,10 @@ pub enum TilesMsg {
     DragCancel
     HoverTile(str)
     OpenGroupTray(str)
+    /// A player button on the tile with this instance ID.
+    MediaAction(str, core.TileAction)
+    /// The tooltip of the tile under the pointer, or nothing when the pointer leaves it.
+    HoverTip(str)
 }
 
 @derive(Copy, Eq, Show)
@@ -206,6 +214,13 @@ pub fn tile_drag_highlight(editor: EditorState, id: str) -> bool {
     }
 }
 
+priv fn tile_is_dragged(editor: EditorState, id: str) -> bool {
+    match editor.drag.clone() {
+        .Some(d) => d.id == id
+        .None => false
+    }
+}
+
 /// Whether dropping now would combine the dragged tile with tile `id`.
 pub fn tile_folder_target(editor: EditorState, id: str) -> bool {
     match editor.drag.clone() {
@@ -267,11 +282,59 @@ pub fn folder_tray_height(folder: core.FolderTile, cols: u16) -> f32 {
     CONTENT + core.span_px(std.num.max(section_rows(grid.view_of()), 1u16))
 }
 
+/// Whether "Show less" would hide a tile: one reaches below the first six rows of all groups.
+pub fn board_has_overflow(board: core.BoardState) -> bool {
+    let grid = board.grid(.None, board.columns)
+    for p in grid {
+        if p.anchor_y.to_u32() + p.size.units().1.to_u32() > COLLAPSED_ROWS.to_u32() { return true }
+    }
+    false
+}
+
+/// The groups to draw. `collapsed` keeps the tiles that end within the first six rows, counted
+/// over all groups, as `State::sections` does in Rust. A drag always sees the whole board.
+pub fn tile_board_sections(board: core.BoardState, editor: EditorState, collapsed: bool = false) -> Vec<EditorSection> {
+    let all = editor.sections(board)
+    if !collapsed || editor.drag.is_some() { return all }
+    let out: Vec<EditorSection> = []
+    let left: u16 = COLLAPSED_ROWS
+    for si in 0..all.len() {
+        let sec = all[si].clone()
+        // The rows before an open folder's tray moved anything.
+        let raw = placements_of_group(board.groups[sec.index].clone(), board.columns)
+        let kept: Vec<core.Placement> = []
+        let open = false
+        for pi in 0..sec.grid.len() {
+            for qi in 0..raw.len() {
+                if raw[qi].instance_id != sec.grid[pi].instance_id { continue }
+                if raw[qi].anchor_y + raw[qi].size.units().1 <= left {
+                    kept.push(sec.grid[pi].clone())
+                    if opt_str_eq(editor.open, raw[qi].instance_id) { open = true }
+                }
+                break
+            }
+        }
+        if kept.is_empty() { break }
+        let used = section_rows(kept.view_of())
+        if !open {
+            sec.cut = .None
+            sec.tray = 0.0
+        }
+        if sec.cut is .Some(cut) { used = std.num.max(used, cut) }
+        sec.bottom = sec.top + core.span_px(used) + if open { sec.tray + core.GAP } else { 0.0 }
+        sec.grid = kept
+        let rows = section_rows(raw.view_of())
+        left = if rows >= left { 0u16 } else { left - rows }
+        out.push(sec)
+    }
+    out
+}
+
 /// Where `draw_tile_board` puts each top-level tile, in board points, and the board's height.
-pub fn tile_board_layout(board: core.BoardState, editor: EditorState) -> (Vec<EditorFocusRect>, f32) {
+pub fn tile_board_layout(board: core.BoardState, editor: EditorState, collapsed: bool = false) -> (Vec<EditorFocusRect>, f32) {
     let rects: Vec<EditorFocusRect> = []
     let h: f32 = 2.0 * BOARD_PAD
-    let sections = editor.sections(board)
+    let sections = tile_board_sections(board, editor, collapsed)
     for si in 0..sections.len() {
         let sec = sections[si].clone()
         for p in sec.grid {
@@ -286,8 +349,9 @@ pub fn tile_board_layout(board: core.BoardState, editor: EditorState) -> (Vec<Ed
 }
 
 /// The full height of the tile board. A scroll view needs it: `.Fill` there has no height to fill.
-pub fn board_height(board: core.BoardState, editor: EditorState) -> f32 {
-    let (rects, h) = tile_board_layout(board, editor)
+/// `collapsed` measures the board as "Show less" leaves it.
+pub fn board_height(board: core.BoardState, editor: EditorState, collapsed: bool = false) -> f32 {
+    let (rects, h) = tile_board_layout(board, editor, collapsed)
     let _ = rects
     h
 }
@@ -322,14 +386,40 @@ pub fn tile_hover_target(targets: [EditorFocusRect], open: Option<str>, id: str,
     .None
 }
 
+/// Whether a press that moved this far is still a click.
+pub fn tile_release_is_click(dx: f32, dy: f32) -> bool {
+    std.f32.abs(dx) <= TILE_CLICK_SLOP && std.f32.abs(dy) <= TILE_CLICK_SLOP
+}
+
+/// What a click on tile `id` does: edit mode picks it, a folder opens or closes, an app starts.
+pub fn tile_click_msg(editor: EditorState, id: str, folder: bool = false) -> TilesMsg {
+    if editor.editing { return TilesMsg.Select(id.clone()) }
+    if !folder { return TilesMsg.Activate(id.clone()) }
+    if opt_str_eq(editor.open, id) { return TilesMsg.CloseFolder }
+    TilesMsg.OpenFolder(id.clone())
+}
+
 /// The message for one step of dragging tile `id`. The pointer stays captured by that tile, so
 /// it reports the tile it is over: `HoverTile` on entering one, and its own ID on leaving.
-pub fn tile_drag_msg(editor: EditorState, targets: [EditorFocusRect], id: str, d: ui.DragEvent) -> Option<TilesMsg> {
+///
+/// `ui` withholds `on_click` from a node that can be dragged, so a release near the press sends
+/// the click here. A drag starts only once the pointer is past `TILE_CLICK_SLOP`.
+pub fn tile_drag_msg(editor: EditorState, targets: [EditorFocusRect], id: str, d: ui.DragEvent, folder: bool = false) -> Option<TilesMsg> {
+    let still = tile_release_is_click(d.dx, d.dy)
+    let active = tile_is_dragged(editor, id)
     match d.kind {
-        .Start => return .Some(TilesMsg.DragStart(id.clone(), d.x, d.y))
-        .End => return .Some(TilesMsg.DragEnd)
+        .Start => return .None
+        .End => {
+            // A drag that came back to its start still has to end.
+            if still && !active { return .Some(tile_click_msg(editor, id, folder)) }
+            return .Some(TilesMsg.DragEnd)
+        }
         .Cancel => return .Some(TilesMsg.DragCancel)
         .Move => {}
+    }
+    if !active {
+        if still { return .None }
+        return .Some(TilesMsg.DragStart(id.clone(), d.start_x, d.start_y))
     }
     let held: Option<str> = match editor.drag.clone() {
         .Some(drag) => drag.hover.clone()
@@ -488,11 +578,14 @@ priv fn tile_two_digits(n: u64) -> str {
 }
 
 /// What every tile on the board is drawn from.
-@derive(Copy)
 struct TileScene {
     pal: Palette
     now_ns: u64
     clock: TileClock
+    /// Uploaded photos by tile instance ID.
+    photos: Map<str, ui.ImageId>
+    /// The tooltip already shown, which moving over its tile need not send again.
+    hover_tip: str
 }
 
 /// The board without live content: apps with a live tile show their icon.
@@ -509,7 +602,9 @@ pub fn draw_tile_board(
     draw_tile_board_live(mut v, pal, board, apps, images, editor, attention, core.LiveTiles.new(), TileClock {}, now_ns)
 }
 
-/// The board with the content of `live` on its tiles.
+/// The board with the content of `live` on its tiles. `photos` holds the uploaded picture of each
+/// Photos tile by its instance ID. `collapsed` shows only the first six rows. Pass the last
+/// `HoverTip` back as `hover_tip`, so that moving within a tile does not send it again.
 pub fn draw_tile_board_live(
     mut v: ui.View<TilesMsg>,
     pal: Palette,
@@ -521,12 +616,15 @@ pub fn draw_tile_board_live(
     live: core.LiveTiles,
     clock: TileClock,
     now_ns: u64,
+    photos: Map<str, ui.ImageId> = Map.new(),
+    collapsed: bool = false,
+    hover_tip: str = "",
 ) {
-    let scene = TileScene { pal: pal, now_ns: now_ns, clock: clock }
+    let scene = TileScene { pal: pal, now_ns: now_ns, clock: clock, photos: photos.clone(), hover_tip: hover_tip.clone() }
     let board_st = v.style(ui.Style { pad: ui.Insets.all(BOARD_PAD) })
-    let height = board_height(board, editor)
+    let height = board_height(board, editor, collapsed)
     let targets = tile_drop_targets(board, editor)
-    let sections = editor.sections(board)
+    let sections = tile_board_sections(board, editor, collapsed)
     v.stack("tile-board", ui.Box { w: .Fill, h: .Fixed(height), style: board_st }) { mut v =>
         for si in 0..sections.len() {
             let sec = sections[si].clone()
@@ -604,6 +702,7 @@ priv fn draw_group_grid(
                 for ii in 0..g.items.len() {
                     if g.items[ii].layout_ref().instance_id != p.instance_id { continue }
                     let picked = editor.editing && editor.selected_contains(p.instance_id)
+                    let dimmed = editor.dimmed(board, p.instance_id)
                     let pos_st = v.style(ui.Style {
                         pad: ui.Insets {
                             left: p.anchor_x.to_f32() * core.STEP,
@@ -613,12 +712,12 @@ priv fn draw_group_grid(
                             specified: true,
                         },
                         blocks_input: false,
-                        opacity: if editor.dimmed(board, p.instance_id) && !picked { 0.42 } else { 1.0 },
+                        opacity: if dimmed && !picked { 0.42 } else { 1.0 },
                     })
                     // Keyed by tile, so that a drag keeps its tile when the order changes.
                     v.col("tile-pos-${p.instance_id}", ui.Box { w: .Hug, h: .Hug, style: pos_st }) { mut v =>
                         match g.items[ii] {
-                            .App(tile) => draw_app_tile(mut v, scene, tile, apps, images, editor, attention, live, targets)
+                            .App(tile) => draw_app_tile(mut v, scene, tile, apps, images, editor, attention, live, targets, dimmed)
                             .Folder(folder) => draw_folder_tile(mut v, scene, folder, apps, images, editor, attention, targets)
                         }
                     }
@@ -837,7 +936,12 @@ priv fn open_tile(mut v: ui.View<TilesMsg>, key: str, w: f32, h: f32, skin: Tile
         shadow_alpha: skin.shadow,
     })
     let g = v.open_stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: box_st })
-    // A gradient has no hover color of its own, so a veil over it follows the pointer.
+    put_tile_veil(mut v, "tile-veil", w, h, skin)
+    g
+}
+
+/// A gradient or a photo has no hover color of its own, so a veil over it follows the pointer.
+priv fn put_tile_veil(mut v: ui.View<TilesMsg>, key: str, w: f32, h: f32, skin: TileSkin) {
     let veil_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
         hover_bg: .Some(skin.hover),
@@ -845,9 +949,8 @@ priv fn open_tile(mut v: ui.View<TilesMsg>, key: str, w: f32, h: f32, skin: Tile
         inherit_hover: true,
         radius: TILE_RADIUS,
     })
-    v.rect("tile-veil", ui.Box { w: .Fixed(w), h: .Fixed(h), style: veil_st })
+    v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: veil_st })
     v.decorative()
-    g
 }
 
 /// The border, selection and drop marks over a tile's content, then the end of its box.
@@ -893,17 +996,39 @@ priv fn draw_folder_drop_ring(mut v: ui.View<TilesMsg>, pal: Palette) {
     v.decorative()
 }
 
-/// Clicks, drags and the menu of the tile whose box was just closed.
-priv fn tiles_on_press(mut v: ui.View<TilesMsg>, id: str, label: str, editor: EditorState, targets: [EditorFocusRect]) {
-    let click_msg = if editor.editing { TilesMsg.Select(id.clone()) } else { TilesMsg.Activate(id.clone()) }
-    v.on_click(move click_msg)
-    v.describe_click_label(label)
-    let drag_id = id.clone()
-    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d) })
-    tiles_on_menu(mut v, id)
+/// How a tile answers the pointer and names itself.
+struct TilePress {
+    id: str
+    /// For screen readers.
+    label: str
+    /// Shown while the pointer rests on the tile.
+    tip: str
+    folder: bool = false
 }
 
-/// Sends `ContextMenu` for a secondary press on the tile just closed, at the pointer.
+/// Clicks, drags, the menu and the tooltip of the tile whose box was just closed.
+priv fn tiles_on_press(mut v: ui.View<TilesMsg>, press: TilePress, scene: TileScene, editor: EditorState, targets: [EditorFocusRect]) {
+    // For the keyboard and screen readers. The pointer's click comes from `tile_drag_msg`.
+    v.on_click(tile_click_msg(editor, press.id, press.folder))
+    v.describe_click_label(press.label)
+    let drag_id = press.id.clone()
+    let folder = press.folder
+    v.on_drag({ d => tile_drag_msg(editor, targets, drag_id, d, folder) })
+    // A node has one input handler, so the menu and the tooltip share it.
+    let target = press.id.clone()
+    let tip = press.tip.clone()
+    let quiet = tip.is_empty() || tip == scene.hover_tip || editor.drag.is_some()
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button, .. } => if button is .Right { .Send(TilesMsg.ContextMenu(target.clone(), e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+            .Move => if quiet { .Pass } else { .Send(TilesMsg.HoverTip(tip.clone())) }
+            .Leave => .Send(TilesMsg.HoverTip(""))
+            _ => .Pass
+        }
+    })
+}
+
+/// Sends `ContextMenu` for a secondary press on the node just closed, at the pointer.
 priv fn tiles_on_menu(mut v: ui.View<TilesMsg>, id: str) {
     let target = id.clone()
     v.on_input({ move e =>
@@ -930,20 +1055,21 @@ priv fn tile_app(tile: core.AppTile, apps: [core.App]) -> TileApp {
     }
 }
 
-priv fn tile_is_calendar(tile: core.AppTile, app: TileApp, apps: [core.App]) -> bool {
-    let .Some(i) = app.index else { return false }
-    !tile.live_disabled && tile.layout.size != core.TileSize.Small && tile_face_of(apps[i], tile) == TileFace.Calendar
+/// Whether a snapshot has something to draw at this size. Without it a tile shows its icon and
+/// name, also when its source failed or wants a sign-in. `photo` is whether the tile's picture is
+/// uploaded.
+priv fn tile_shows_live(view: core.TileSnapshot, size: core.TileSize, photo: bool) -> bool {
+    match view.payload {
+        .Empty => false
+        .Photos(_) => photo
+        _ => size != core.TileSize.Small
+    }
 }
 
-/// Whether a snapshot has something to draw at this size. Without it a tile shows its icon.
-priv fn tile_shows_live(view: core.TileSnapshot, size: core.TileSize, now_ns: u64) -> bool {
-    let small = size == core.TileSize.Small
-    match view.payload {
-        .Empty => !small && view.warning(now_ns).is_some()
-        // A photo needs its picture uploaded, which the board does not have.
-        .Photos(_) => false
-        _ => !small
-    }
+/// Why a tile without content has none, such as "Sign in again", or nothing.
+priv fn tile_status(view: core.TileSnapshot, now_ns: u64) -> str {
+    if !view.is_empty() { return "" }
+    view.warning(now_ns) ?? ""
 }
 
 /// The colors behind live content.
@@ -972,6 +1098,7 @@ priv fn draw_app_tile(
     attention: core.AttentionFeed,
     live: core.LiveTiles,
     targets: [EditorFocusRect],
+    dimmed: bool = false,
 ) {
     let id = tile.layout.instance_id.clone()
     let size = tile.layout.size
@@ -979,29 +1106,48 @@ priv fn draw_app_tile(
     let app = tile_app(tile, apps)
     let mark = attention.mark(tile, scene.now_ns)
     let slot = live.visible(tile)
+    let photo = scene.photos.lookup(id) ?? ui.ImageId.none()
     let shows = false
+    let pictured = false
     let playing = false
+    let status: str = ""
     let skin = tile_style_skin(tile, app.color, editor, scene.pal)
+    let controls: Vec<TileControl> = []
     if slot is .Some(i) {
-        shows = tile_shows_live(live.slots[i].view, size, scene.now_ns)
-        if shows { skin = tile_live_skin(live.slots[i].view, tile_own_skin(tile, app.color)) }
+        shows = tile_shows_live(live.slots[i].view, size, !photo.is_none())
+        if shows {
+            skin = tile_live_skin(live.slots[i].view, tile_own_skin(tile, app.color))
+            controls = tile_media_controls(live.slots[i].view, size)
+        }
+        if live.slots[i].view.payload is .Photos(_) { pictured = shows }
         if live.slots[i].view.payload is .Media(m) { playing = m.playing && size == core.TileSize.Small }
+        status = tile_status(live.slots[i].view, scene.now_ns)
     }
-    let calendar = !shows && tile_is_calendar(tile, app, apps)
-    if calendar { skin = tile_own_skin(tile, app.color) }
 
+    // The player buttons lie beside the tile's own node, not in it: a press on one must not
+    // also start the app.
+    let pass_st = v.style(ui.Style { blocks_input: false })
+    let group = v.open_stack("tile-group-$id", ui.Box { w: .Fixed(w), h: .Fixed(h), style: pass_st })
     let g = open_tile(mut v, "tile-$id", w, h, skin)
     if shows {
         if slot is .Some(i) {
-            draw_live_face(mut v, live.slots[i].view, tile, app, apps, images, mark, skin.ink, scene.clock, scene.now_ns)
+            if pictured {
+                draw_photo_face(mut v, live.slots[i].view, photo, size, mark, skin)
+            } else {
+                draw_live_face(mut v, live.slots[i].view, tile, app, apps, images, mark, skin.ink, scene.clock, scene.now_ns)
+            }
         }
-    } else if calendar {
-        draw_calendar_face(mut v, tile_frame(size), [], "Today · No events", mark, skin.ink, scene.clock)
     } else {
         draw_app_face(mut v, app, apps, images, size, mark, skin.ink)
         if playing {
             let dot_st = v.style(ui.Style { bg: .Some(skin.ink), radius: 4.0 })
             put_box(mut v, "playing-dot", 39.0, 5.0, 8.0, 8.0, dot_st)
+        }
+        if !status.is_empty() {
+            // The tooltip and the label say what is wrong.
+            let status_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(skin.ink, 0.62)), radius: 3.0 })
+            put_box(mut v, "status-dot", w - 14.0, 8.0, 6.0, 6.0, status_st)
+            v.decorative()
         }
     }
     close_tile(mut v, move g, scene.pal, editor, id, w, h, skin.edge)
@@ -1009,7 +1155,84 @@ priv fn draw_app_tile(
         .Some(m) => m.describe(app.name)
         .None => app.name.clone()
     }
-    tiles_on_press(mut v, id, label, editor, targets)
+    let tip = app.name.clone()
+    if !status.is_empty() {
+        label = "$label, $status"
+        tip = "$tip · $status"
+    }
+    tiles_on_press(mut v, TilePress { id: id.clone(), label: label, tip: tip }, scene, editor, targets)
+    draw_tile_controls(mut v, id, controls.view_of(), !editor.editing && !dimmed)
+    v.end(move group)
+}
+
+// Buttons on a tile ---------------------------------------------------------
+
+/// A 32 point round button over a tile, with its corner at (`x`, `y`).
+struct TileControl {
+    action: core.TileAction
+    glyph: str
+    label: str
+    x: f32
+    y: f32
+    /// The symbol's size.
+    size: f32
+}
+
+/// Where the row of player buttons starts, from the top of the tile.
+priv fn tile_media_top(f: TileFrame) -> f32 {
+    if f.large { f.h - 42.0 } else { f.h - 35.0 }
+}
+
+/// Previous, Play or Pause, and Next, as far as the player allows them.
+priv fn tile_media_controls(view: core.TileSnapshot, size: core.TileSize) -> Vec<TileControl> {
+    let out: Vec<TileControl> = []
+    if !(view.payload is .Media(_)) || size == core.TileSize.Small { return out }
+    let f = tile_frame(size)
+    let y = tile_media_top(f)
+    if view.actions.contains(core.TileAction.SpotifyPrevious) {
+        out.push(TileControl { action: core.TileAction.SpotifyPrevious, glyph: "\u{E892}", label: "Previous", x: 0.0, y: y, size: 15.0 })
+    }
+    if view.actions.contains(core.TileAction.SpotifyPlay) {
+        out.push(TileControl { action: core.TileAction.SpotifyPlay, glyph: "\u{E768}", label: "Play", x: 0.0, y: y, size: 19.0 })
+    }
+    if view.actions.contains(core.TileAction.SpotifyPause) {
+        out.push(TileControl { action: core.TileAction.SpotifyPause, glyph: "\u{E769}", label: "Pause", x: 0.0, y: y, size: 19.0 })
+    }
+    if view.actions.contains(core.TileAction.SpotifyNext) {
+        out.push(TileControl { action: core.TileAction.SpotifyNext, glyph: "\u{E893}", label: "Next track", x: 0.0, y: y, size: 15.0 })
+    }
+    let step: f32 = if f.medium { 33.0 } else { 40.0 }
+    let left = (f.w - step * out.len().to_f32()) / 2.0 + (step - 32.0) / 2.0
+    for i in 0..out.len() { out[i].x = left + i.to_f32() * step }
+    out
+}
+
+/// The buttons of tile `id`. Without `enabled` only their symbols are drawn, and a press reaches
+/// the tile below.
+priv fn draw_tile_controls(mut v: ui.View<TilesMsg>, id: str, controls: [TileControl], enabled: bool) {
+    let white = color_rgb(0xFFFFFFu32)
+    for i in 0..controls.len() {
+        let side = controls[i].size
+        if !enabled {
+            put_glyph(mut v, "control-$i", controls[i].glyph, controls[i].x + (32.0 - side) / 2.0, controls[i].y + (32.0 - side) / 2.0, side, white)
+            continue
+        }
+        let button_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(ui.Color.with_alpha(white, 0.18)),
+            pressed_bg: .Some(ui.Color.with_alpha(white, 0.23)),
+            radius: 16.0,
+            color: .Some(white),
+            font: icon_font(side),
+            text_align: .Some(ui.TextAlign.Center),
+            pad: ui.Insets.zero(),
+        })
+        let at = open_at(mut v, "control-$i", controls[i].x, controls[i].y)
+        v.button_box("button", controls[i].glyph, .Fixed(32.0), .Fixed(32.0), button_st, TilesMsg.MediaAction(id.clone(), controls[i].action))
+        v.describe_click_label(controls[i].label)
+        tiles_on_menu(mut v, id)
+        v.end(move at)
+    }
 }
 
 /// The icon side of a Small tile that also shows a count, with the count's size and the gap.
@@ -1158,18 +1381,64 @@ priv fn draw_live_face(
     match view.payload {
         .Weather(forecast) => draw_weather_face(mut v, f, forecast)
         .Mail(n) => draw_mail_face(mut v, f, view, n, app, apps, images, mark, ink, clock)
-        .Calendar(events) => draw_calendar_face(mut v, f, events.view_of(), "No more events today", mark, ink, clock)
+        .Calendar(events) => draw_calendar_face(mut v, f, events.view_of(), mark, ink, clock)
         .ToDo(s) => draw_todo_face(mut v, f, s, tile.surface == core.TileSurface.Light, mark, ink, clock)
         .Media(m) => draw_media_face(mut v, f, view, m, app, apps, images, now_ns)
+        // `draw_photo_face` and `draw_app_face` draw these.
         .Photos(_) => {}
-        .Empty => {
-            draw_app_icon(mut v, "app-icon", app, apps, images, (f.w - 36.0) / 2.0, 18.0, 36.0)
-            if mark is .Some(m) { put_mark(mut v, m, f.w - f.pad, f.h - 24.0, ink) }
-        }
+        .Empty => {}
     }
     if warning is .Some(text) {
-        let y: f32 = if view.is_empty() { f.h - 39.0 } else { f.h - 14.0 }
-        put_line(mut v, "face-warning", text, f.pad, y, f.inner, 10.0, ui.FACE_REGULAR, ui.TextAlign.Left, ink)
+        put_line(mut v, "face-warning", text, f.pad, f.h - 14.0, f.inner, 10.0, ui.FACE_REGULAR, ui.TextAlign.Left, ink)
+    }
+}
+
+/// The corner and size that make a `iw` x `ih` picture cover `w` x `h` points, centered.
+pub fn photo_cover(iw: f32, ih: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    if iw <= 0.0 || ih <= 0.0 { return (0.0, 0.0, w, h) }
+    let k = std.f32.max(w / iw, h / ih)
+    ((w - iw * k) / 2.0, (h - ih * k) / 2.0, iw * k, ih * k)
+}
+
+/// The photo over the whole tile, darker toward the bottom where the name is.
+priv fn draw_photo_face(mut v: ui.View<TilesMsg>, view: core.TileSnapshot, photo: ui.ImageId, size: core.TileSize, mark: Option<core.Mark>, skin: TileSkin) {
+    let f = tile_frame(size)
+    let white = color_rgb(0xFFFFFFu32)
+    let small = size == core.TileSize.Small
+    let iw: f32 = 0.0
+    let ih: f32 = 0.0
+    if view.artwork is .Some(art) {
+        iw = art.w.to_f32()
+        ih = art.h.to_f32()
+    }
+    let (x, y, pw, ph) = photo_cover(iw, ih, f.w, f.h)
+    let at = open_at(mut v, "photo", x, y)
+    v.image("image", ui.Size { w: pw, h: ph }, photo)
+    v.end(move at)
+    put_tile_veil(mut v, "photo-veil", f.w, f.h, skin)
+    if small && mark.is_none() { return }
+    let scrim_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: color_rgba(0x000000u32, 0.0),
+            to: color_rgba(0x000000u32, if small { 0.55 } else { 0.58 }),
+            vertical: true,
+        }),
+        radius: TILE_RADIUS,
+    })
+    v.rect("photo-scrim", ui.Box { w: .Fixed(f.w), h: .Fixed(f.h), style: scrim_st })
+    v.decorative()
+    if !small {
+        draw_face_footer(mut v, f, "Photos", "\u{EB9F}", mark, white)
+        return
+    }
+    if mark is .Some(m) {
+        match m {
+            .Count(_) => put_line(mut v, "photo-count", badge_text_of(m), f.w - 37.0, f.h - 19.0, 32.0, 13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Right, white)
+            .Dot => {
+                let dot_st = v.style(ui.Style { bg: .Some(white), radius: 3.0 })
+                put_box(mut v, "photo-dot", f.w - 11.0, f.h - 11.0, 6.0, 6.0, dot_st)
+            }
+        }
     }
 }
 
@@ -1271,12 +1540,11 @@ pub fn mail_age(at: u64, clock: TileClock) -> str {
     clock.time_of(at)
 }
 
-/// Weekday, day of the month and what comes next. `none` stands in for the events when none are left.
+/// Weekday, day of the month and what comes next.
 priv fn draw_calendar_face(
     mut v: ui.View<TilesMsg>,
     f: TileFrame,
     events: [core.GraphEvent],
-    none: str,
     mark: Option<core.Mark>,
     ink: ui.Color,
     clock: TileClock,
@@ -1302,7 +1570,7 @@ priv fn draw_calendar_face(
     }
     if next.is_empty() {
         if !f.medium {
-            put_line(mut v, "no-events", none, if f.large { f.pad } else { 67.0 }, if f.large { 88.0 } else { 30.0 }, f.w - 80.0, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left, muted)
+            put_line(mut v, "no-events", "No more events today", if f.large { f.pad } else { 67.0 }, if f.large { 88.0 } else { 30.0 }, f.w - 80.0, 13.0, ui.FACE_REGULAR, ui.TextAlign.Left, muted)
         }
         return
     }
@@ -1418,18 +1686,8 @@ priv fn draw_media_face(
     put_line(mut v, "media-title", m.title, x, y, f.w - 2.0 * x - if wide { 20.0 } else { 0.0 }, f.pick(12.5, 16.0, 20.0), ui.FACE_MEDIUM, ui.TextAlign.Left, white)
     put_line(mut v, "media-artist", m.artist, x, y + f.pick(17.0, 23.0, 28.0), f.w - 2.0 * x, f.pick(11.5, 13.0, 14.0), ui.FACE_REGULAR, ui.TextAlign.Left, soft)
 
-    let buttons: Vec<(str, f32)> = []
-    if view.actions.contains(core.TileAction.SpotifyPrevious) { buttons.push(("\u{E892}", 15.0)) }
-    if view.actions.contains(core.TileAction.SpotifyPlay) { buttons.push(("\u{E768}", 19.0)) }
-    if view.actions.contains(core.TileAction.SpotifyPause) { buttons.push(("\u{E769}", 19.0)) }
-    if view.actions.contains(core.TileAction.SpotifyNext) { buttons.push(("\u{E893}", 15.0)) }
-    let step: f32 = if f.medium { 33.0 } else { 40.0 }
-    let left = (f.w - step * buttons.len().to_f32()) / 2.0
-    let cy: f32 = if f.large { f.h - 42.0 } else { f.h - 35.0 }
-    for i in 0..buttons.len() {
-        let size = buttons[i].1
-        put_glyph(mut v, "media-button-$i", buttons[i].0, left + i.to_f32() * step + (step - size) / 2.0, cy + (32.0 - size) / 2.0, size, white)
-    }
+    // `draw_tile_controls` adds the buttons under the timeline.
+    let cy = tile_media_top(f)
     if m.duration_ms > 0u64 {
         let w = f.w - 2.0 * x
         let rail_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(white, 0.33)), radius: 1.5 })
@@ -1512,7 +1770,7 @@ priv fn draw_folder_tile(
     } else {
         "$name, folder, ${folder.children.len()} items"
     }
-    tiles_on_press(mut v, id, label, editor, targets)
+    tiles_on_press(mut v, TilePress { id: id, label: label, tip: name, folder: true }, scene, editor, targets)
 }
 
 /// Columns, icon side, gap and top of the icons on a closed folder.
@@ -1901,4 +2159,121 @@ test "folders and the open folder's own tile are not combined" {
     let dx = targets[1u64 - own].x - targets[own].x + 55.0
     assert opt_str_eq(tile_hover_target(targets.view_of(), .None, id, dx, 55.0), fid)
     assert tile_hover_target(targets.view_of(), .Some(fid), id, dx, 55.0).is_none()
+}
+
+// The same press as `tile_test_move`, at its start, its release or its loss.
+priv fn tile_test_step(move kind: ui.DragKind, dx: f32, dy: f32) -> ui.DragEvent {
+    let d = tile_test_move(210.0 + dx, 310.0 + dy)
+    d.kind = kind
+    d
+}
+
+test "releasing a tile near its press is a click and not a drop" {
+    let e = EditorState {}
+    let id = "a-0123456789abcdef"
+    let none: Vec<EditorFocusRect> = []
+    assert tile_release_is_click(0.0, 0.0) && tile_release_is_click(10.0, -10.0)
+    assert !tile_release_is_click(10.5, 0.0) && !tile_release_is_click(0.0, -11.0)
+
+    // Nothing is dragged until the pointer has left the slop.
+    assert tile_drag_msg(e, none.view_of(), id, tile_test_step(.Start, 0.0, 0.0)).is_none()
+    assert tile_drag_msg(e, none.view_of(), id, tile_test_step(.Move, 4.0, 3.0)).is_none()
+    let click = tile_drag_msg(e, none.view_of(), id, tile_test_step(.End, 4.0, 3.0))
+    assert click is .Some(.Activate(t)) && t == id
+    let began = tile_drag_msg(e, none.view_of(), id, tile_test_step(.Move, 14.0, 0.0))
+    assert began is .Some(.DragStart(_, x, y)) && x == 210.0 && y == 310.0
+    assert tile_drag_msg(e, none.view_of(), id, tile_test_step(.End, 14.0, 0.0)) is .Some(.DragEnd)
+    assert tile_drag_msg(e, none.view_of(), id, tile_test_step(.Cancel, 0.0, 0.0)) is .Some(.DragCancel)
+
+    // A drag that came back to its start ends as a drag.
+    e.drag = .Some(TileDrag.new(id, true))
+    assert tile_drag_msg(e, none.view_of(), id, tile_test_step(.Move, 1.0, 0.0)) is .Some(.DragMove(_, _))
+    assert tile_drag_msg(e, none.view_of(), id, tile_test_step(.End, 1.0, 0.0)) is .Some(.DragEnd)
+    e.drag = .None
+
+    // A folder opens, the open one closes, and edit mode picks either.
+    let opens = tile_drag_msg(e, none.view_of(), "f-1", tile_test_step(.End, 0.0, 0.0), true)
+    assert opens is .Some(.OpenFolder(t)) && t == "f-1"
+    e.open = .Some("f-1")
+    assert tile_drag_msg(e, none.view_of(), "f-1", tile_test_step(.End, 0.0, 0.0), true) is .Some(.CloseFolder)
+    e.editing = true
+    let picks = tile_drag_msg(e, none.view_of(), id, tile_test_step(.End, 0.0, 0.0))
+    assert picks is .Some(.Select(t)) && t == id
+}
+
+test "a collapsed board keeps the tiles that end within six rows" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    assert !board_has_overflow(b)
+    let items: Vec<core.BoardItem> = []
+    items.push(tile_test_pin("a", core.TileSize.Large, 0u16, 0u16))
+    items.push(tile_test_pin("b", core.TileSize.Medium, 0u16, 4u16))
+    b.groups.push(core.TileGroup { id: "g-1", items: items })
+    // Six rows are not an overflow, and collapsing them changes nothing.
+    let six = 6.0 * core.STEP - core.GAP
+    assert !board_has_overflow(b)
+    assert board_height(b, e) == 2.0 * BOARD_PAD + six
+    assert board_height(b, e, true) == 2.0 * BOARD_PAD + six
+
+    // One tile crosses the sixth row and one lies below it. Both are hidden, not cut.
+    b.groups[0].items.push(tile_test_pin("c", core.TileSize.Medium, 2u16, 5u16))
+    b.groups[0].items.push(tile_test_pin("d", core.TileSize.Medium, 0u16, 7u16))
+    assert board_has_overflow(b)
+    assert board_height(b, e) == 2.0 * BOARD_PAD + 9.0 * core.STEP - core.GAP
+    let (rects, h) = tile_board_layout(b, e, true)
+    assert h == 2.0 * BOARD_PAD + six && rects.len() == 2u64
+    assert rects[0].id == "a" && rects[1].id == "b"
+}
+
+test "collapsing counts its rows over all groups" {
+    let e = EditorState {}
+    let b = core.BoardState {}
+    let first: Vec<core.BoardItem> = []
+    first.push(tile_test_pin("a", core.TileSize.Large, 0u16, 0u16))
+    let second: Vec<core.BoardItem> = []
+    second.push(tile_test_pin("b", core.TileSize.Medium, 0u16, 0u16))
+    second.push(tile_test_pin("c", core.TileSize.Medium, 0u16, 2u16))
+    let third: Vec<core.BoardItem> = []
+    third.push(tile_test_pin("d", core.TileSize.Small, 0u16, 0u16))
+    b.groups.push(core.TileGroup { id: "g-1", items: first })
+    b.groups.push(core.TileGroup { id: "g-2", items: second })
+    b.groups.push(core.TileGroup { id: "g-3", items: third })
+    assert board_has_overflow(b)
+    let shown = tile_board_sections(b, e, true)
+    assert shown.len() == 2u64 && shown[1].grid.len() == 1u64 && shown[1].grid[0].instance_id == "b"
+    assert board_height(b, e, true) == 2.0 * BOARD_PAD + 226.0 + GROUP_GAP + 110.0
+    // A drag needs every place to drop on.
+    e.drag = .Some(TileDrag.new("a", true))
+    assert tile_board_sections(b, e, true).len() == 3u64
+}
+
+test "a tile without content keeps its icon and tells why" {
+    let failed = core.TileSnapshot { status: core.TileStatus.Error { message: "Sign in again", retry_eligible: false } }
+    assert !tile_shows_live(failed, core.TileSize.Medium, false)
+    assert tile_status(failed, 0u64) == "Sign in again"
+    assert tile_status(core.TileSnapshot {}, 0u64) == ""
+    let photo = core.TileSnapshot { payload: core.LivePayload.Photos(false), status: core.TileStatus.Active }
+    assert !tile_shows_live(photo, core.TileSize.Wide, false) && tile_shows_live(photo, core.TileSize.Wide, true)
+    assert tile_status(photo, 0u64) == ""
+    // A picture covers the tile on both axes and stays centered.
+    assert photo_cover(400.0, 100.0, 110.0, 110.0) == (-165.0, 0.0, 440.0, 110.0)
+    assert photo_cover(110.0, 220.0, 220.0, 110.0) == (0.0, -165.0, 220.0, 440.0)
+    assert photo_cover(0.0, 0.0, 52.0, 52.0) == (0.0, 0.0, 52.0, 52.0)
+}
+
+test "player buttons follow what the player allows" {
+    let view = core.TileSnapshot {
+        payload: core.LivePayload.Media(core.MediaTrack { playing: true }),
+        actions: [core.TileAction.SpotifyPrevious, core.TileAction.SpotifyPause, core.TileAction.SpotifyNext],
+    }
+    let wide = tile_media_controls(view, core.TileSize.Wide)
+    assert wide.len() == 3u64
+    assert wide[0].action == core.TileAction.SpotifyPrevious
+    assert wide[1].action == core.TileAction.SpotifyPause && wide[1].glyph == "\u{E769}"
+    assert wide[2].action == core.TileAction.SpotifyNext
+    // The middle button is in the middle of the tile, and all are 40 points apart.
+    assert wide[1].x + 16.0 == 113.0 && wide[2].x - wide[1].x == 40.0 && wide[1].y == 75.0
+    assert tile_media_controls(view, core.TileSize.Large)[0].y == 184.0
+    assert tile_media_controls(view, core.TileSize.Small).is_empty()
+    assert tile_media_controls(core.TileSnapshot {}, core.TileSize.Wide).is_empty()
 }

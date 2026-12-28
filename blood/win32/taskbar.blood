@@ -278,6 +278,16 @@ pub shareable extern service PowrProf {
     // For `user_sid`, which reads the same process token.
     fn power_token_information(token: u64, kind: i32, @ptr mut out: [u64], bytes: u32, mut needed: u32) -> i32 = "GetTokenInformation"
     fn power_sid_to_string(sid: u64, mut text: u64) -> i32 = "ConvertSidToStringSidW"
+    // For `user_account_picture_path`, which looks that user up in the registry.
+    fn power_reg_string(
+        key: u64,
+        @ptr subkey: [u16],
+        @ptr value: [u16],
+        flags: u32,
+        type_out: u64,
+        @ptr mut data: [u16],
+        mut bytes: u32,
+    ) -> i32 = "RegGetValueW"
 }
 
 pub shareable extern service DwmEx {
@@ -485,6 +495,25 @@ pub fn user_sid() -> str needs { PowrProf, Kernel32Sys, Kernel32Mem } {
     let out = Vec.filled(256u64, 0u16)
     Kernel32Sys.read_u16s(mut out, text, units.to_u64() * 2u64)
     from_utf16(out)
+}
+
+/// The file of the signed-in user's account picture. Windows keeps the paths of the current
+/// picture under the user's SID, one value for each size; the folder they are in is hidden.
+pub fn user_account_picture_path() -> Option<str> needs { PowrProf, Kernel32Sys, Kernel32Mem } {
+    let sid = user_sid()
+    if sid.is_empty() { return .None }
+    let subkey = to_utf16("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\$sid")
+    let names: [str; 4] = ["Image192", "Image240", "Image96", "Image448"]
+    for name in names {
+        let value = to_utf16(name)
+        let buf = Vec.filled(1024u64, 0u16)
+        let bytes: u32 = 2048u32
+        // `RegGetValueW` fails when the text does not fit, and always ends it in a NUL.
+        if PowrProf.power_reg_string(HKEY_LOCAL_MACHINE, subkey, value, RRF_RT_REG_SZ, 0u64, mut buf, mut bytes) != 0i32 { continue }
+        let path = from_utf16(buf)
+        if !path.is_empty() { return .Some(path) }
+    }
+    .None
 }
 
 /// Compute aspect-preserving DWM thumbnail fit rectangle (`native/dwm_preview.cpp::tb_dwm_fit_rect`).
@@ -754,6 +783,19 @@ test "focusing a missing window is harmless" {
             focus_or_toggle_window(0x7FFFFFF1u64, true)
             assert before == 0u64 || !tb_window_active(0x7FFFFFF1u64)
             assert user_sid().starts_with("S-1-")
+        }
+    }
+}
+
+test "the account picture is an absolute path to a picture, or nothing" {
+    provide { std.Unsafe } {
+        provide { PowrProf, Kernel32Sys, Kernel32Mem } {
+            // A user without a picture of their own has no such key.
+            if user_account_picture_path() is .Some(path) {
+                assert path.len() > 3u64 && path.contains(":\\")
+                let low = std.text.ascii_lower_str(path)
+                assert low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") || low.ends_with(".bmp")
+            }
         }
     }
 }

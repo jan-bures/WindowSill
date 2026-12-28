@@ -124,9 +124,12 @@ priv fn weather_temp_number(v: SVal, f: bool) -> Result<f32, Error> {
     if f { .Ok((t * 1.8 + 32.0).to_f32()) } else { .Ok(t.to_f32()) }
 }
 
+// A tie goes to the even number, as `{:.0}` does in the Rust app: 4.5 is "4°" and 5.5 is "6°".
+priv fn weather_whole(t: f32) -> str { "${std.f32.round_ties_even(t).to_i64()}°" }
+
 priv fn weather_degrees(v: SVal, f: bool) -> Result<str, Error> {
     let t = weather_temp_number(v, f)?
-    .Ok("${t.round().to_i64()}°")
+    .Ok(weather_whole(t))
 }
 
 pub fn weather_temp_value(v: SVal, f: bool) -> Result<f32, Error> {
@@ -177,8 +180,8 @@ pub fn weather_search_from(raw: SVal) -> Vec<SVal> {
         let .Some(name) = weather_str_nonempty(row.get("name") ?? SVal.Null) else { continue }
         let .Some(country) = weather_str_nonempty(row.get("country") ?? SVal.Null) else { continue }
         let .Some(zone) = weather_str_nonempty(row.get("timezone") ?? SVal.Null) else { continue }
-        let area = weather_str_nonempty(row.get("admin1") ?? SVal.Null) ?? "-"
-        let label = "$name  $area  $country  $zone"
+        let area = weather_str_nonempty(row.get("admin1") ?? SVal.Null) ?? "—"
+        let label = "$name · $area · $country · $zone"
         out.push(SVal.Obj([
             ("name", SVal.Str(name.clone())),
             ("label", SVal.Str(label)),
@@ -296,7 +299,7 @@ pub fn forecast_from(raw: SVal, g: SVal, now: u64) -> Result<Forecast, Error> ne
         if pt <= now { continue }
         let .Some(clock) = weather_clock(t) else { return .Err(.Failed) }
         let tv = weather_temp_number(weather_at(hour_temps, i), f)?
-        let temp_str = "${tv.round().to_i64()}°"
+        let temp_str = weather_whole(tv)
         if hours.len() < 5u64 {
             hours.push((clock.clone(), temp_str.clone()))
         }
@@ -335,9 +338,9 @@ pub fn forecast_from(raw: SVal, g: SVal, now: u64) -> Result<Forecast, Error> ne
                     .None => ""
                 }
                 if f {
-                    .Some("${(kmh * 0.621371).round().to_i64()} mph$dir")
+                    .Some("${std.f64.round_ties_even(kmh * 0.621371).to_i64()} mph$dir")
                 } else {
-                    .Some("${kmh.round().to_i64()} km/h$dir")
+                    .Some("${std.f64.round_ties_even(kmh).to_i64()} km/h$dir")
                 }
             } else { .None }
         }
@@ -377,8 +380,8 @@ pub fn forecast_from(raw: SVal, g: SVal, now: u64) -> Result<Forecast, Error> ne
         days.push(DayForecast {
             label,
             weather_code: dcode,
-            low: "${lo.round().to_i64()}°",
-            high: "${hi.round().to_i64()}°",
+            low: weather_whole(lo),
+            high: weather_whole(hi),
             low_val: lo,
             high_val: hi,
             precip_prob: weather_precip(weather_at(day_precip, i)),
@@ -391,7 +394,7 @@ pub fn forecast_from(raw: SVal, g: SVal, now: u64) -> Result<Forecast, Error> ne
     let unit_suffix = if f { "F" } else { "C" }
     .Ok(Forecast {
         city: city_name,
-        temp: "${temp_val.round().to_i64()}°$unit_suffix",
+        temp: "${weather_whole(temp_val)}$unit_suffix",
         temp_val,
         condition: weather_cond(current_code),
         range: "H $max0   L $min0",
@@ -554,6 +557,28 @@ test "weather WMO codes, units, compass, weekday" {
     let twenty = SVal.Float(20.0)
     assert (weather_degrees(twenty, true).ok() ?? "") == "68°"
     assert (weather_degrees(twenty, false).ok() ?? "") == "20°"
+    let ties: [(f64, str); 5] = [(4.5, "4°"), (5.5, "6°"), (4.6, "5°"), (-1.5, "-2°"), (-2.5, "-2°")]
+    for t in ties { assert (weather_degrees(SVal.Float(t.0), false).ok() ?? "") == t.1 }
+}
+
+test "weather reads the short local times of a live answer" {
+    // 2026-12-28 01:40 in Central Europe. The service sends local times without seconds or zone.
+    let raw = sval_parse_str(r#"{"latitude":47.36,"longitude":8.56,"utc_offset_seconds":3600,"timezone":"Europe/Zurich",
+      "current":{"time":"2026-12-28T01:30","interval":900,"temperature_2m":-0.6,"apparent_temperature":-4.5,"relative_humidity_2m":91,"wind_speed_10m":12.5,"wind_direction_10m":270,"weather_code":3,"is_day":0},
+      "hourly":{"time":["2026-12-28T00:00","2026-12-28T01:00","2026-12-28T02:00","2026-12-28T03:00","2026-12-28T04:00","2026-12-28T05:00"],"temperature_2m":[-0.2,-0.5,-0.9,-1.5,-1.8,-2.1],"weather_code":[3,3,3,71,71,3],"precipitation_probability":[0,0,5,40,30,10],"is_day":[0,0,0,0,0,0]},
+      "daily":{"time":["2026-12-28","2026-12-29"],"weather_code":[71,3],"temperature_2m_max":[2.5,3.5],"temperature_2m_min":[-3.1,-2.0],"precipitation_probability_max":[45,10],"uv_index_max":[0.75,0.8],"sunrise":["2026-12-28T08:01","2026-12-29T08:01"],"sunset":["2026-12-28T16:07","2026-12-29T16:08"]}}"#) ?? SVal.Null
+    // A stored grant, with a name outside ASCII and coordinates that read back as numbers.
+    let g = sval_parse_str(r#"{"provider":"Weather","fahrenheit":false,"city":{"name":"Zürich","label":"Zürich · Zurich · Switzerland · Europe/Zurich","latitude":47.36667,"longitude":8.55,"timezone":"Europe/Zurich"}}"#) ?? SVal.Null
+    provide { win32.Kernel32Time } {
+        let now = 1798418400u64
+        let v = forecast_from(raw, g, now).ok() ?? Forecast {}
+        assert v.city == "Zürich" && v.temp == "-1°C"
+        assert v.model == 1798417800u64 && v.valid_until > now
+        assert (v.wind ?? "") == "12 km/h W" && (v.feels_like ?? "") == "-4°"
+        assert v.hours.len() == 4u64 && v.hours[0].0 == "02:00" && v.hours[1].1 == "-2°"
+        assert v.days.len() == 2u64 && v.days[0].high == "2°" && v.days[1].high == "4°"
+        assert (v.sunrise ?? "") == "08:01" && (v.sunset ?? "") == "16:07"
+    }
 }
 
 test "weather Open-Meteo parse and search" {
