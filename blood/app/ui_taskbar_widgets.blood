@@ -1626,7 +1626,7 @@ priv fn wpill_style(pal: Palette) -> ui.Style {
 
 priv fn wpanel_style(pal: Palette) -> ui.Style {
     let (_, edge) = pill_surface_colors(pal.dark)
-    ui.Style { bg: .Some(color_rgba(if pal.dark { 0x000000u32 } else { 0xFFFFFFu32 }, 0.004)), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true }
+    ui.Style { bg: .Some(color_rgba(if pal.dark { 0x282828u32 } else { 0xF9F9F9u32 }, 0.72)), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true }
 }
 
 // ---------------------------------------------------------------------------

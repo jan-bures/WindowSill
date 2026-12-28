@@ -79,8 +79,8 @@ pub fn search_input_id() -> ui.Id {
 /// sends nothing more.
 pub fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>, caret_on: bool = true, hovering: bool = false) {
     let bar_st = v.style(ui.Style {
-        // The field color of `Theme::new`.
-        bg: .Some(color_rgba(if pal.dark { 0x2C2C2Cu32 } else { 0xF9F9F9u32 }, 0.97)),
+        // Opaque pill fill so DirectWrite ClearType dual-source RGB subpixels activate inside the search box.
+        bg: .Some(color_rgb(if pal.dark { 0x2C2C2Cu32 } else { 0xFCFCFCu32 })),
         border: .Some(ui.Color.with_alpha(pal.fg, 0.10)),
         border_w: 1.0,
         radius: 17.0,

@@ -841,6 +841,19 @@ pub fn flyout_buttons() -> i32 needs { SystemControlsApi } {
     held
 }
 
+/// Bitmask of left/right mouse buttons currently down (bits 0..1) or pressed since the last call
+/// (bits 2..3), so short clicks that complete between timer ticks are never missed.
+pub fn flyout_buttons_edge() -> i32 needs { SystemControlsApi } {
+    let out = 0i32
+    let l = SystemControlsApi.get_async_key_state(0x01i32).to_i32()
+    let r = SystemControlsApi.get_async_key_state(0x02i32).to_i32()
+    if (l & SC_ASYNC_MOD_BIT) != 0i32 { out |= 1i32 }
+    if (r & SC_ASYNC_MOD_BIT) != 0i32 { out |= 2i32 }
+    if (l & 1i32) != 0i32 { out |= 4i32 }
+    if (r & 1i32) != 0i32 { out |= 8i32 }
+    out
+}
+
 pub fn input_focus(interactive: bool) -> u64 needs { User32Win } {
     if interactive {
         User32Win.get_foreground_window()

@@ -28,6 +28,7 @@ pub const WS_THICKFRAME: i64 = 0x00040000i64
 pub const WS_SYSMENU: i64 = 0x00080000i64
 pub const WS_MINIMIZEBOX: i64 = 0x00020000i64
 pub const WS_MAXIMIZEBOX: i64 = 0x00010000i64
+pub const WS_EX_TOPMOST: i64 = 0x00000008i64
 pub const WS_EX_TOOLWINDOW: i64 = 0x00000080i64
 pub const WS_EX_WINDOWEDGE: i64 = 0x00000100i64
 pub const WS_EX_APPWINDOW: i64 = 0x00040000i64
@@ -435,18 +436,33 @@ pub fn apply_window_chrome(hwnd: u64, dark: bool, corner_pref: u32, acrylic: boo
     let _ = apply_acrylic(hwnd, dark, acrylic)
 }
 
+/// Configure an `OverlayHud` card sitting in front of a `BackdropSlot`: disable DWM's own
+/// rounded-corner frame/shadow (`DWMWCP_DONOTROUND = 1`) so only the `BackdropSlot` draws the
+/// single native rounded shadow and our UI draws the single crisp 1px hairline border.
+pub fn apply_overlay_chrome(hwnd: u64, dark: bool) needs { DwmEx } {
+    if hwnd == 0u64 { return }
+    let _ = tb_set_dwm(hwnd, DWMWA_EXCLUDED_FROM_PEEK, 1u32)
+    let _ = tb_set_dwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, if dark { 1u32 } else { 0u32 })
+    let _ = tb_set_dwm(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, 1u32)
+    let _ = tb_set_dwm(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)
+    let _ = tb_set_dwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE)
+}
+
 priv fn tb_set_dwm(hwnd: u64, attr: u32, value: u32) -> bool needs { DwmEx } {
     let val = value
     DwmEx.dwm_set_window_attribute_u32(hwnd, attr, mut val, 4u32) >= 0i32
 }
 
 /// The accent that reproduces the acrylic of WinUI. The tint is AABBGGRR.
+/// Uses ~30–33% base tint on the blur sibling so the semi-transparent Fluent surface painted
+/// by the front `OverlayHud` blends text cleanly without dark premultiplied halos while keeping
+/// rich Windows 11 frosted Acrylic translucency (~80% combined).
 priv fn tb_accent_policy(dark: bool, on: bool) -> AccentPolicy {
     if !on { return AccentPolicy { state: ACCENT_DISABLED } }
     AccentPolicy {
         state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
         flags: 2i32,
-        tint: if dark { 0xD92C2C2Cu32 } else { 0xD9FCFCFCu32 },
+        tint: if dark { 0x542C2C2Cu32 } else { 0x4DFCFCFCu32 },
     }
 }
 
@@ -568,6 +584,84 @@ pub fn backdrop_sync(mut slot: BackdropSlot, owner: u64, show: bool, dark: bool)
         slot.rect = r
         slot.owner = owner
         slot.visible = true
+    }
+}
+
+/// True when `r` covers the entire monitor `bounds` (`native/taskbar.cpp::tb_covered`).
+pub fn rect_covers_monitor(r: Rect, bounds: Rect) -> bool {
+    r.left <= bounds.left && r.top <= bounds.top && r.right >= bounds.right && r.bottom >= bounds.bottom
+}
+
+/// True when `w` is Windows' desktop or Explorer taskbar shell window.
+priv fn tb_is_shell_or_desktop(w: u64, shell_w: u64, desktop_w: u64) -> bool needs { User32Win } {
+    if w == shell_w || w == desktop_w { return true }
+    let buf = Vec.filled(64u64, 0u16)
+    let n = User32Win.get_class_name_w(w, mut buf, 64i32)
+    if n <= 0i32 { return true }
+    let cls = from_utf16(buf[0..n.to_u64()])
+    cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd"
+}
+
+/// True when a top-level non-shell window on monitor `hmon` covers all of `bounds`
+/// (`native/taskbar.cpp::fullscreen`). Small `WS_EX_TOPMOST` overlays (e.g. PiP) are skipped so
+/// they cannot accidentally raise the bar over a fullscreen app or video behind them.
+pub fn monitor_has_fullscreen(hmon: u64, bounds: Rect) -> bool needs { User32Win, Kernel32, DwmEx } {
+    if hmon == 0u64 { return false }
+    let me = Kernel32.get_current_process_id()
+    let shell_w = User32Win.get_shell_window()
+    let desktop_w = User32Win.get_desktop_window()
+    let w = User32Win.get_top_window(0u64)
+    loop () {
+        if w == 0u64 { return false }
+        let next = User32Win.get_window(w, GW_HWNDNEXT)
+        if User32Win.is_window_visible(w) != 0i32
+            && User32Win.is_iconic(w) == 0i32
+            && !tb_is_shell_or_desktop(w, shell_w, desktop_w)
+        {
+            let pid: u32 = 0u32
+            if User32Win.get_window_thread_process_id(w, mut pid) != 0u32 && pid != me {
+                let ex = User32Win.get_window_long_ptr_w(w, GWL_EXSTYLE)
+                let skip_style = (ex & WS_EX_TOOLWINDOW) != 0i64
+                    || ((ex & WS_EX_NOACTIVATE) != 0i64 && (ex & WS_EX_APPWINDOW) == 0i64)
+                if !skip_style {
+                    let cloaked: u32 = 0u32
+                    let is_cloaked = DwmEx.dwm_get_window_attribute_u32(w, DWMWA_CLOAKED, mut cloaked, 4u32) >= 0i32 && cloaked != 0u32
+                    if !is_cloaked {
+                        let r = Rect {}
+                        let intersects = User32Win.get_window_rect(w, mut r) != 0i32
+                            && r.left < bounds.right && r.right > bounds.left
+                            && r.top < bounds.bottom && r.bottom > bounds.top
+                        if intersects && User32Win.monitor_from_window(w, MONITOR_DEFAULTTONEAREST) == hmon {
+                            if rect_covers_monitor(r, bounds) { return true }
+                            if (ex & WS_EX_TOPMOST) == 0i64 { return false }
+                        }
+                    }
+                }
+            }
+        }
+        w = next
+        continue()
+    }
+    false
+}
+
+/// Lower a taskbar `hwnd` to `HWND_BOTTOM` while a fullscreen app/video covers its monitor, and
+/// restore it to `HWND_TOPMOST` when fullscreen ends or when Start / a flyout is active on that
+/// monitor (`native/taskbar.cpp::fullscreen`).
+pub fn sync_bar_fullscreen(
+    mut lowered: Map<u64, bool>,
+    hmon: u64,
+    hwnd: u64,
+    bounds: Rect,
+    shell_active: bool,
+) needs { User32Win, Kernel32, DwmEx } {
+    if hwnd == 0u64 || hmon == 0u64 { return }
+    let want = !shell_active && monitor_has_fullscreen(hmon, bounds)
+    let was = lowered.lookup(hwnd) ?? false
+    if was != want {
+        lowered.insert(hwnd, want)
+        let after = if want { HWND_BOTTOM } else { HWND_TOPMOST }
+        let _ = User32Win.set_window_pos(hwnd, after, 0i32, 0i32, 0i32, 0i32, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
     }
 }
 
@@ -1248,8 +1342,8 @@ test "appbar_dock registers and reserves work area then undocks cleanly" {
 
 test "acrylic tints and a missing window" {
     let dark = tb_accent_policy(true, true)
-    assert dark.state == 4i32 && dark.flags == 2i32 && dark.tint == 0xD92C2C2Cu32
-    assert tb_accent_policy(false, true).tint == 0xD9FCFCFCu32
+    assert dark.state == 4i32 && dark.flags == 2i32 && dark.tint == 0x542C2C2Cu32
+    assert tb_accent_policy(false, true).tint == 0x4DFCFCFCu32
     assert tb_accent_policy(true, false).state == 0i32 && tb_accent_policy(true, false).tint == 0u32
     provide { std.Unsafe } {
         provide { DwmEx } {

@@ -1433,6 +1433,7 @@ priv fn apps_on_menu(mut v: ui.View<AppsFlyoutMsg>, i: u64) {
     v.on_input({ move e =>
         match e.kind {
             .Down { button, .. } => if button is .Right { .Send(AppsFlyoutMsg.AppMenu(i, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+            .Wheel { dy, precise, .. } => if dy != 0.0 { .Send(AppsFlyoutMsg.ScrollApps(if precise { dy * 1.4 } else { dy * 3.4 })) } else { .Pass }
             _ => .Pass
         }
     })
@@ -1882,7 +1883,7 @@ priv fn draw_category_detail(
 }
 
 /// The 14-point scrollbar lane: a thin thumb that widens and shows arrows under the pointer.
-priv fn draw_apps_scrollbar(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, g: ScrollbarGeometry, expanded: bool, hover: bool) {
+pub fn draw_apps_scrollbar(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, g: ScrollbarGeometry, expanded: bool, hover: bool) {
     let (x, w) = scrollbar_bounds(expanded)
     let thumb_st = v.style(ui.Style {
         bg: .Some(pal.fg.with_alpha(if expanded { 0.57 } else { 0.36 })),
@@ -1925,6 +1926,7 @@ priv fn draw_apps_scrollbar(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, g: Scro
         match e.kind {
             .Move => if hover { .Pass } else { .Send(AppsFlyoutMsg.BarHover(true)) }
             .Leave => if hover { .Send(AppsFlyoutMsg.BarHover(false)) } else { .Pass }
+            .Wheel { dy, precise, .. } => if dy != 0.0 { .Send(AppsFlyoutMsg.ScrollApps(if precise { dy * 1.4 } else { dy * 3.4 })) } else { .Pass }
             _ => .Pass
         }
     })

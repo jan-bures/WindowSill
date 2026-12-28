@@ -1470,7 +1470,7 @@ priv fn tbr_glyph_button(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str
 priv fn tbr_panel_style(mut v: ui.View<TaskbarRightMsg>, pal: Palette) -> ui.StyleId {
     let (_, edge) = pill_surface_colors(pal.dark)
     v.style(ui.Style {
-        bg: .Some(color_rgba(if pal.dark { 0x000000u32 } else { 0xFFFFFFu32 }, 0.004)),
+        bg: .Some(color_rgba(if pal.dark { 0x282828u32 } else { 0xF9F9F9u32 }, 0.72)),
         border: .Some(edge),
         border_w: 1.0,
         radius: 8.0,
@@ -1617,12 +1617,14 @@ pub fn draw_taskbar_right(st: TaskbarRightState, widgets: TaskbarWidgetProps, ap
             }
         }
     }
-    // Bare bar and gaps: the menu opens over the pointer. Every module anchors its own.
+    // Bare bar and gaps: right-click opens the bar menu; left-click dismisses any open flyout.
     v.on_input { move ev =>
         match ev.kind {
             .Down { button, .. } => {
                 if button is .Right {
                     ui.Reply.Send(TaskbarRightMsg.Open { kind: core.TaskbarSurface.Menu, key: "", center: std.f32.clamp(ev.x, 0.0, w) })
+                } else if button is .Left {
+                    ui.Reply.Send(TaskbarRightMsg.Dismiss)
                 } else {
                     ui.Reply.Pass
                 }
@@ -2426,7 +2428,7 @@ priv fn tbr_phone_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<Tas
 
 priv fn tbr_phone_action(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, glyph: str, label: str, uri: str) {
     let tile_st = v.style(ui.Style {
-        bg: .Some(pal.card),
+        bg: .Some(if pal.dark { pal.card } else { color_rgb(0xFFFFFFu32) }),
         hover_bg: .Some(tbr_hover(pal.dark)),
         pressed_bg: .Some(pal.card_pressed),
         border: .Some(pal.border),
@@ -3068,7 +3070,7 @@ priv fn tbr_menu_rule(mut v: ui.View<TaskbarRightMsg>, pal: Palette, index: u64)
 
 priv fn tbr_menu_view(st: TaskbarRightState, apps: [core.App], pal: Palette, key: str, size: ui.Size, mut v: ui.View<TaskbarRightMsg>) {
     let (_, edge) = pill_surface_colors(pal.dark)
-    let menu_st = v.style(ui.Style { bg: .Some(color_rgba(if pal.dark { 0x000000u32 } else { 0xFFFFFFu32 }, 0.004)), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true })
+    let menu_st = v.style(ui.Style { bg: .Some(color_rgba(if pal.dark { 0x282828u32 } else { 0xF9F9F9u32 }, 0.72)), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true })
     let center = if st.popup is .Some(p) { p.center } else { 0.0 }
     v.col("tbr-menu", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), pad: ui.Insets.all(3.0), style: menu_st }) { mut v =>
         if key.starts_with("tray:") {

@@ -73,8 +73,8 @@ pub shareable extern service User32Icon {
 pub shareable extern service ComImageCall {
     // IShellItemImageFactory::GetImage (slot 3): SIZE passed by value as packed u64 (cx | cy<<32) on x64.
     @indirect fn get_image(fp: u64, obj: u64, size_packed: u64, flags: u32, mut hbm: u64) -> i32
-    // Icon resources of a `.url` file's `IconFile`. They live here, not in `User32Icon`, so that
-    // `extract_shell_icon` keeps its `needs` and its callers do not change.
+    // Icon resources of `.url` (`IconFile`) and `.lnk` (`GetIconLocation` / target `.exe`).
+    // They live here so that `extract_shell_icon` keeps its `needs` and its callers do not change.
     fn private_extract_icons_w(
         @ptr path: [u16],
         index: i32,
@@ -87,6 +87,13 @@ pub shareable extern service ComImageCall {
     ) -> u32 = "PrivateExtractIconsW"
     fn resource_icon_info(hicon: u64, mut info: IconInfo) -> i32 = "GetIconInfo"
     fn resource_icon_destroy(hicon: u64) -> i32 = "DestroyIcon"
+    // IPersistFile::Load (slot 5)
+    @indirect fn lnk_persist_load(fp: u64, obj: u64, @ptr path: [u16], mode: u32) -> i32
+    // IShellLinkW::GetPath (slot 3)
+    @indirect fn lnk_get_path(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32, pfd: u64, flags: u32) -> i32
+    // IShellLinkW::GetIconLocation (slot 16)
+    @indirect fn lnk_get_icon(fp: u64, obj: u64, @ptr mut out: [u16], cch: i32, mut index: i32) -> i32
+    fn lnk_expand_env(@ptr src: [u16], @ptr mut dst: [u16], size: u32) -> u32 = "ExpandEnvironmentStringsW"
 }
 
 /// Convert an HBITMAP (premultiplied BGRA) to straight RGBA bytes and delete the HBITMAP.
@@ -144,22 +151,180 @@ priv fn hbitmap_pixels(hbm: u64, premultiplied: bool) -> Option<RawBitmap> needs
     .Some(RawBitmap { w, h, rgba })
 }
 
+/// Crop out the transparent/grey outer frame Windows adds when `IShellItemImageFactory` centers
+/// a small 32x32 icon inside a 192x192 bitmap (`native/windows.cpp::tight_shell`).
+priv fn tight_shell_crop(move bmp: RawBitmap) -> RawBitmap {
+    let w = bmp.w.to_i32()
+    let h = bmp.h.to_i32()
+    if w != h || w < 48i32 { return bmp }
+    let wu = bmp.w.to_u64()
+    let left = w
+    let top = h
+    let right = -1i32
+    let bottom = -1i32
+    for y in 0..h {
+        let yu = y.to_u64()
+        for x in 0..w {
+            let idx = (yu * wu + x.to_u64()) * 4u64
+            let a = bmp.rgba[idx + 3u64]
+            if a < 8u8 { continue }
+            if x == 0i32 || x == w - 1i32 || y == 0i32 || y == h - 1i32 {
+                let r = bmp.rgba[idx].to_i32()
+                let g = bmp.rgba[idx + 1u64].to_i32()
+                let b = bmp.rgba[idx + 2u64].to_i32()
+                let drg = if r >= g { r - g } else { g - r }
+                let dgb = if g >= b { g - b } else { b - g }
+                if drg <= 12i32 && dgb <= 12i32 { continue }
+            }
+            if x < left { left = x }
+            if x > right { right = x }
+            if y < top { top = y }
+            if y > bottom { bottom = y }
+        }
+    }
+    let rw = right - left + 1i32
+    let rh = bottom - top + 1i32
+    let side = if rw > rh { rw } else { rh }
+    let dx = left + right + 1i32 - w
+    let dy = top + bottom + 1i32 - h
+    let adx = if dx < 0i32 { -dx } else { dx }
+    let ady = if dy < 0i32 { -dy } else { dy }
+    if side <= 0i32 || side * 5i32 > 3i32 * w || adx > w / 4i32 || ady > h / 4i32 {
+        return bmp
+    }
+    let sx = (left + right + 1i32 - side) / 2i32
+    let sy = (top + bottom + 1i32 - side) / 2i32
+    let su = side.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(su * su * 4u64)
+    for row in 0..su {
+        let src_row = ((sy.to_u64() + row) * wu + sx.to_u64()) * 4u64
+        for col in 0..(su * 4u64) {
+            out.push(bmp.rgba[src_row + col])
+        }
+    }
+    RawBitmap { w: side.to_u32(), h: side.to_u32(), rgba: out }
+}
+
+priv fn lnk_expand(text: str) -> str needs { ComImageCall } {
+    if text.is_empty() { return "" }
+    let src = to_utf16(text)
+    let dst = Vec.filled(4096u64, 0u16)
+    let n = ComImageCall.lnk_expand_env(src, mut dst, 4096u32)
+    if n == 0u32 || n > 4096u32 { text.clone() } else { from_utf16(dst) }
+}
+
+/// Extract the icon of a `.lnk` directly from its `GetIconLocation` or target `.exe` first
+/// (matching `native/windows.cpp::fm_icon`), before falling back to `IShellItemImageFactory`.
+priv fn extract_lnk_icon(path: str) -> Option<RawBitmap> needs {
+    Ole32, Gdi32, ComCall, ComImageCall, std.Unsafe
+} {
+    let link: u64 = 0u64
+    if Ole32.co_create_instance(CLSID_SHELL_LINK, 0u64, CLSCTX_INPROC_SERVER, IID_ISHELL_LINK_W, mut link) < 0i32 || link == 0u64 {
+        return .None
+    }
+    defer { let _ = com_release(link) }
+    let .Some(pf) = com_query_interface(link, IID_IPERSIST_FILE) else { return .None }
+    defer { let _ = com_release(pf) }
+    let path_w = to_utf16(path)
+    if ComImageCall.lnk_persist_load(vtable_slot(pf, 5u64), pf, path_w, STGM_READ) < 0i32 {
+        return .None
+    }
+    let icon_buf = Vec.filled(4096u64, 0u16)
+    let icon_idx: i32 = 0i32
+    if ComImageCall.lnk_get_icon(vtable_slot(link, 16u64), link, mut icon_buf, 4096i32, mut icon_idx) >= 0i32
+        && icon_buf[0] != 0u16
+    {
+        let icon_path = lnk_expand(from_utf16(icon_buf))
+        if !icon_path.is_empty() {
+            if resource_icon(icon_path, icon_idx) is .Some(bmp) { return .Some(bmp) }
+        }
+    }
+    let target_buf = Vec.filled(4096u64, 0u16)
+    if ComImageCall.lnk_get_path(vtable_slot(link, 3u64), link, mut target_buf, 4096i32, 0u64, SLGP_RAWPATH) >= 0i32
+        && target_buf[0] != 0u16
+    {
+        let target_path = lnk_expand(from_utf16(target_buf))
+        if !target_path.is_empty() {
+            if resource_icon(target_path, 0i32) is .Some(bmp) { return .Some(bmp) }
+        }
+    }
+    .None
+}
+
 /// Extract an application icon via `IShellItemImageFactory` (works for `.lnk`, `.url`, and `shell:AppsFolder\<AUMID>`).
-/// A `.url` file the shell has no image for falls back to its own `IconFile` and `IconIndex`.
+/// For `.url` and `.lnk` shortcuts, extracts from `IconFile` / `GetIconLocation` / target `.exe` first
+/// (matching `native/windows.cpp::fm_icon`) so small icons are not wrapped inside a tiny padded shell frame.
 pub fn extract_shell_icon(kind: i32, path: str) -> Option<RawBitmap> needs {
     Shell32, Ole32, Gdi32, ComCall, ComImageCall, std.Unsafe
 } {
-    let parsed = if kind == 2i32 { "shell:AppsFolder\\$path" } else { path.clone() }
-    if shell_item_icon(parsed) is .Some(bmp) { return .Some(bmp) }
-    if kind == 2i32 || !ends_with_ci(path, ".url") { return .None }
-    let .Some(link) = read_url_shortcut(path) else { return .None }
-    if link.icon_file.is_empty() { return .None }
-    // The shell only gives the first icon of a file.
-    if link.icon_index != 0i32 {
-        if resource_icon(link.icon_file, link.icon_index) is .Some(bmp) { return .Some(bmp) }
+    if kind != 2i32 && ends_with_ci(path, ".url") {
+        if read_url_shortcut(path) is .Some(link) {
+            if !link.icon_file.is_empty() {
+                if resource_icon(link.icon_file, link.icon_index) is .Some(bmp) { return .Some(bmp) }
+                if link.icon_index == 0i32 {
+                    if shell_item_icon(link.icon_file) is .Some(bmp) { return .Some(bmp) }
+                }
+            }
+        }
+    } else if kind != 2i32 && ends_with_ci(path, ".lnk") {
+        if extract_lnk_icon(path) is .Some(bmp) { return .Some(bmp) }
     }
-    if shell_item_icon(link.icon_file) is .Some(bmp) { return .Some(bmp) }
-    resource_icon(link.icon_file, 0i32)
+    let parsed = if kind == 2i32 { "shell:AppsFolder\\$path" } else { path.clone() }
+    shell_item_icon(parsed)
+}
+
+/// Decode a legacy Win32 icon whose color bitmap has zero alpha everywhere by applying its 1bpp
+/// AND mask (`hbm_mask`): mask pixel 0 => opaque (255), mask pixel non-zero => transparent (0).
+priv fn hbitmap_masked_pixels(hbm_color: u64, hbm_mask: u64) -> Option<RawBitmap> needs { Gdi32 } {
+    if hbm_color == 0u64 || hbm_mask == 0u64 { return .None }
+    let bm = BitmapStruct {}
+    if Gdi32.get_object_bitmap(hbm_color, 32i32, mut bm) == 0i32 { return .None }
+    if bm.bm_width <= 0i32 || bm.bm_height <= 0i32 || bm.bm_width > 256i32 || bm.bm_height > 256i32 {
+        return .None
+    }
+    let w = bm.bm_width.to_u32()
+    let h = bm.bm_height.to_u32()
+    let byte_len = w.to_u64() * h.to_u64() * 4u64
+    let rgba = Vec.filled(byte_len, 0u8)
+    let mask = Vec.filled(byte_len, 0u8)
+    let bmi = BitmapInfoHeader {
+        bi_size: 40u32,
+        bi_width: bm.bm_width,
+        bi_height: -bm.bm_height,
+        bi_planes: 1u16,
+        bi_bit_count: 32u16,
+        bi_compression: BI_RGB,
+    }
+    let bmi_m = bmi
+    let dc = Gdi32.create_compatible_dc(0u64)
+    if dc == 0u64 { return .None }
+    let l1 = Gdi32.get_di_bits(dc, hbm_color, 0u32, h, mut rgba, mut bmi, DIB_RGB_COLORS)
+    let l2 = Gdi32.get_di_bits(dc, hbm_mask, 0u32, h, mut mask, mut bmi_m, DIB_RGB_COLORS)
+    let _ = Gdi32.delete_dc(dc)
+    if l1 != bm.bm_height || l2 != bm.bm_height { return .None }
+    let any = false
+    let pixels = w.to_u64() * h.to_u64()
+    for p in 0..pixels {
+        let idx = p * 4u64
+        let masked_out = mask[idx] != 0u8
+        if masked_out {
+            rgba[idx] = 0u8
+            rgba[idx + 1u64] = 0u8
+            rgba[idx + 2u64] = 0u8
+            rgba[idx + 3u64] = 0u8
+        } else {
+            let b_ch = rgba[idx]
+            let g_ch = rgba[idx + 1u64]
+            let r_ch = rgba[idx + 2u64]
+            rgba[idx] = r_ch
+            rgba[idx + 1u64] = g_ch
+            rgba[idx + 2u64] = b_ch
+            rgba[idx + 3u64] = 255u8
+            any = true
+        }
+    }
+    if !any { return .None }
+    .Some(RawBitmap { w, h, rgba })
 }
 
 /// Icon `index` of an `.ico`, `.exe` or `.dll`, in the largest size it has. A negative index is a
@@ -168,7 +333,7 @@ priv fn resource_icon(path: str, index: i32) -> Option<RawBitmap> needs { Gdi32,
     // `PrivateExtractIconsW` takes at most MAX_PATH characters.
     let w = to_utf16(path)
     if w.len() > 260u64 { return .None }
-    for edge in [128i32, 64i32, 48i32, 32i32] {
+    for edge in [256i32, 128i32, 64i32, 48i32, 32i32] {
         let icon: u64 = 0u64
         let _ = ComImageCall.private_extract_icons_w(w, index, edge, edge, mut icon, 0u64, 1u32, 0u32)
         if icon == 0u64 { continue }
@@ -176,9 +341,16 @@ priv fn resource_icon(path: str, index: i32) -> Option<RawBitmap> needs { Gdi32,
         let known = ComImageCall.resource_icon_info(icon, mut info) != 0i32
         let _ = ComImageCall.resource_icon_destroy(icon)
         if !known { continue }
+        // Try legacy AND-mask fallback before deleting bitmaps when the color bitmap lacks alpha.
+        let masked: Option<RawBitmap> = .None
+        if info.hbm_color != 0u64 && info.hbm_mask != 0u64 {
+            // Check whether direct alpha exists first via a non-destructive read? Instead read masked
+            // only if alpha-channel decode returns None — so decode masked before `hbitmap_pixels` frees hbm_color.
+            masked = hbitmap_masked_pixels(info.hbm_color, info.hbm_mask)
+        }
         if info.hbm_mask != 0u64 { let _ = Gdi32.delete_object(info.hbm_mask) }
-        // Frees the color bitmap. An icon without an alpha channel gives nothing here.
         if hbitmap_pixels(info.hbm_color, false) is .Some(bmp) { return .Some(bmp) }
+        if masked is .Some(bmp) { return .Some(bmp) }
     }
     .None
 }
@@ -195,18 +367,28 @@ priv fn shell_item_icon(parsed: str) -> Option<RawBitmap> needs {
     defer { let _ = com_release(item) }
     let .Some(factory) = com_query_interface(item, IID_ISHELL_ITEM_IMAGE_FACTORY) else { return .None }
     defer { let _ = com_release(factory) }
+    let best: Option<RawBitmap> = .None
+    let best_side: u32 = 0u32
     for edge in [192u64, 64u64, 48u64] {
         let packed = edge | (edge << 32)
         let hbm: u64 = 0u64
         let ok = ComImageCall.get_image(vtable_slot(factory, 3u64), factory, packed, SIIGBF_ICONONLY, mut hbm) >= 0i32
             || ComImageCall.get_image(vtable_slot(factory, 3u64), factory, packed, SIIGBF_RESIZETOFIT, mut hbm) >= 0i32
         if ok && hbm != 0u64 {
-            if hbitmap_to_rgba(hbm) is .Some(bmp) {
-                return .Some(bmp)
+            if hbitmap_to_rgba(hbm) is .Some(raw) {
+                let orig_w = raw.w
+                let cropped = tight_shell_crop(move raw)
+                if cropped.w == orig_w && best.is_none() {
+                    return .Some(cropped)
+                }
+                if cropped.w > best_side {
+                    best_side = cropped.w
+                    best = .Some(cropped)
+                }
             }
         }
     }
-    .None
+    best
 }
 
 test "icon resources give pixels and a missing url file gives none" {

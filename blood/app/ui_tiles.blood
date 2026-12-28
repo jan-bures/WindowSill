@@ -50,6 +50,8 @@ pub enum TilesMsg {
     MediaAction(str, core.TileAction)
     /// The tooltip of the tile under the pointer, or nothing when the pointer leaves it.
     HoverTip(str)
+    /// Mouse wheel or trackpad scroll forwarded from a tile or group header to the host scroll view.
+    Wheel(f32)
 }
 
 @derive(Copy, Eq, Show)
@@ -838,6 +840,7 @@ priv fn tiles_on_group_menu(mut v: ui.View<TilesMsg>, id: str) {
     v.on_input({ move e =>
         match e.kind {
             .Down { button, .. } => if button is .Right { .Send(TilesMsg.GroupMenu(target.clone(), e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+            .Wheel { dy, precise, .. } => if dy != 0.0 { .Send(TilesMsg.Wheel(if precise { dy * 1.4 } else { dy * 3.4 })) } else { .Pass }
             _ => .Pass
         }
     })
@@ -1023,6 +1026,7 @@ priv fn tiles_on_press(mut v: ui.View<TilesMsg>, press: TilePress, scene: TileSc
             .Down { button, .. } => if button is .Right { .Send(TilesMsg.ContextMenu(target.clone(), e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
             .Move => if quiet { .Pass } else { .Send(TilesMsg.HoverTip(tip.clone())) }
             .Leave => .Send(TilesMsg.HoverTip(""))
+            .Wheel { dy, precise, .. } => if dy != 0.0 { .Send(TilesMsg.Wheel(if precise { dy * 1.4 } else { dy * 3.4 })) } else { .Pass }
             _ => .Pass
         }
     })
@@ -1034,6 +1038,7 @@ priv fn tiles_on_menu(mut v: ui.View<TilesMsg>, id: str) {
     v.on_input({ move e =>
         match e.kind {
             .Down { button, .. } => if button is .Right { .Send(TilesMsg.ContextMenu(target.clone(), e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass }
+            .Wheel { dy, precise, .. } => if dy != 0.0 { .Send(TilesMsg.Wheel(if precise { dy * 1.4 } else { dy * 3.4 })) } else { .Pass }
             _ => .Pass
         }
     })
