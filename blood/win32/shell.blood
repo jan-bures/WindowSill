@@ -158,6 +158,32 @@ pub shareable extern service Shell32 {
         @ptr dir: Option<[u16]>,
         show: i32,
     ) -> i64 = "ShellExecuteW"
+    // Kernel32 calls for reading `.url` files. They live here so that `extract_shell_icon` keeps
+    // its `needs` and its callers do not change.
+    fn url_create_file(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        sec: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> u64 = "CreateFileW"
+    fn url_file_size(file: u64, mut size: i64) -> i32 = "GetFileSizeEx"
+    fn url_read_file(file: u64, @ptr mut buf: [u8], to_read: u32, mut read: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn url_close(h: u64) -> i32 = "CloseHandle"
+    fn url_to_wide(
+        code_page: u32,
+        flags: u32,
+        @ptr src: [u8],
+        src_len: i32,
+        @ptr mut dst: [u16],
+        dst_len: i32,
+    ) -> i32 = "MultiByteToWideChar"
+    fn url_expand(@ptr src: [u16], @ptr mut dst: [u16], size: u32) -> u32 = "ExpandEnvironmentStringsW"
+    fn url_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn url_drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn url_last_error() -> u32 = "GetLastError"
 }
 
 pub shareable extern service Advapi32 {
@@ -298,15 +324,18 @@ pub fn known_folder(id: Guid) -> str needs { Shell32, Ole32, std.Unsafe } {
     s
 }
 
-/// Check fixed local drive path with no traversal, UNC, or colon tricks.
-pub fn fixed_drive(path: str) -> bool needs { Kernel32 } {
+/// True for `X:\...` with no traversal, UNC, or colon tricks. Does not look at the drive.
+priv fn drive_path_shape(path: str) -> bool {
     if path.len() < 3u64 { return false }
     let d = path.byte(0)
     let alpha = (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z')
     if !alpha || path.byte(1) != ':' || path.byte(2) != '\\' { return false }
-    if path[2..path.len()].contains(":") || path.contains("/") || path.contains("\\..") || path.contains("\\.\\") {
-        return false
-    }
+    !path[2..path.len()].contains(":") && !path.contains("/") && !path.contains("\\..") && !path.contains("\\.\\")
+}
+
+/// Check fixed local drive path with no traversal, UNC, or colon tricks.
+pub fn fixed_drive(path: str) -> bool needs { Kernel32 } {
+    if !drive_path_shape(path) { return false }
     let root = to_utf16(path[0..3])
     Kernel32.get_drive_type_w(root) == DRIVE_FIXED
 }
@@ -458,13 +487,299 @@ pub fn read_link_aumid(path: str) -> Option<str> needs {
     .None
 }
 
+// ---------------------------------------------------------------------------
+// `.url` launcher shortcuts (`native/windows.cpp`: `launcher_url` .. `internet_info`)
+// ---------------------------------------------------------------------------
+
+priv const URL_GENERIC_READ: u32 = 0x80000000u32
+priv const URL_FILE_SHARE_READ: u32 = 0x00000001u32
+priv const URL_OPEN_EXISTING: u32 = 3u32
+priv const URL_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000u32
+priv const URL_MAX_BYTES: i64 = 65536i64
+priv const URL_CP_ACP: u32 = 0u32
+priv const URL_MB_ERR_INVALID_CHARS: u32 = 8u32
+priv const URL_ERROR_FILE_NOT_FOUND: u32 = 2u32
+
+/// A validated `[InternetShortcut]` section.
+pub struct UrlShortcut {
+    pub url: str
+    /// `IconFile`, or "" when there is none.
+    pub icon_file: str = ""
+    pub icon_index: i32 = 0i32
+}
+
+/// `iswspace` of the Windows C runtime.
+priv fn url_is_space(c: u32) -> bool {
+    (c >= 0x09u32 && c <= 0x0Du32)
+        || c == 0x20u32
+        || c == 0x85u32
+        || c == 0xA0u32
+        || c == 0x1680u32
+        || c == 0x180Eu32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+/// The characters `GetStringTypeW` reports as `C1_SPACE`, `C1_CNTRL` or `C1_BLANK`.
+priv fn url_is_blank_or_control(c: u32) -> bool {
+    c <= 0x20u32
+        || (c >= 0x7Fu32 && c <= 0xA0u32)
+        || c == 0xADu32
+        || (c >= 0x600u32 && c <= 0x603u32)
+        || c == 0x6DDu32
+        || c == 0x70Fu32
+        || c == 0x1680u32
+        || c == 0x17B4u32
+        || c == 0x17B5u32
+        || c == 0x180Eu32
+        || (c >= 0x2000u32 && c <= 0x200Fu32)
+        || (c >= 0x2028u32 && c <= 0x202Fu32)
+        || (c >= 0x205Fu32 && c <= 0x2064u32)
+        || (c >= 0x206Au32 && c <= 0x206Fu32)
+        || c == 0x3000u32
+        || c == 0xFEFFu32
+        || (c >= 0xFFF9u32 && c <= 0xFFFBu32)
+}
+
+/// True for a URL of a known game launcher, with nothing a shell could misread.
+pub fn launcher_url(url: str) -> bool {
+    let sep = url.find(":") catch { NotFound => return false }
+    if sep + 1u64 >= url.len() { return false }
+    for c in url.chars() {
+        let cp = c.to_u64().to_u32()
+        // `"`, `<`, `>` and `\`
+        if cp == 0x22u32 || cp == 0x3Cu32 || cp == 0x3Eu32 || cp == 0x5Cu32 || url_is_blank_or_control(cp) { return false }
+    }
+    let scheme = url[0..sep].clone()
+    let allowed: [str; 8] = ["steam", "com.epicgames.launcher", "uplay", "battlenet", "xbox", "ea", "gog", "itch"]
+    for name in allowed {
+        if std.text.eq_ignore_ascii_case(scheme, name) { return true }
+    }
+    false
+}
+
+/// `wcstol(value, &end, 10)` that must use up the whole value and fit a C `long`.
+priv fn url_icon_index(value: str) -> Option<i32> {
+    let n: i64 = 0i64
+    let negative = false
+    let signed = false
+    let digits: u64 = 0u64
+    for c in value.chars() {
+        let cp = c.to_u64().to_u32()
+        if cp >= 0x30u32 && cp <= 0x39u32 {
+            n = n * 10i64 + (cp - 0x30u32).to_i64()
+            digits += 1u64
+            if n > 2147483648i64 { return .None }
+        } else if digits != 0u64 || signed {
+            return .None
+        } else if cp == 0x2Bu32 || cp == 0x2Du32 {
+            signed = true
+            negative = cp == 0x2Du32
+        } else if !url_is_space(cp) {
+            return .None
+        }
+    }
+    if digits == 0u64 { return .None }
+    let result = if negative { 0i64 - n } else { n }
+    if result > 2147483647i64 { return .None }
+    .Some(result.to_i32())
+}
+
+/// Parse the text of a `.url` file. Ambiguous or truncated INI data gives `.None`.
+/// `icon_file` is the text of the file: not expanded and not checked on disk.
+pub fn parse_internet(text: str) -> Option<UrlShortcut> {
+    for i in 0..text.len() {
+        if text.byte(i) == 0u8 { return .None }
+    }
+    let url = ""
+    let icon_file = ""
+    let icon_index: i32 = 0i32
+    let section = false
+    let seen = false
+    let index_seen = false
+    for raw in text.split("\n") {
+        let end = if raw.ends_with("\r") { raw.len() - 1u64 } else { raw.len() }
+        let line = raw[0..end].clone()
+        if line.contains("\r") { return .None }
+        if line.is_empty() || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { return .None }
+            section = std.text.eq_ignore_ascii_case(line, "[InternetShortcut]")
+            if section {
+                if seen { return .None }
+                seen = true
+            }
+            continue
+        }
+        let pos = line.find("=") catch { NotFound => return .None }
+        if pos == 0u64 { return .None }
+        let key = line[0..pos].clone()
+        let value = line[pos + 1u64..line.len()].clone()
+        let first: u32 = 0u32
+        let last: u32 = 0u32
+        for c in key.chars() {
+            let cp = c.to_u64().to_u32()
+            if first == 0u32 { first = cp }
+            last = cp
+        }
+        if url_is_space(first) || url_is_space(last) { return .None }
+        if std.text.eq_ignore_ascii_case(key, "URL") {
+            if !section || !url.is_empty() || !launcher_url(value) { return .None }
+            url = value
+        } else if std.text.eq_ignore_ascii_case(key, "IconFile") {
+            if !section || !icon_file.is_empty() || value.is_empty() { return .None }
+            icon_file = value
+        } else if std.text.eq_ignore_ascii_case(key, "IconIndex") {
+            if !section || index_seen { return .None }
+            let .Some(number) = url_icon_index(value) else { return .None }
+            icon_index = number
+            index_seen = true
+        }
+    }
+    if url.is_empty() { return .None }
+    .Some(UrlShortcut { url, icon_file, icon_index })
+}
+
+/// `local_attrs` through `Shell32`.
+priv fn url_local_attrs(path: str) -> u32 needs { Shell32 } {
+    if !drive_path_shape(path) { return INVALID_FILE_ATTRIBUTES }
+    if Shell32.url_drive_type(to_utf16(path[0..3])) != DRIVE_FIXED { return INVALID_FILE_ATTRIBUTES }
+    let bad = FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    let n = path.len()
+    let attrs = INVALID_FILE_ATTRIBUTES
+    loop (i: u64 = 3u64) {
+        if i >= n { break attrs }
+        let next_sep = path.find_from("\\", i) catch { NotFound => n }
+        attrs = Shell32.url_attributes(to_utf16(path[0..next_sep]))
+        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & bad) != 0u32 { break INVALID_FILE_ATTRIBUTES }
+        if next_sep >= n { break attrs }
+        continue(next_sep + 1u64)
+    }
+}
+
+priv fn url_local_file(path: str) -> bool needs { Shell32 } {
+    let a = url_local_attrs(path)
+    a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0u32
+}
+
+/// Check an expanded `IconFile`. `.Some("")` when the file is gone from a real local folder, as
+/// after a launcher removed its artwork. `.None` refuses the shortcut.
+priv fn url_icon_source(path: str) -> Option<str> needs { Shell32 } {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        // `"`, `*`, `<`, `>`, `?` and `|`
+        if b == 0x22u8 || b == 0x2Au8 || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x3Fu8 || b == 0x7Cu8 { return .None }
+    }
+    if url_local_file(path) { return .Some(path.clone()) }
+    if !drive_path_shape(path) { return .None }
+    let cut = std.text.rfind(path, "\\") catch { NotFound => return .None }
+    let parent = url_local_attrs(path[0..cut])
+    if parent == INVALID_FILE_ATTRIBUTES || (parent & FILE_ATTRIBUTE_DIRECTORY) == 0u32 { return .None }
+    if Shell32.url_attributes(to_utf16(path)) != INVALID_FILE_ATTRIBUTES { return .None }
+    if Shell32.url_last_error() != URL_ERROR_FILE_NOT_FOUND { return .None }
+    .Some("")
+}
+
+/// `parse_internet`, then expand and check `IconFile`.
+priv fn url_check(text: str) -> Option<UrlShortcut> needs { Shell32 } {
+    let .Some(info) = parse_internet(text) else { return .None }
+    if info.icon_file.is_empty() { return .Some(info) }
+    let dst = Vec.filled(32768u64, 0u16)
+    let n = Shell32.url_expand(to_utf16(info.icon_file), mut dst, 32768u32)
+    if n == 0u32 || n > 32768u32 { return .None }
+    let .Some(icon) = url_icon_source(from_utf16(dst)) else { return .None }
+    .Some(UrlShortcut { url: info.url.clone(), icon_file: icon, icon_index: info.icon_index })
+}
+
+/// The texts a `.url` file can stand for, best first. Without a byte order mark the file is in
+/// the ANSI code page, as Windows itself reads it, and UTF-8 is only the second guess.
+priv fn url_texts(raw: [u8]) -> Vec<str> needs { Shell32 } {
+    let out: Vec<str> = []
+    let n = raw.len()
+    if n >= 2u64 && raw[0] == 0xFFu8 && raw[1] == 0xFEu8 {
+        if n % 2u64 != 0u64 { return out }
+        let units: Vec<u16> = Vec.with_capacity(n / 2u64)
+        for i in 1u64..n / 2u64 {
+            let u = raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8u16)
+            // `from_utf16` would stop here and hide the rest of the file.
+            if u == 0u16 { return out }
+            units.push(u)
+        }
+        out.push(from_utf16(units))
+        return out
+    }
+    let marked = n >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8
+    let ascii = true
+    for b in raw {
+        if b == 0u8 { return out }
+        if b >= 0x80u8 { ascii = false }
+    }
+    if !marked && !ascii {
+        let wide = Vec.filled(n + 1u64, 0u16)
+        let len = Shell32.url_to_wide(URL_CP_ACP, URL_MB_ERR_INVALID_CHARS, raw, n.to_i32(), mut wide, n.to_i32())
+        if len > 0i32 { out.push(from_utf16(wide)) }
+    }
+    let start: u64 = if marked { 3u64 } else { 0u64 }
+    let utf8 = std.bytes.to_str(raw[start..n]) catch { _ => return out }
+    out.push(utf8)
+    out
+}
+
+/// The bytes of a local `.url` file of 1 to 65536 bytes.
+priv fn url_file_bytes(path: str) -> Option<Vec<u8>> needs { Shell32 } {
+    if !ends_with_ci(path, ".url") || !url_local_file(path) { return .None }
+    let file = Shell32.url_create_file(
+        to_utf16(path),
+        URL_GENERIC_READ,
+        URL_FILE_SHARE_READ,
+        0u64,
+        URL_OPEN_EXISTING,
+        URL_FILE_FLAG_OPEN_REPARSE_POINT,
+        0u64,
+    )
+    if file == INVALID_HANDLE_VALUE { return .None }
+    defer { let _ = Shell32.url_close(file) }
+    let size: i64 = 0i64
+    if Shell32.url_file_size(file, mut size) == 0i32 || size <= 0i64 || size > URL_MAX_BYTES { return .None }
+    let buf = Vec.filled(size.to_u64(), 0u8)
+    let read: u32 = 0u32
+    if Shell32.url_read_file(file, mut buf, size.to_u32(), mut read, 0u64) == 0i32 || read != size.to_u32() {
+        return .None
+    }
+    .Some(buf)
+}
+
+/// Read and validate a `.url` launcher shortcut. `icon_file` is an existing local file or "".
+pub fn read_url_shortcut(path: str) -> Option<UrlShortcut> needs { Shell32 } {
+    let .Some(raw) = url_file_bytes(path) else { return .None }
+    for text in url_texts(raw) {
+        if url_check(text) is .Some(info) {
+            return .Some(info)
+        }
+    }
+    .None
+}
+
+/// Catalog identity of a `.url` launcher shortcut: "url:" and the URL, as `native/windows.cpp`.
+pub fn read_url_identity(path: str) -> Option<str> needs { Shell32 } {
+    let .Some(info) = read_url_shortcut(path) else { return .None }
+    .Some("url:${info.url}")
+}
+
 priv fn walk_shortcuts(
     root: str,
     kind: i32,
     local_apps_root: str,
     depth: u32,
     mut out: Vec<RawCatalogEntry>,
-) needs { Kernel32, Kernel32Fs, Ole32, ComCall, ComShellCall, Msi, std.Unsafe } {
+) needs { Kernel32, Kernel32Fs, Shell32, Ole32, ComCall, ComShellCall, Msi, std.Unsafe } {
     if depth > 24u32 || local_attrs(root) == INVALID_FILE_ATTRIBUTES { return }
     let pat = to_utf16("$root\\*")
     let data = Win32FindDataW {}
@@ -480,6 +795,11 @@ priv fn walk_shortcuts(
                 walk_shortcuts(full, kind, local_apps_root, depth + 1u32, mut out)
             } else if ends_with_ci(name, ".lnk") && name.len() > 4u64 {
                 if read_lnk_identity(full, local_apps_root) is .Some(identity) {
+                    let stem = name[0..name.len() - 4].clone()
+                    out.push(RawCatalogEntry { kind, name: stem, path: full, identity })
+                }
+            } else if ends_with_ci(name, ".url") && name.len() > 4u64 {
+                if read_url_identity(full) is .Some(identity) {
                     let stem = name[0..name.len() - 4].clone()
                     out.push(RawCatalogEntry { kind, name: stem, path: full, identity })
                 }
@@ -855,6 +1175,14 @@ test "live catalog enumeration finds YT-DLP GUI and passive watcher opens cleanl
             let (entries, status) = enumerate_catalog()
             assert status == 0i32
             assert entries.len() > 20u64
+            for e in entries {
+                if ends_with_ci(e.path, ".url") {
+                    assert e.identity.starts_with("url:")
+                    assert launcher_url(e.identity[4..e.identity.len()].clone())
+                } else {
+                    assert !e.identity.starts_with("url:")
+                }
+            }
             let watch = CatalogWatch.open()
             assert watch.is_some()
             if move watch is .Some(w) {
@@ -863,6 +1191,102 @@ test "live catalog enumeration finds YT-DLP GUI and passive watcher opens cleanl
             let uname = user_display_name()
             assert !uname.is_empty()
         }
+    }
+}
+
+/// `fm_check_internet`: the text is accepted and has this identity.
+priv fn url_accepts(text: str, expected: str) -> bool needs { Shell32 } {
+    let .Some(info) = url_check(text) else { return false }
+    "url:${info.url}" == expected
+}
+
+test "internet shortcuts require one exact launcher url" {
+    provide { Shell32 } {
+        let good: [str; 9] = ["steam", "com.epicgames.launcher", "uplay", "battlenet", "xbox", "ea", "gog", "itch", "STEAM"]
+        for scheme in good {
+            assert url_accepts("[InternetShortcut]\r\nURL=$scheme://run/1\r\n", "url:$scheme://run/1")
+        }
+        let bad: [str; 9] = ["file", "javascript", "data", "vbscript", "ms-msdt", "cmd", "http", "https", "steam.extension"]
+        for scheme in bad {
+            assert !url_accepts("[InternetShortcut]\r\nURL=$scheme://run/1\r\n", "url:$scheme://run/1")
+        }
+        let text = "[InternetShortcut]\nURL=steam://run/1"
+        assert url_accepts(text, "url:steam://run/1")
+        assert !url_accepts(text, "url:steam://run/2")
+        let suffixes: [str; 7] = [
+            " ",
+            "\t",
+            "\nURL=file:///sample",
+            "\n[InternetShortcut]\nURL=steam://run/1",
+            "\nIconFile=\\\\server\\bad.ico",
+            "\nIconFile=relative.ico",
+            "\nIconIndex=1x",
+        ]
+        for suffix in suffixes {
+            assert url_check("$text$suffix").is_none()
+        }
+        let space: [u16; 2] = [0xA0u16, 0u16]
+        let nbsp = from_utf16(space)
+        assert url_check("$text$nbsp").is_none()
+    }
+}
+
+test "launcher urls refuse characters a shell could misread" {
+    assert launcher_url("steam://rungameid/1836560")
+    assert launcher_url("com.epicgames.launcher://apps/a%3Ab?action=launch&silent=true")
+    assert !launcher_url("steam:") && !launcher_url(":run") && !launcher_url("steam") && !launcher_url("")
+    assert !launcher_url("steam://a b") && !launcher_url("steam://a\"b") && !launcher_url("steam://a\\b")
+    assert !launcher_url("steam://<b") && !launcher_url("steam://b>")
+}
+
+test "internet shortcut ini rules" {
+    // The layout Steam writes, with a section of the shell before its own.
+    let steam = parse_internet("[{000214A0-0000-0000-C000-000000000046}]\r\nProp3=19,0\r\n[InternetShortcut]\r\nIDList=\r\nIconIndex=0\r\nURL=steam://rungameid/1\r\nIconFile=C:\\a.ico\r\n")
+    assert steam.is_some()
+    if steam is .Some(s) {
+        assert s.url == "steam://rungameid/1" && s.icon_file == "C:\\a.ico" && s.icon_index == 0i32
+    }
+    assert parse_internet("; note\n[internetshortcut]\nurl=steam://run/1").is_some()
+    assert parse_internet("URL=steam://run/1").is_none()
+    assert parse_internet("[InternetShortcut]\n").is_none()
+    assert parse_internet("[InternetShortcut\nURL=steam://run/1").is_none()
+    assert parse_internet("[InternetShortcut]\nURL =steam://run/1").is_none()
+    assert parse_internet("[InternetShortcut]\n URL=steam://run/1").is_none()
+    assert parse_internet("[InternetShortcut]\nURL=steam://run/1\nno value").is_none()
+    assert parse_internet("[InternetShortcut]\nURL=steam://run/1\n[Other]\nIconIndex=1").is_none()
+    assert url_icon_index("-12") == .Some(-12i32)
+    assert url_icon_index(" +7") == .Some(7i32)
+    assert url_icon_index("2147483647") == .Some(2147483647i32)
+    assert url_icon_index("2147483648").is_none()
+    assert url_icon_index("").is_none() && url_icon_index("-").is_none() && url_icon_index("1 ").is_none()
+}
+
+test "url files are read as utf-16, utf-8 and ansi" {
+    provide { Shell32 } {
+        let text = "[InternetShortcut]\r\nURL=steam://run/1\r\n"
+        let plain = std.bytes.of_str(text)
+        let from_plain = url_texts(plain)
+        assert from_plain.len() == 1u64 && from_plain[0] == text
+        let marked: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+        for b in plain { marked.push(b) }
+        let from_marked = url_texts(marked)
+        assert from_marked.len() == 1u64 && from_marked[0] == text
+        let wide: Vec<u8> = [0xFFu8, 0xFEu8]
+        for b in plain {
+            wide.push(b)
+            wide.push(0u8)
+        }
+        let from_wide = url_texts(wide)
+        assert from_wide.len() == 1u64 && from_wide[0] == text
+        // Cut in the middle of a character.
+        wide.push(0x41u8)
+        assert url_texts(wide).is_empty()
+        // Without a mark, UTF-8 beyond ASCII stays possible as the last guess.
+        let accent: Vec<u8> = [0xC4u8, 0x8Du8]
+        let texts = url_texts(accent)
+        assert !texts.is_empty()
+        let last = std.bytes.of_str(texts[texts.len() - 1u64])
+        assert last.len() == 2u64 && last[0] == 0xC4u8 && last[1] == 0x8Du8
     }
 }
 

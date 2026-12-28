@@ -49,8 +49,20 @@ pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
 pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33u32
 pub const DWMWA_BORDER_COLOR: u32 = 34u32
 pub const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38u32
+pub const DWMSBT_NONE: u32 = 1u32
 pub const DWMSBT_TRANSIENTWINDOW: u32 = 3u32 // Acrylic
 pub const DWMSBT_MAINWINDOW: u32 = 2u32 // Mica
+
+/// Border color that draws no border.
+pub const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFEu32
+pub const ACCENT_DISABLED: i32 = 0i32
+pub const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4i32
+priv const TB_WCA_ACCENT_POLICY: i32 = 19i32
+priv const TB_ACCENT_POLICY_BYTES: u64 = 16u64
+priv const TB_LMEM_ZEROINIT: u32 = 0x0040u32
+priv const TB_IDC_ARROW: u64 = 32512u64
+priv const TB_IDC_IBEAM: u64 = 32513u64
+priv const TB_MAX_WORK_AREA_REPAIRS: u32 = 5u32
 
 pub const DWM_TNP_RECTDESTINATION: u32 = 0x00000001u32
 pub const DWM_TNP_OPACITY: u32 = 0x00000004u32
@@ -220,6 +232,26 @@ pub shareable extern service User32Win {
     fn attach_thread_input(from: u32, to: u32, attach: i32) -> i32 = "AttachThreadInput"
     fn switch_to_this_window(hwnd: u64, alt_tab: i32) = "SwitchToThisWindow"
     fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
+    // `name` is one of the `IDC_` numbers, which Windows takes in place of a string.
+    fn load_cursor_w(instance: u64, name: u64) -> u64 = "LoadCursorW"
+    fn set_cursor(cursor: u64) -> u64 = "SetCursor"
+    // Backdrop sibling window behind `WS_EX_NOREDIRECTIONBITMAP` cards.
+    fn create_window_ex_w(
+        ex_style: u32,
+        @ptr cls: [u16],
+        @ptr title: [u16],
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: u64,
+        menu: u64,
+        instance: u64,
+        param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn register_class_w(mut wc: WndClassW) -> u16 = "RegisterClassW"
 }
 
 pub shareable extern service Shell32Bar {
@@ -290,10 +322,47 @@ pub shareable extern service PowrProf {
     ) -> i32 = "RegGetValueW"
 }
 
+@repr(C) @derive(Copy)
+pub struct WndClassW {
+    pub style: u32 = 0u32
+    pub _pad0: u32 = 0u32
+    pub wnd_proc: u64 = 0u64
+    pub cls_extra: i32 = 0i32
+    pub wnd_extra: i32 = 0i32
+    pub instance: u64 = 0u64
+    pub icon: u64 = 0u64
+    pub cursor: u64 = 0u64
+    pub bg: u64 = 0u64
+    pub menu_name: u64 = 0u64
+    pub class_name: u64 = 0u64
+}
+
+@repr(C) @derive(Copy)
+pub struct DwmMargins {
+    pub left: i32 = 0i32
+    pub right: i32 = 0i32
+    pub top: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
 pub shareable extern service DwmEx {
     fn dwm_get_window_attribute_u32(hwnd: u64, attr: u32, mut val: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
-    fn dwm_set_window_attribute_u32(hwnd: u64, attr: u32, val: u32, size: u32) -> i32 = "DwmSetWindowAttribute"
+    // `mut`, because Windows takes the address of the value. Passed by value, every call fails with
+    // ERROR_NOACCESS.
+    fn dwm_set_window_attribute_u32(hwnd: u64, attr: u32, mut val: u32, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn dwm_extend_frame_into_client_area(hwnd: u64, mut margins: DwmMargins) -> i32 = "DwmExtendFrameIntoClientArea"
     fn dwm_update_thumbnail_properties(thumb: u64, props: DwmThumbnailProperties) -> i32 = "DwmUpdateThumbnailProperties"
+    // For `apply_acrylic`. They live here so that `apply_window_chrome` keeps its `needs` and its
+    // callers do not change.
+    fn accent_module(@ptr name: [u16]) -> u64 = "GetModuleHandleW"
+    fn accent_module_self(name: u64) -> u64 = "GetModuleHandleW"
+    fn accent_proc_address(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn accent_alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn accent_free(mem: u64) -> u64 = "LocalFree"
+    fn accent_store(dst: u64, mut policy: AccentPolicy, bytes: u64) = "RtlMoveMemory"
+    fn accent_copy_u16(dst: u64, @ptr src: [u16], bytes: u64) = "RtlMoveMemory"
+    // SetWindowCompositionAttribute has no import library, so it is resolved at run time.
+    @indirect fn set_composition_attribute(fp: u64, hwnd: u64, mut data: WindowCompositionAttribData) -> i32
 }
 
 pub struct LiveWindow {
@@ -353,14 +422,293 @@ pub fn read_battery() -> BatteryReading needs { Kernel32Sys } {
     }
 }
 
-/// Apply Windows 11 dark mode, rounded corners, and Acrylic/Mica backdrop to a window HWND.
+/// Apply Windows 11 dark mode, rounded corners, and the Acrylic backdrop to a window HWND
+/// (`native/taskbar.cpp::tb_apply_acrylic`).
 pub fn apply_window_chrome(hwnd: u64, dark: bool, corner_pref: u32, acrylic: bool) needs { DwmEx } {
     if hwnd == 0u64 { return }
-    let dark_val: u32 = if dark { 1u32 } else { 0u32 }
-    let _ = DwmEx.dwm_set_window_attribute_u32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_val, 4u32)
-    let _ = DwmEx.dwm_set_window_attribute_u32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corner_pref, 4u32)
-    let backdrop: u32 = if acrylic { DWMSBT_TRANSIENTWINDOW } else { 1u32 }
-    let _ = DwmEx.dwm_set_window_attribute_u32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop, 4u32)
+    let _ = tb_set_dwm(hwnd, DWMWA_EXCLUDED_FROM_PEEK, 1u32)
+    let _ = tb_set_dwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, if dark { 1u32 } else { 0u32 })
+    let _ = tb_set_dwm(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corner_pref)
+    let _ = tb_set_dwm(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)
+    // The system backdrop is flat grey behind a window without a caption. The accent does the blur.
+    let _ = tb_set_dwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE)
+    let _ = apply_acrylic(hwnd, dark, acrylic)
+}
+
+priv fn tb_set_dwm(hwnd: u64, attr: u32, value: u32) -> bool needs { DwmEx } {
+    let val = value
+    DwmEx.dwm_set_window_attribute_u32(hwnd, attr, mut val, 4u32) >= 0i32
+}
+
+/// The accent that reproduces the acrylic of WinUI. The tint is AABBGGRR.
+priv fn tb_accent_policy(dark: bool, on: bool) -> AccentPolicy {
+    if !on { return AccentPolicy { state: ACCENT_DISABLED } }
+    AccentPolicy {
+        state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+        flags: 2i32,
+        tint: if dark { 0xD92C2C2Cu32 } else { 0xD9FCFCFCu32 },
+    }
+}
+
+/// Turn the acrylic blur behind a window on or off (`native/taskbar.cpp::blurBehind`).
+pub fn apply_acrylic(hwnd: u64, dark: bool, on: bool) -> bool needs { DwmEx } {
+    if hwnd == 0u64 { return false }
+    let user32 = DwmEx.accent_module(to_utf16("user32.dll"))
+    if user32 == 0u64 { return false }
+    let name = std.bytes.of_str("SetWindowCompositionAttribute")
+    name.push(0u8)
+    let accent_fn = DwmEx.accent_proc_address(user32, name)
+    if accent_fn == 0u64 { return false }
+    // The attribute holds a raw pointer, so the policy needs memory Blood does not free early.
+    let mem = DwmEx.accent_alloc(TB_LMEM_ZEROINIT, TB_ACCENT_POLICY_BYTES)
+    if mem == 0u64 { return false }
+    defer { let _ = DwmEx.accent_free(mem) }
+    let pol = tb_accent_policy(dark, on)
+    DwmEx.accent_store(mem, mut pol, TB_ACCENT_POLICY_BYTES)
+    let data = WindowCompositionAttribData { attrib: TB_WCA_ACCENT_POLICY, data: mem, size: TB_ACCENT_POLICY_BYTES }
+    DwmEx.set_composition_attribute(accent_fn, hwnd, mut data) != 0i32
+}
+
+/// Click-through `WS_POPUP` sibling placed immediately behind a `WS_EX_NOREDIRECTIONBITMAP`
+/// DirectComposition card so `SetWindowCompositionAttribute` renders true Windows 11 Acrylic blur.
+@derive(Copy)
+pub struct BackdropSlot {
+    pub hwnd: u64 = 0u64
+    pub dark: bool = false
+    pub visible: bool = false
+    pub rect: Rect = Rect {}
+    pub owner: u64 = 0u64
+}
+
+/// Ensure the brush-less `WindowSillAcrylic` backdrop class is registered (`hbrBackground = NULL`,
+/// `lpfnWndProc = DefWindowProcW`) so `WM_PAINT` never paints opaque white over Acrylic blur.
+priv fn tb_ensure_acrylic_class() -> u64 needs { User32Win, DwmEx } {
+    let hinst = DwmEx.accent_module_self(0u64)
+    let user32 = DwmEx.accent_module(to_utf16("user32.dll"))
+    if user32 == 0u64 { return 0u64 }
+    let proc_name = std.bytes.of_str("DefWindowProcW")
+    proc_name.push(0u8)
+    let def_proc = DwmEx.accent_proc_address(user32, proc_name)
+    if def_proc == 0u64 { return 0u64 }
+    let cls_w = to_utf16("WindowSillAcrylic")
+    let cls_bytes = cls_w.len() * 2u64
+    let cls_mem = DwmEx.accent_alloc(TB_LMEM_ZEROINIT, cls_bytes)
+    if cls_mem == 0u64 { return 0u64 }
+    defer { let _ = DwmEx.accent_free(cls_mem) }
+    DwmEx.accent_copy_u16(cls_mem, cls_w, cls_bytes)
+    let wc = WndClassW {
+        wnd_proc: def_proc,
+        instance: hinst,
+        bg: 0u64,
+        class_name: cls_mem,
+    }
+    let _ = User32Win.register_class_w(mut wc)
+    hinst
+}
+
+pub fn backdrop_sync(mut slot: BackdropSlot, owner: u64, show: bool, dark: bool) needs { User32Win, DwmEx } {
+    let want = show && owner != 0u64 && User32Win.is_window_visible(owner) != 0i32
+    let r = Rect {}
+    if want {
+        if User32Win.get_window_rect(owner, mut r) == 0i32 || r.right <= r.left || r.bottom <= r.top {
+            want = false
+        }
+    }
+    if !want {
+        if slot.hwnd != 0u64 && slot.visible {
+            let _ = User32Win.show_window(slot.hwnd, SW_HIDE)
+            slot.visible = false
+        }
+        return
+    }
+    let fresh = false
+    if slot.hwnd == 0u64 || User32Win.is_window(slot.hwnd) == 0i32 {
+        let hinst = tb_ensure_acrylic_class()
+        // WS_EX_TOPMOST (0x8) | WS_EX_TRANSPARENT (0x20) | WS_EX_TOOLWINDOW (0x80) | WS_EX_NOACTIVATE (0x08000000)
+        // Intentionally omits WS_EX_NOREDIRECTIONBITMAP so ACCENT_ENABLE_ACRYLICBLURBEHIND works.
+        let h = User32Win.create_window_ex_w(
+            0x080000A8u32,
+            to_utf16("WindowSillAcrylic"),
+            to_utf16(""),
+            0x80000000u32,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            0u64,
+            0u64,
+            hinst,
+            0u64,
+        )
+        if h == 0u64 { return }
+        slot.hwnd = h
+        fresh = true
+    }
+    if fresh || slot.dark != dark {
+        let margins = DwmMargins {}
+        let _ = DwmEx.dwm_extend_frame_into_client_area(slot.hwnd, mut margins)
+        apply_window_chrome(slot.hwnd, dark, 2u32, true)
+        slot.dark = dark
+    }
+    let changed = fresh || !slot.visible || slot.owner != owner
+        || slot.rect.left != r.left || slot.rect.top != r.top
+        || slot.rect.right != r.right || slot.rect.bottom != r.bottom
+        || User32Win.get_window(owner, GW_HWNDNEXT) != slot.hwnd
+    if changed {
+        // Passing `owner` as `hwndInsertAfter` places the backdrop directly behind `owner` in Z-order.
+        let _ = User32Win.set_window_pos(
+            slot.hwnd,
+            owner,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        slot.rect = r
+        slot.owner = owner
+        slot.visible = true
+    }
+}
+
+/// Find the Win32 `HWND` of a top-level `BloodUiWindowClass` window belonging to this process
+/// with exact `title`. `ui.app.Runner.window_handle` returns `ui`'s opaque host pointer rather
+/// than the Win32 `HWND`, so Win32 APIs (`SHAppBarMessage`, `SetWindowPos`, `PostMessageW`,
+/// `DwmSetWindowAttribute`, etc.) must resolve the real `HWND` through this helper.
+pub fn find_own_window(title: str) -> u64 needs { User32Win, Kernel32 } {
+    if title.is_empty() { return 0u64 }
+    let me = Kernel32.get_current_process_id()
+    let title_buf = Vec.filled(128u64, 0u16)
+    let cls_buf = Vec.filled(64u64, 0u16)
+    let h = User32Win.get_top_window(0u64)
+    loop () {
+        if h == 0u64 { return 0u64 }
+        let pid: u32 = 0u32
+        let _ = User32Win.get_window_thread_process_id(h, mut pid)
+        if pid == me {
+            let tn = User32Win.get_window_text_w(h, mut title_buf, 128i32)
+            if tn > 0i32 && from_utf16(title_buf[0..tn.to_u64()]) == title {
+                let cn = User32Win.get_class_name_w(h, mut cls_buf, 64i32)
+                if cn > 0i32 && from_utf16(cls_buf[0..cn.to_u64()]) == "BloodUiWindowClass" {
+                    return h
+                }
+            }
+        }
+        h = User32Win.get_window(h, GW_HWNDNEXT)
+        continue()
+    }
+    0u64
+}
+
+pub fn backdrop_destroy(mut slot: BackdropSlot) needs { User32Win } {
+    if slot.hwnd != 0u64 {
+        let _ = User32Win.destroy_window(slot.hwnd)
+        slot.hwnd = 0u64
+        slot.visible = false
+    }
+}
+
+/// Remove `WS_EX_NOACTIVATE` from an `OverlayHud` window so it can take keyboard focus and
+/// receive activation/deactivation events while keeping its transparent DirectComposition surface.
+pub fn allow_activation(hwnd: u64) needs { User32Win } {
+    if hwnd == 0u64 { return }
+    let ex = User32Win.get_window_long_ptr_w(hwnd, GWL_EXSTYLE)
+    if (ex & WS_EX_NOACTIVATE) != 0i64 {
+        let _ = User32Win.set_window_long_ptr_w(hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE)
+    }
+}
+
+/// Show the text cursor, or the arrow. Windows resets the cursor on the next mouse move that a
+/// window answers itself, so call this again while the pointer is over the text field.
+pub fn set_text_cursor(ibeam: bool) needs { User32Win } {
+    let cursor = User32Win.load_cursor_w(0u64, if ibeam { TB_IDC_IBEAM } else { TB_IDC_ARROW })
+    if cursor != 0u64 { let _ = User32Win.set_cursor(cursor) }
+}
+
+// ---------------------------------------------------------------------------
+// AppBar work area
+// ---------------------------------------------------------------------------
+
+/// The bars that reserve screen space. Call `appbar_undock_all` before the process ends.
+pub struct AppBarState {
+    pub registered: Set<u64> = Set.new()
+    /// The reservation each bar was last given.
+    pub rects: Map<u64, Rect> = Map.new()
+    /// Failed repairs in a row.
+    pub repairs: Map<u64, u32> = Map.new()
+    /// Message Windows sends to a bar for `ABN_` notices.
+    pub callback_msg: u32 = 0x8001u32
+}
+
+/// Windows can forget a reservation, for example when a monitor comes back. Gives up after five
+/// tries (`native/taskbar.cpp::tb_work_area_needs_repair`).
+pub fn appbar_work_area_needs_repair(work: Rect, target: Rect, attempts: u32) -> bool {
+    work.bottom > target.top && attempts < TB_MAX_WORK_AREA_REPAIRS
+}
+
+/// Reserve `target` at the bottom of its monitor for `hwnd`, so that maximized windows end above it.
+/// `work` is the monitor's current work area. `restart` means Explorer has just started again.
+/// Without `replacing`, any reservation is given back. False when Windows refuses; the next call
+/// tries again. Windows updates the work area a moment later, so do not call this on every frame.
+pub fn appbar_dock(
+    mut st: AppBarState,
+    hwnd: u64,
+    target: Rect,
+    work: Rect,
+    replacing: bool,
+    restart: bool,
+) -> bool needs { Shell32Bar } {
+    if hwnd == 0u64 { return false }
+    if !replacing {
+        appbar_undock(mut st, hwnd)
+        return true
+    }
+    let add = st.registered.insert(hwnd)
+    let attempts = st.repairs.lookup(hwnd) ?? 0u32
+    let repair = !restart && !add && appbar_work_area_needs_repair(work, target, attempts)
+    if repair {
+        st.repairs.insert(hwnd, attempts + 1u32)
+    } else if restart || work.bottom <= target.top {
+        let _ = st.repairs.remove(hwnd)
+    }
+    if add || restart || repair {
+        if repair { tb_appbar_remove(hwnd) }
+        let fresh = AppBarData { hwnd, callback_msg: st.callback_msg }
+        if Shell32Bar.sh_app_bar_message(ABM_NEW, mut fresh) == 0u64 && (add || repair) {
+            let _ = st.registered.remove(hwnd)
+            let _ = st.rects.remove(hwnd)
+            return false
+        }
+        let _ = st.rects.remove(hwnd)
+    }
+    if st.rects.lookup(hwnd) == .Some(target) { return true }
+    let data = AppBarData { hwnd, callback_msg: st.callback_msg, edge: ABE_BOTTOM, rc: target }
+    if Shell32Bar.sh_app_bar_message(ABM_QUERYPOS, mut data) == 0u64 { return false }
+    // Keep the requested edge even if an auto-hide bar owns a thin strip.
+    data.rc.top = std.num.min(data.rc.bottom, target.top)
+    if Shell32Bar.sh_app_bar_message(ABM_SETPOS, mut data) == 0u64 { return false }
+    st.rects.insert(hwnd, target)
+    true
+}
+
+priv fn tb_appbar_remove(hwnd: u64) needs { Shell32Bar } {
+    let data = AppBarData { hwnd }
+    let _ = Shell32Bar.sh_app_bar_message(ABM_REMOVE, mut data)
+}
+
+/// Give back the reservation of one bar, for example of a disconnected monitor.
+pub fn appbar_undock(mut st: AppBarState, hwnd: u64) needs { Shell32Bar } {
+    if st.registered.remove(hwnd) { tb_appbar_remove(hwnd) }
+    let _ = st.rects.remove(hwnd)
+    let _ = st.repairs.remove(hwnd)
+}
+
+/// Give back every reservation.
+pub fn appbar_undock_all(mut st: AppBarState) needs { Shell32Bar } {
+    for hwnd in st.registered.items_view() { tb_appbar_remove(hwnd) }
+    st.registered = Set.new()
+    st.rects = Map.new()
+    st.repairs = Map.new()
 }
 
 /// Query primary monitor bounds & work area.
@@ -800,10 +1148,127 @@ test "the account picture is an absolute path to a picture, or nothing" {
     }
 }
 
+test "work area repair stops at the retry cap" {
+    let target = Rect { left: 0i32, top: 1026i32, right: 1920i32, bottom: 1080i32 }
+    let unreserved = Rect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1080i32 }
+    let reserved = Rect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1026i32 }
+    let tighter = Rect { left: 0i32, top: 0i32, right: 1920i32, bottom: 978i32 }
+    for attempts in 0u32..5u32 {
+        assert appbar_work_area_needs_repair(unreserved, target, attempts)
+    }
+    assert !appbar_work_area_needs_repair(unreserved, target, 5u32)
+    assert !appbar_work_area_needs_repair(reserved, target, 0u32)
+    assert !appbar_work_area_needs_repair(tighter, target, 0u32)
+}
+
+test "an appbar state without bars asks nothing of the shell" {
+    provide { Shell32Bar } {
+        let st = AppBarState {}
+        let r = Rect { left: 0i32, top: 1026i32, right: 1920i32, bottom: 1080i32 }
+        assert st.callback_msg == 0x8001u32
+        assert !appbar_dock(mut st, 0u64, r, r, true, false)
+        assert appbar_dock(mut st, 0x7FFFFFF1u64, r, r, false, false)
+        appbar_undock(mut st, 0x7FFFFFF1u64)
+        appbar_undock_all(mut st)
+        assert st.registered.is_empty()
+    }
+}
+
+test "backdrop_sync creates and hides an acrylic sibling window" {
+    provide { std.Unsafe } {
+        provide { User32Win, DwmEx } {
+            let dummy = User32Win.create_window_ex_w(
+                0x080000A8u32,
+                to_utf16("Static"),
+                to_utf16(""),
+                0x80000000u32,
+                -2000i32,
+                -2000i32,
+                64i32,
+                64i32,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+            )
+            assert dummy != 0u64
+            defer { let _ = User32Win.destroy_window(dummy) }
+            let _ = User32Win.show_window(dummy, SW_SHOW)
+            let slot = BackdropSlot {}
+            backdrop_sync(mut slot, dummy, true, false)
+            assert slot.hwnd != 0u64 && slot.visible && slot.owner == dummy
+            assert apply_acrylic(slot.hwnd, false, true)
+            backdrop_sync(mut slot, dummy, false, false)
+            assert !slot.visible
+            backdrop_destroy(mut slot)
+            assert slot.hwnd == 0u64
+        }
+    }
+}
+
+test "appbar_dock registers and reserves work area then undocks cleanly" {
+    provide { std.Unsafe } {
+        provide { User32Win, Shell32Bar } {
+            let dummy = User32Win.create_window_ex_w(
+                0x08000088u32,
+                to_utf16("Static"),
+                to_utf16(""),
+                0x80000000u32,
+                0i32,
+                1026i32,
+                1920i32,
+                54i32,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+            )
+            assert dummy != 0u64
+            let st = AppBarState {}
+            defer {
+                appbar_undock_all(mut st)
+                let _ = User32Win.destroy_window(dummy)
+            }
+            let .Some(mi) = primary_monitor_info() else { assert false; return }
+            let target = Rect {
+                left: mi.rc_monitor.left,
+                top: mi.rc_monitor.bottom - 54i32,
+                right: mi.rc_monitor.right,
+                bottom: mi.rc_monitor.bottom,
+            }
+            let ok = appbar_dock(mut st, dummy, target, mi.rc_work, true, true)
+            assert ok
+            assert st.registered.contains(dummy)
+            if primary_monitor_info() is .Some(after) {
+                assert after.rc_work.bottom <= target.top
+            }
+        }
+    }
+}
+
+test "acrylic tints and a missing window" {
+    let dark = tb_accent_policy(true, true)
+    assert dark.state == 4i32 && dark.flags == 2i32 && dark.tint == 0xD92C2C2Cu32
+    assert tb_accent_policy(false, true).tint == 0xD9FCFCFCu32
+    assert tb_accent_policy(true, false).state == 0i32 && tb_accent_policy(true, false).tint == 0u32
+    provide { std.Unsafe } {
+        provide { DwmEx } {
+            assert !apply_acrylic(0u64, true, true)
+            // No window has this handle.
+            assert !apply_acrylic(0x7FFFFFF1u64, true, true)
+            assert !tb_set_dwm(0x7FFFFFF1u64, DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32)
+        }
+    }
+}
+
 test "taskbar win32 layouts match the C headers" {
+    assert std.mem.size_of<AppBarData>() == 48u64
+    assert std.mem.size_of<AccentPolicy>() == TB_ACCENT_POLICY_BYTES
+    assert std.mem.size_of<WindowCompositionAttribData>() == 24u64
     assert std.mem.size_of<DisplayDeviceW>() == 840u64
     assert std.mem.size_of<DevModeW>() == 220u64
     assert std.mem.size_of<TokenPrivileges>() == 16u64
+    assert std.mem.size_of<WndClassW>() == 72u64
 }
 
 test "monitor enumeration returns distinct monitors and one primary" {

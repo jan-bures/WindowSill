@@ -118,6 +118,7 @@ pub enum FlyoutCommand {
 
 pub enum AppsFlyoutMsg {
     LaunchApp(u64)
+    TogglePin(u64)
     AppMenu(u64, f32, f32)
     ScrollApps(f32)
     OpenJump(str)
@@ -154,6 +155,8 @@ pub enum AppsFlyoutMsg {
 pub enum AppsFlyoutEffect {
     Nothing
     Launch(u64)
+    /// Pin app `n` to Start, or unpin it.
+    TogglePin(u64)
     AppMenu(u64, f32, f32)
     Run(FlyoutCommand)
     Cascade(u64)
@@ -428,6 +431,8 @@ pub struct AppsPanel {
     pub bar: ScrollbarState
     pub jump: Option<EditorJump>
     pub category: Option<str>
+    /// The keys of the apps pinned to Start. The host keeps it up to date; `sync` leaves it alone.
+    pub pinned_keys: Vec<str> = []
 }
 
 pub fn AppsPanel.new() -> AppsPanel {
@@ -1056,6 +1061,7 @@ pub fn AppsFlyoutState.apply(mut s: AppsFlyoutState, move msg: AppsFlyoutMsg, ap
             s.panel.category = .None
             return .Launch(i)
         }
+        .TogglePin(i) => return .TogglePin(i)
         .AppMenu(i, x, y) => return .AppMenu(i, x, y)
         .ScrollApps(dy) => {
             let to = s.panel.offset() + dy
@@ -1296,15 +1302,29 @@ priv fn apps_text_style(mut v: ui.View<AppsFlyoutMsg>, color: ui.Color, size: f3
 }
 
 priv fn apps_centered_style(mut v: ui.View<AppsFlyoutMsg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(color), font: ui.Font.aligned(size, face, ui.TextAlign.Center) })
+    v.style(ui.Style {
+        color: .Some(color),
+        font: ui.Font.aligned(size, face, ui.TextAlign.Center),
+        text_align: .Some(ui.TextAlign.Center),
+    })
+}
+
+/// The tint of a control under the pointer.
+priv fn apps_hover_tint(pal: Palette) -> ui.Color {
+    pal.fg.with_alpha(if pal.dark { 0.095 } else { 0.075 })
+}
+
+/// The tint of a control while it is pressed.
+priv fn apps_pressed_tint(pal: Palette) -> ui.Color {
+    pal.fg.with_alpha(if pal.dark { 0.14 } else { 0.12 })
 }
 
 /// A transparent control that only tints under the pointer.
 priv fn apps_quiet_style(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, radius: f32) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(pal.fg.with_alpha(0.06)),
-        pressed_bg: .Some(pal.fg.with_alpha(0.10)),
+        hover_bg: .Some(apps_hover_tint(pal)),
+        pressed_bg: .Some(apps_pressed_tint(pal)),
         radius: radius,
         pad: ui.Insets.zero(),
     })
@@ -1443,9 +1463,9 @@ pub fn apps_view_segments(current: core.AppView) -> Vec<(str, f32, bool)> {
 priv fn draw_apps_view_button<M>(mut v: ui.View<M>, pal: Palette, name: str, w: f32, on: bool, move msg: M) {
     let st = v.style(ui.Style {
         bg: .Some(if !on { ui.Color.clear() } else if pal.dark { color_rgba(0xFFFFFFu32, 0.12) } else { color_rgb(0xFFFFFFu32) }),
-        hover_bg: .Some(if !on { pal.card_hover } else if pal.dark { color_rgba(0xFFFFFFu32, 0.15) } else { color_rgb(0xFFFFFFu32) }),
-        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
-        border: .Some(if on { pal.border } else { ui.Color.clear() }),
+        hover_bg: .Some(if !on { apps_hover_tint(pal) } else if pal.dark { color_rgba(0xFFFFFFu32, 0.15) } else { color_rgb(0xFFFFFFu32) }),
+        pressed_bg: .Some(apps_pressed_tint(pal)),
+        border: .Some(if on { pal.fg.with_alpha(0.10) } else { ui.Color.clear() }),
         border_w: 1.0,
         radius: APPS_VIEW_BUTTON_H / 2.0,
         color: .Some(if on { pal.fg } else { pal.muted }),
@@ -1529,7 +1549,10 @@ priv fn draw_apps_row(
 ) {
     match panel.rows[r].kind {
         .Letter => draw_apps_letter(mut v, pal, panel.rows[r].letter)
-        .Item => draw_apps_list_item(mut v, pal, panel.rows[r].ids[0], apps, images)
+        .Item => {
+            let i = panel.rows[r].ids[0]
+            draw_apps_list_item(mut v, pal, i, panel.pinned_keys.contains(apps[i].key), apps, images)
+        }
         .Grid => draw_apps_grid_row(mut v, pal, panel.rows[r].ids.view_of(), panel.w, apps, images)
         .Cards => draw_apps_cards_row(mut v, pal, panel, r, apps, images)
         .Filler => {}
@@ -1547,16 +1570,75 @@ priv fn draw_apps_letter(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, letter: st
     v.describe_click_label("Jump to letter ${letter}")
 }
 
-priv fn draw_apps_list_item(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, i: u64, apps: [core.App], images: Map<str, ui.ImageId>) {
-    let st = apps_quiet_style(mut v, pal, 6.0)
+/// One app of the List view: a press launches it, and a Pin button shows while the pointer is on
+/// the row, or always when the app is pinned.
+priv fn draw_apps_list_item(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, i: u64, is_pinned: bool, apps: [core.App], images: Map<str, ui.ImageId>) {
+    let row_st = apps_quiet_style(mut v, pal, 6.0)
     let label_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_REGULAR)
-    v.row("app", ui.Box { w: .Fill, h: .Fixed(APPS_LIST_ROW_H), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
-        draw_apps_icon(mut v, "app-icon", apps[i], images, 26.0)
-        v.text_box("app-label", apps[i].source.name, .Fill, .Hug, label_st)
+    let pin_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(pal.fg.with_alpha(if pal.dark { 0.11 } else { 0.085 })),
+        pressed_bg: .Some(pal.fg.with_alpha(if pal.dark { 0.16 } else { 0.13 })),
+        opacity: if is_pinned { 1.0 } else { 0.0 },
+        hover_opacity: .Some(1.0),
+        inherit_hover: true,
+        radius: 6.0,
+        color: .Some(if is_pinned { pal.accent } else { pal.muted }),
+        font: icon_font(16.0),
+        text_align: .Some(ui.TextAlign.Center),
+        pad: ui.Insets.zero(),
+    })
+    // The row itself takes the click. `inherit_hover` follows the nearest ancestor with a handler,
+    // which would otherwise be the whole list, and a hidden button takes no pointer of its own.
+    v.row("app-row", ui.Box { w: .Fill, h: .Fixed(APPS_LIST_ROW_H), align: .Center, pad: ui.Insets { right: 4.0 }, style: row_st }) { mut v =>
+        v.row("app", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            draw_apps_icon(mut v, "app-icon", apps[i], images, 26.0)
+            v.text_box("app-label", apps[i].source.name, .Fill, .Hug, label_st)
+        }
+        v.button_box("app-pin", if is_pinned { "\u{E77A}" } else { "\u{E718}" }, .Fixed(34.0), .Fixed(32.0), pin_st, AppsFlyoutMsg.TogglePin(i))
+        v.describe_click_label(if is_pinned { "Unpin ${apps[i].source.name}" } else { "Pin ${apps[i].source.name}" })
     }
     v.on_click(AppsFlyoutMsg.LaunchApp(i))
     v.describe_click_label(apps[i].source.name)
     apps_on_menu(mut v, i)
+}
+
+/// `name` on at most two lines of `max_w` points at `size`, broken between words. A first word
+/// that is too wide breaks between characters, and a second line that is too wide ends in `…`.
+/// The second line is empty when one is enough. Widths are estimates, as in `fit_line`.
+pub fn apps_wrap_two_lines(name: str, max_w: f32, size: f32) -> (str, str) {
+    let room = max_w / size
+    let flat = name.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let first = ""
+    let rest = ""
+    for part in flat.split(" ") {
+        if part.is_empty() { continue }
+        if !rest.is_empty() {
+            rest = "$rest $part"
+            continue
+        }
+        let next = if first.is_empty() { part.clone() } else { "$first $part" }
+        if text_units(next) <= room {
+            first = move next
+            continue
+        }
+        if !first.is_empty() {
+            rest = part.clone()
+            continue
+        }
+        let used: f32 = 0.0
+        for c in part.chars() {
+            let cp = c.to_u64().to_u32()
+            used += char_units(cp)
+            if first.is_empty() || (rest.is_empty() && used <= room) {
+                std.text.push_scalar(mut first, cp)
+            } else {
+                std.text.push_scalar(mut rest, cp)
+            }
+        }
+    }
+    let second = fit_line(rest, size, max_w)
+    (move first, move second)
 }
 
 /// One row of launch cells: 36-point icons over centered two-line names.
@@ -1564,12 +1646,18 @@ priv fn draw_apps_grid_row(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, ids: [u6
     let cell_w = std.f32.floor(w / apps_grid_columns(w).to_f32())
     let st = apps_quiet_style(mut v, pal, 7.0)
     let label_st = apps_centered_style(mut v, pal.fg, 13.0, ui.FACE_REGULAR)
+    let label_w = cell_w - 8.0
     v.row("cells", ui.Box { w: .Fill, h: .Fixed(APPS_GRID_ROW_H) }) { mut v =>
         for k in 0..ids.len() {
             let i = ids[k]
+            let (line1, line2) = apps_wrap_two_lines(apps[i].source.name, label_w, 13.0)
             v.col_at("app", i, ui.Box { w: .Fixed(cell_w), h: .Fixed(88.0), gap: 4.0, align: .Center, pad: ui.Insets { top: 7.0 }, style: st }) { mut v =>
                 draw_apps_icon(mut v, "app-icon", apps[i], images, 36.0)
-                v.text_box("app-label", apps[i].source.name, .Fixed(cell_w - 8.0), .Fixed(36.0), label_st)
+                // One centered box per line, so that a long name ends in an ellipsis instead of being cut.
+                v.col("app-label", ui.Box { w: .Fixed(label_w), h: .Fixed(36.0), align: .Center }) { mut v =>
+                    v.text_box("line-1", line1, .Fixed(label_w), .Fixed(18.0), label_st)
+                    if !line2.is_empty() { v.text_box("line-2", line2, .Fixed(label_w), .Fixed(18.0), label_st) }
+                }
             }
             v.on_click(AppsFlyoutMsg.LaunchApp(i))
             v.describe_click_label(apps[i].source.name)
@@ -1669,16 +1757,16 @@ priv fn draw_letter_index(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, jump: Edi
     let heading_st = apps_text_style(mut v, pal.fg, 14.0, ui.FACE_SEMIBOLD)
     let cell_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(pal.fg.with_alpha(0.06)),
-        pressed_bg: .Some(pal.fg.with_alpha(0.10)),
+        hover_bg: .Some(apps_hover_tint(pal)),
+        pressed_bg: .Some(apps_pressed_tint(pal)),
         color: .Some(pal.fg),
         font: ui.Font.aligned(18.0, ui.FACE_REGULAR, ui.TextAlign.Center),
         radius: 6.0,
         pad: ui.Insets.zero(),
     })
     let here_st = v.style(ui.Style {
-        bg: .Some(pal.fg.with_alpha(0.09)),
-        hover_bg: .Some(pal.fg.with_alpha(0.12)),
+        bg: .Some(apps_hover_tint(pal)),
+        hover_bg: .Some(apps_pressed_tint(pal)),
         color: .Some(pal.fg),
         font: ui.Font.aligned(18.0, ui.FACE_REGULAR, ui.TextAlign.Center),
         radius: 6.0,
@@ -2123,9 +2211,9 @@ priv fn draw_flyout_row(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, p: FlyoutPa
     }
     let hot = open || (fly.keyboard && fly.level == level && at == i)
     let row_st = v.style(ui.Style {
-        bg: .Some(if hot { pal.fg.with_alpha(0.08) } else { ui.Color.clear() }),
-        hover_bg: .Some(pal.fg.with_alpha(if enabled { 0.06 } else { 0.0 })),
-        pressed_bg: .Some(pal.fg.with_alpha(if enabled { 0.10 } else { 0.0 })),
+        bg: .Some(if hot { apps_hover_tint(pal) } else { ui.Color.clear() }),
+        hover_bg: .Some(if enabled { apps_hover_tint(pal) } else { ui.Color.clear() }),
+        pressed_bg: .Some(if enabled { apps_pressed_tint(pal) } else { ui.Color.clear() }),
         radius: 5.0,
     })
     let label_st = apps_text_style(mut v, ink, 13.0, ui.FACE_REGULAR)
@@ -2217,8 +2305,8 @@ priv fn draw_confirm(mut v: ui.View<AppsFlyoutMsg>, pal: Palette, c: FlyoutConfi
     })
     let cancel_st = v.style(ui.Style {
         bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
+        hover_bg: .Some(apps_hover_tint(pal)),
+        pressed_bg: .Some(apps_pressed_tint(pal)),
         border: .Some(pal.border),
         border_w: 1.0,
         color: .Some(pal.fg),
@@ -2266,9 +2354,9 @@ pub fn draw_phone_companion(
         .Some(at) => .Some(at.0)
         .None => .None
     }
-    let (surface, edge) = pill_surface_colors(pal.dark)
+    let (_, edge) = pill_surface_colors(pal.dark)
     let card_st = v.style(ui.Style {
-        bg: .Some(surface),
+        bg: .Some(ui.Color.clear()),
         border: .Some(edge),
         border_w: 1.0,
         radius: 8.0,
@@ -2552,7 +2640,8 @@ pub fn draw_apps_footer(
     let pill_st = v.style(ui.Style { bg: .Some(flyout_surface(pal).with_alpha(0.55)), radius: 9.0 })
     let tool_st = v.style(ui.Style {
         bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(apps_hover_tint(pal)),
+        pressed_bg: .Some(apps_pressed_tint(pal)),
         color: .Some(pal.fg),
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
         radius: 6.0,
@@ -2738,6 +2827,48 @@ test "jumping to a letter scrolls there, and an empty letter keeps the index ope
     let _ = s.apply(AppsFlyoutMsg.PickLetter("Z"), apps.view_of(), ctx)
     assert s.panel.jump.is_none()
     assert apps_near(s.panel.offset(), APPS_HEADER_H + 30.0 * APPS_LIST_ROW_H)
+}
+
+test "app names wrap between words onto at most two lines" {
+    let (one, none) = apps_wrap_two_lines("Fallout 3", 88.0, 13.0)
+    assert one == "Fallout 3" && none.is_empty()
+    let (a, b) = apps_wrap_two_lines("Epic Games Launcher", 88.0, 13.0)
+    assert a == "Epic Games" && b == "Launcher"
+    let (c, d) = apps_wrap_two_lines("  Battle.net\n", 88.0, 13.0)
+    assert c == "Battle.net" && d.is_empty()
+    let (e, f) = apps_wrap_two_lines("", 88.0, 13.0)
+    assert e.is_empty() && f.is_empty()
+}
+
+test "long app names end in an ellipsis and never split a character" {
+    let (a, b) = apps_wrap_two_lines("Příliš žluťoučký kůň úpěl ďábelské ódy", 88.0, 13.0)
+    assert a == "Příliš"
+    assert b.starts_with("žluťoučký") && b.ends_with("…")
+    assert text_units(b) * 13.0 <= 88.0
+
+    // One word wider than both lines breaks between characters.
+    let word = "Nejneobhospodařovávatelnější"
+    let (c, d) = apps_wrap_two_lines(word, 88.0, 13.0)
+    assert !c.is_empty() && word.starts_with(c)
+    assert text_units(c) * 13.0 <= 88.0
+    assert d.ends_with("…") && text_units(d) * 13.0 <= 88.0
+
+    // Even without room, the first line keeps a whole character.
+    let (g, _) = apps_wrap_two_lines("Žluť", 1.0, 13.0)
+    assert g == "Ž"
+}
+
+test "the pin button asks the host to toggle the app's pin" {
+    let apps: Vec<core.App> = [apps_test_app("Alpha", 0u64), apps_test_app("Beta", 0u64)]
+    let s = AppsFlyoutState.new()
+    assert s.panel.pinned_keys.is_empty()
+    s.panel.pinned_keys = ["Beta"]
+    s.panel.sync(apps.view_of(), core.AppView.List, 600.0, 400.0)
+    let e = s.apply(AppsFlyoutMsg.TogglePin(1u64), apps.view_of(), FlyoutContext {})
+    assert e is .TogglePin(i) && i == 1u64
+    // The host owns the pins: neither a refit nor the message changes them.
+    assert s.panel.pinned_keys.len() == 1u64
+    assert s.panel.pinned_keys.contains(apps[1].key) && !s.panel.pinned_keys.contains(apps[0].key)
 }
 
 test "menu rows, dividers and heights" {

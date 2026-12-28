@@ -1375,10 +1375,17 @@ priv fn tbr_font(mut v: ui.View<TaskbarRightMsg>, size: f32, face: u8, ink: ui.C
 
 /// Hover tint of quiet controls.
 priv fn tbr_hover(dark: bool) -> ui.Color {
-    if dark { color_rgba(0xFFFFFFu32, 0.06) } else { color_rgba(0x000000u32, 0.037) }
+    if dark { color_rgba(0xFFFFFFu32, 0.095) } else { color_rgba(0x000000u32, 0.075) }
 }
 
-/// Fill and edge of a raised slot: the active app, and Start or an app under the pointer.
+/// Fill and edge of a bar button under the pointer. A white edge cannot be seen on the light
+/// pill, so the light theme outlines the raised glass with a dark hairline instead.
+priv fn tbr_raise(dark: bool) -> (ui.Color, ui.Color) {
+    let (fill, edge) = tbr_chrome(dark)
+    (fill, if dark { edge } else { color_rgba(0x000000u32, 0.14) })
+}
+
+/// Fill and edge of a lit slot: the active app, a dragged app, and Start while it is open.
 priv fn tbr_chrome(dark: bool) -> (ui.Color, ui.Color) {
     if dark {
         (color_rgba(0xFFFFFFu32, 0.095), color_rgba(0xFFFFFFu32, 0.14))
@@ -1387,15 +1394,18 @@ priv fn tbr_chrome(dark: bool) -> (ui.Color, ui.Color) {
     }
 }
 
-/// A status button on the bar; `on` raises it while its flyout is open.
+/// A status button or widget pill on the bar: raised under the pointer, and while `on` because
+/// its flyout is open.
 priv fn tbr_status(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool, radius: f32) -> ui.StyleId {
     let fill = color_rgba(0xFFFFFFu32, if pal.dark { 0.12 } else { 0.65 })
     let edge = color_rgba(0xFFFFFFu32, if pal.dark { 0.16 } else { 0.80 })
+    let (hover_fill, hover_edge) = tbr_raise(pal.dark)
     v.style(ui.Style {
         bg: .Some(if on { fill } else { ui.Color.clear() }),
-        hover_bg: .Some(if on { fill } else { tbr_hover(pal.dark) }),
+        hover_bg: .Some(if on { fill } else { hover_fill }),
         pressed_bg: .Some(if on { fill } else { pal.card_pressed }),
         border: .Some(if on { edge } else { ui.Color.clear() }),
+        hover_border: .Some(if on && pal.dark { edge } else { hover_edge }),
         border_w: 1.0,
         radius: radius,
         shadow_blur: if on { 2.0 } else { 0.0 },
@@ -1407,13 +1417,14 @@ priv fn tbr_status(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool, radi
 /// Start and "more apps": raised under the pointer and while `on`.
 priv fn tbr_slot_style(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool, flashing: bool, radius: f32) -> ui.StyleId {
     let (fill, edge) = tbr_chrome(pal.dark)
+    let (hover_fill, hover_edge) = tbr_raise(pal.dark)
     let rest = if flashing { color_rgba(0xFFA632u32, 0.25) } else if on { fill } else { ui.Color.clear() }
     v.style(ui.Style {
         bg: .Some(rest),
-        hover_bg: .Some(fill),
+        hover_bg: .Some(hover_fill),
         pressed_bg: .Some(pal.card_pressed),
         border: .Some(if on { edge } else { ui.Color.clear() }),
-        hover_border: .Some(edge),
+        hover_border: .Some(hover_edge),
         border_w: 1.0,
         radius: radius,
         shadow_blur: if on { 2.0 } else { 0.0 },
@@ -1426,7 +1437,7 @@ priv fn tbr_slot_style(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool, 
 priv fn tbr_quiet(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool, radius: f32) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(if on { pal.card_hover } else { ui.Color.clear() }),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(tbr_hover(pal.dark)),
         pressed_bg: .Some(pal.card_pressed),
         radius: radius,
     })
@@ -1435,7 +1446,7 @@ priv fn tbr_quiet(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool, radiu
 priv fn tbr_button(mut v: ui.View<TaskbarRightMsg>, pal: Palette, on: bool) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(if on { pal.accent } else { pal.card }),
-        hover_bg: .Some(if on { ui.Color.with_alpha(pal.accent, 0.85) } else { pal.card_hover }),
+        hover_bg: .Some(if on { ui.Color.with_alpha(pal.accent, 0.85) } else { tbr_hover(pal.dark) }),
         pressed_bg: .Some(if on { pal.accent } else { pal.card_pressed }),
         border: .Some(pal.border),
         border_w: 1.0,
@@ -1459,7 +1470,7 @@ priv fn tbr_glyph_button(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str
 priv fn tbr_panel_style(mut v: ui.View<TaskbarRightMsg>, pal: Palette) -> ui.StyleId {
     let (_, edge) = pill_surface_colors(pal.dark)
     v.style(ui.Style {
-        bg: .Some(pal.bg),
+        bg: .Some(color_rgba(if pal.dark { 0x000000u32 } else { 0xFFFFFFu32 }, 0.004)),
         border: .Some(edge),
         border_w: 1.0,
         radius: 8.0,
@@ -1606,7 +1617,19 @@ pub fn draw_taskbar_right(st: TaskbarRightState, widgets: TaskbarWidgetProps, ap
             }
         }
     }
-    tbr_on_right_click(mut v, "", w / 2.0)
+    // Bare bar and gaps: the menu opens over the pointer. Every module anchors its own.
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, .. } => {
+                if button is .Right {
+                    ui.Reply.Send(TaskbarRightMsg.Open { kind: core.TaskbarSurface.Menu, key: "", center: std.f32.clamp(ev.x, 0.0, w) })
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            _ => ui.Reply.Pass
+        }
+    }
 }
 
 priv fn tbr_zone_view(st: TaskbarRightState, widgets: TaskbarWidgetProps, apps: [core.App], pal: Palette, z: TbrZone, index: u64, mut v: ui.View<TaskbarRightMsg>) {
@@ -1716,6 +1739,7 @@ priv fn tbr_widget_face(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal:
         }
     }
     v.on_click(TaskbarRightMsg.Open { kind: kind, key: "", center: center })
+    tbr_on_right_click(mut v, "", center)
     v.describe_click_label(tbr_module_label(slot.module))
 }
 
@@ -1739,7 +1763,8 @@ priv fn tbr_phone_art(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal: P
 }
 
 priv fn tbr_media_button(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, icon: TbrIcon, side: f32, label: str, move msg: WidgetMsg) {
-    let button_st = tbr_status(mut v, pal, false, 5.0)
+    // The pill around it is already raised, so the button itself only darkens or lightens.
+    let button_st = tbr_quiet(mut v, pal, false, 5.0)
     v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: button_st }) { mut v =>
         tbr_icon(mut v, "icon", icon, side * 0.46, pal.fg)
     }
@@ -1802,6 +1827,7 @@ priv fn tbr_tray_view(st: TaskbarRightState, pal: Palette, w: f32, center: f32, 
             tbr_icon(mut v, "glyph", if open { .ChevronDown } else { .ChevronUp }, 12.0, pal.fg)
         }
         v.on_click(TaskbarRightMsg.Open { kind: core.TaskbarSurface.Overflow, key: "", center: left + chevron / 2.0 })
+        tbr_on_right_click(mut v, "", left + chevron / 2.0)
         v.describe_click_label("Show hidden icons")
         let icon_st = tbr_status(mut v, pal, false, 6.0)
         let shown: u64 = 0
@@ -1820,36 +1846,50 @@ priv fn tbr_tray_view(st: TaskbarRightState, pal: Palette, w: f32, center: f32, 
     }
 }
 
+/// The centers of the touch, pen and layout buttons in an input module centered on `center`.
+priv fn tbr_input_centers(center: f32, pitch: f32, layout_w: f32, touch: bool, pen: bool) -> (f32, f32, f32) {
+    let touch_w = if touch { pitch } else { 0.0 }
+    let pen_w = if pen { pitch } else { 0.0 }
+    let left = center - (touch_w + pen_w + layout_w) / 2.0
+    (left + touch_w / 2.0, left + touch_w + pen_w / 2.0, left + touch_w + pen_w + layout_w / 2.0)
+}
+
 priv fn tbr_input_view(st: TaskbarRightState, pal: Palette, center: f32, mut v: ui.View<TaskbarRightMsg>) {
     let size = st.prefs.size
     let h = size.metrics().pill_h - 6.0
     let pitch = tbr_tray_pitch(size)
     let quiet = tbr_status(mut v, pal, false, 5.0)
     let text_st = tbr_font(mut v, 11.0, ui.FACE_MEDIUM, pal.fg)
+    let touch = st.prefs.touch_keyboard.visible(st.right.controls.touch)
+    let pen = st.prefs.pen_ink.visible(st.right.controls.pen)
+    let layout_w = size.pick(36.0, 32.0)
+    let (touch_at, pen_at, layout_at) = tbr_input_centers(center, pitch, layout_w, touch, pen)
     v.row("tbr-input", ui.Box { w: .Hug, h: .Fixed(h), align: .Center }) { mut v =>
-        if st.prefs.touch_keyboard.visible(st.right.controls.touch) {
+        if touch {
             v.row("touch", ui.Box { w: .Fixed(pitch), h: .Fill, align: .Center, justify: .Center, style: quiet }) { mut v =>
                 tbr_icon(mut v, "glyph", .Keyboard, size.pick(16.0, 14.0), pal.fg)
             }
             v.on_click(TaskbarRightMsg.SettingsPage(7))
+            tbr_on_right_click(mut v, "", touch_at)
             v.describe_click_label("Touch keyboard")
         }
-        if st.prefs.pen_ink.visible(st.right.controls.pen) {
+        if pen {
             v.row("pen", ui.Box { w: .Fixed(pitch), h: .Fill, align: .Center, justify: .Center, style: quiet }) { mut v =>
                 tbr_icon(mut v, "glyph", .Pen, size.pick(16.0, 14.0), pal.fg)
             }
             v.on_click(TaskbarRightMsg.SettingsPage(6))
+            tbr_on_right_click(mut v, "", pen_at)
             v.describe_click_label("Pen settings")
         }
         let code = "IME"
         for c in st.right.controls.layouts {
             if c.selected { code = c.metadata().code }
         }
-        v.row("layout", ui.Box { w: .Fixed(size.pick(36.0, 32.0)), h: .Fill, align: .Center, justify: .Center, style: tbr_status(mut v, pal, tbr_is_open(st, .Keyboard, ""), 5.0) }) { mut v =>
+        v.row("layout", ui.Box { w: .Fixed(layout_w), h: .Fill, align: .Center, justify: .Center, style: tbr_status(mut v, pal, tbr_is_open(st, .Keyboard, ""), 5.0) }) { mut v =>
             v.text("code", code, text_st)
         }
-        v.on_click(TaskbarRightMsg.Open { kind: core.TaskbarSurface.Keyboard, key: "", center: center })
-        tbr_on_right_click(mut v, "input-options", center)
+        v.on_click(TaskbarRightMsg.Open { kind: core.TaskbarSurface.Keyboard, key: "", center: layout_at })
+        tbr_on_right_click(mut v, "input-options", layout_at)
         v.describe_click_label("Keyboard layout")
     }
 }
@@ -1869,6 +1909,7 @@ priv fn tbr_quick_status_view(st: TaskbarRightState, pal: Palette, w: f32, cente
         }
     }
     v.on_click(TaskbarRightMsg.Open { kind: core.TaskbarSurface.QuickSettings, key: "", center: center })
+    tbr_on_right_click(mut v, "", center)
     v.describe_click_label("Quick settings")
 }
 
@@ -1902,6 +1943,7 @@ priv fn tbr_bell_view(st: TaskbarRightState, widgets: TaskbarWidgetProps, pal: P
         }
     }
     v.on_click(TaskbarRightMsg.Open { kind: core.TaskbarSurface.Notifications, key: "", center: center })
+    tbr_on_right_click(mut v, "", center)
     v.describe_click_label("Notifications")
 }
 
@@ -1936,13 +1978,35 @@ priv fn tbr_indicator_layer(mut v: ui.View<TaskbarRightMsg>, pal: Palette, m: co
     }
 }
 
+/// The slot that app `index` shows in while the app from slot `from` hovers over slot `target`:
+/// the apps between the two close the gap it left and open one under it.
+pub fn taskbar_drag_preview_slot(from: u64, target: u64, index: u64) -> u64 {
+    if index == from { return target }
+    if from < target && index > from && index <= target { return index - 1 }
+    if from > target && index >= target && index < from { return index + 1 }
+    index
+}
+
+/// Where a dragged app is drawn, in points from the first slot, kept within the visible slots.
+pub fn taskbar_drag_x(d: core.TaskDrag, pitch: f32, visible: u64) -> f32 {
+    let last: u64 = if visible > 0 { visible - 1 } else { 0 }
+    std.f32.clamp(d.x(pitch), 0.0, last.to_f32() * pitch)
+}
+
+/// The center of Start in bar points. `left` is the left edge of the icon-bar module.
+pub fn taskbar_start_center(left: f32, m: core.TaskbarMetrics) -> f32 {
+    left + 5.0 + m.slot / 2.0
+}
+
 /// The gap after an app slot. Several windows show the edge of a second card behind it.
-priv fn tbr_app_gutter(st: TaskbarRightState, pal: Palette, index: u64, mut v: ui.View<TaskbarRightMsg>) {
+/// `lifted` and `gliding` are those of `tbr_app_button`, so the edge moves with its button.
+priv fn tbr_app_gutter(st: TaskbarRightState, pal: Palette, index: u64, lifted: bool, gliding: bool, mut v: ui.View<TaskbarRightMsg>) {
     let m = st.prefs.size.metrics()
     let g = st.groups[index]
     let active = tbr_group_active(g)
     let stacked = g.windows.len() > 1
-    v.row_at("tbr-gutter", index, ui.Box { w: .Fixed(m.pitch - m.slot), h: .Fixed(m.slot) }) { mut v =>
+    let gutter_st = v.style(ui.Style { opacity: if lifted { 0.92 } else { 1.0 }, animate: gliding })
+    v.row_at("tbr-gutter", index, ui.Box { w: .Fixed(m.pitch - m.slot), h: .Fixed(m.slot), style: gutter_st }) { mut v =>
         if stacked {
             let fill: f32 = if pal.dark { if active { 0.08 } else { 0.045 } } else { if active { 0.48 } else { 0.28 } }
             let edge_st = v.style(ui.Style {
@@ -1956,18 +2020,19 @@ priv fn tbr_app_gutter(st: TaskbarRightState, pal: Palette, index: u64, mut v: u
     }
 }
 
-/// One icon-bar button: art, running indicator, flash fill and badge.
-priv fn tbr_app_button(st: TaskbarRightState, apps: [core.App], pal: Palette, accent_rgb: u32, index: u64, center: f32, draggable: bool, mut v: ui.View<TaskbarRightMsg>) {
+/// One icon-bar button: art, running indicator, flash fill and badge. `lifted` draws it as the
+/// app under the pointer; `gliding` springs it to a new slot instead of jumping there.
+priv fn tbr_app_button(st: TaskbarRightState, apps: [core.App], pal: Palette, accent_rgb: u32, index: u64, center: f32, draggable: bool, lifted: bool, gliding: bool, mut v: ui.View<TaskbarRightMsg>) {
     let m = st.prefs.size.metrics()
     let g = st.groups[index]
     let key = g.key.clone()
     let active = tbr_group_active(g)
     let flashing = tbr_group_flashing(g)
     let dragged = if st.task_drag is .Some(d) { d.key == g.key } else { false }
-    let target = if st.task_drag is .Some(d) { d.target == index && d.from != index } else { false }
     let stacked = g.windows.len() > 1
     let (chrome_fill, chrome_edge) = tbr_chrome(pal.dark)
-    let raised = active || dragged
+    let (hover_fill, hover_edge) = tbr_raise(pal.dark)
+    let raised = active || lifted
     let fill = if flashing {
         color_rgba(0xFFA632u32, 0.25)
     } else if raised {
@@ -1977,9 +2042,7 @@ priv fn tbr_app_button(st: TaskbarRightState, apps: [core.App], pal: Palette, ac
     } else {
         ui.Color.clear()
     }
-    let edge = if target {
-        pal.accent
-    } else if raised {
+    let edge = if raised {
         chrome_edge
     } else if stacked && !flashing {
         color_rgba(0xFFFFFFu32, if pal.dark { 0.11 } else { 0.62 })
@@ -1988,20 +2051,22 @@ priv fn tbr_app_button(st: TaskbarRightState, apps: [core.App], pal: Palette, ac
     }
     let slot_st = v.style(ui.Style {
         bg: .Some(fill),
-        hover_bg: .Some(if flashing { fill } else { chrome_fill }),
-        pressed_bg: .Some(pal.card_pressed),
+        hover_bg: .Some(if flashing { fill } else { hover_fill }),
+        pressed_bg: .Some(if lifted { fill } else { pal.card_pressed }),
         border: .Some(edge),
-        hover_border: .Some(if target { pal.accent } else { chrome_edge }),
+        hover_border: .Some(hover_edge),
         border_w: 1.0,
         radius: m.slot_radius,
-        opacity: if dragged { 0.85 } else { 1.0 },
-        shadow_blur: if dragged { 6.0 } else if active { 2.0 } else { 0.0 },
-        shadow_dy: if dragged { 2.0 } else if active { 1.0 } else { 0.0 },
-        shadow_alpha: if dragged { 0.23 } else if active { 0.13 } else { 0.0 },
+        opacity: if lifted { 0.92 } else { 1.0 },
+        shadow_blur: if lifted { 8.0 } else if active { 2.0 } else { 0.0 },
+        shadow_dy: if lifted { 2.0 } else if active { 1.0 } else { 0.0 },
+        shadow_alpha: if lifted { 0.25 } else if active { 0.13 } else { 0.0 },
+        animate: gliding,
     })
+    let art = if lifted { m.icon * 1.06 } else { m.icon }
     v.stack_at("tbr-app", index, ui.Box { w: .Fixed(m.slot), h: .Fixed(m.slot), style: slot_st }) { mut v =>
         v.col("art-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            tbr_group_art(st, g, apps, "art", m.icon, mut v)
+            tbr_group_art(st, g, apps, "art", art, mut v)
         }
         if !g.windows.is_empty() { tbr_indicator_layer(mut v, pal, m, active) }
         if core.badge_for_group(st.right.app_badges, g, apps) is .Some(mark) {
@@ -2048,25 +2113,59 @@ priv fn tbr_app_button(st: TaskbarRightState, apps: [core.App], pal: Palette, ac
     }
 }
 
-/// Start, the visible app buttons, and "more apps" when some do not fit.
+/// One app on the bar, `x` points from the first slot. The layer around it paints nothing and
+/// lets the pointer through. `ui` ends a drag when the pressed button's key path changes, so
+/// every app sits in such a layer whether or not something is being dragged.
+priv fn tbr_app_slot(st: TaskbarRightState, apps: [core.App], pal: Palette, accent_rgb: u32, index: u64, center: f32, x: f32, lifted: bool, gliding: bool, mut v: ui.View<TaskbarRightMsg>) {
+    let m = st.prefs.size.metrics()
+    v.row_at("tbr-slot", index, ui.Box { w: .Fill, h: .Fixed(m.slot), pad: ui.Insets { left: x } }) { mut v =>
+        tbr_app_button(st, apps, pal, accent_rgb, index, center, true, lifted, gliding, mut v)
+        tbr_app_gutter(st, pal, index, lifted, gliding, mut v)
+    }
+}
+
+/// Start, the visible app buttons, and "more apps" when some do not fit. A dragged app follows
+/// the pointer above the others, which glide aside to open a gap where it would land.
 priv fn tbr_apps_view(st: TaskbarRightState, apps: [core.App], pal: Palette, accent_rgb: u32, w: f32, left: f32, mut v: ui.View<TaskbarRightMsg>) {
     let m = st.prefs.size.metrics()
     let split = taskbar_app_split(w, m, st.groups.len())
     let start_st = tbr_slot_style(mut v, pal, st.start_open, false, m.slot_radius)
+    let first = taskbar_start_center(left, m) + m.pitch
+    // `split.visible` is past every drawn slot and stands for "nothing is dragged".
+    let from = split.visible
+    let target = split.visible
+    let drag_x: f32 = 0.0
+    if st.task_drag is .Some(d) {
+        if tbr_group_index(st, d.key) is .Some(i) {
+            if i < split.visible {
+                from = i
+                target = d.target
+                drag_x = taskbar_drag_x(d, m.pitch, split.visible)
+            }
+        }
+    }
+    // Keys follow the slot order, which changes on drop. Gliding only while an app is dragged
+    // makes the drop land at once instead of sending every icon back through its old slot.
+    let dragging = from < split.visible
     v.row("tbr-apps", ui.Box { w: .Fixed(w), h: .Fixed(m.slot), align: .Center, pad: ui.Insets { left: 5.0 } }) { mut v =>
         v.row("start", ui.Box { w: .Fixed(m.slot), h: .Fixed(m.slot), align: .Center, justify: .Center, style: start_st }) { mut v =>
             tbr_icon(mut v, "logo", .Windows, m.start_icon, pal.accent)
         }
         v.on_click(TaskbarRightMsg.ToggleStart)
+        tbr_on_right_click(mut v, "", taskbar_start_center(left, m))
         v.describe_click_label("Start")
         v.spacer("start-gap", .Fixed(m.pitch - m.slot), .Fixed(m.slot))
-        for i in 0..split.visible {
-            let center = left + 5.0 + m.pitch * (i + 1).to_f32() + m.slot / 2.0
-            tbr_app_button(st, apps, pal, accent_rgb, i, center, true, mut v)
-            tbr_app_gutter(st, pal, i, mut v)
+        v.stack("tbr-apps-track", ui.Box { w: .Fixed(split.visible.to_f32() * m.pitch), h: .Fixed(m.slot) }) { mut v =>
+            for i in 0..split.visible {
+                if i == from { continue }
+                let x = taskbar_drag_preview_slot(from, target, i).to_f32() * m.pitch
+                tbr_app_slot(st, apps, pal, accent_rgb, i, first + i.to_f32() * m.pitch, x, false, dragging, mut v)
+            }
+            // Declared last, so it floats over its neighbors. It never glides: it is the pointer.
+            if dragging { tbr_app_slot(st, apps, pal, accent_rgb, from, first + from.to_f32() * m.pitch, drag_x, true, false, mut v) }
         }
         if split.overflow {
-            let center = left + 5.0 + m.pitch * (split.visible + 1).to_f32() + m.slot / 2.0
+            let center = first + split.visible.to_f32() * m.pitch
             tbr_more_button(st, apps, pal, accent_rgb, split.visible, center, mut v)
         }
     }
@@ -2107,6 +2206,7 @@ priv fn tbr_more_button(st: TaskbarRightState, apps: [core.App], pal: Palette, a
         }
     }
     v.on_click(TaskbarRightMsg.Open { kind: core.TaskbarSurface.AppOverflow, key: "", center: center })
+    tbr_on_right_click(mut v, "", center)
     v.describe_click_label(if hidden == 1 { "1 more app" } else { "$hidden more apps" })
 }
 
@@ -2121,8 +2221,9 @@ priv fn tbr_edit_handle(st: TaskbarRightState, pal: Palette, slot: TbrSlot, cent
     let lifted = if st.module_drag is .Some(d) { d.module == m } else { false }
     let handle_st = v.style(ui.Style {
         bg: .Some(if lifted { pal.card_pressed } else { pal.surface_alt }),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(ui.Color.with_alpha(pal.accent, 0.17)),
         border: .Some(if lifted { pal.accent } else { pal.border }),
+        hover_border: .Some(pal.accent),
         border_w: 1.0,
         radius: 5.0,
         opacity: if lifted { 0.6 } else { 1.0 },
@@ -2326,7 +2427,7 @@ priv fn tbr_phone_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<Tas
 priv fn tbr_phone_action(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, glyph: str, label: str, uri: str) {
     let tile_st = v.style(ui.Style {
         bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(tbr_hover(pal.dark)),
         pressed_bg: .Some(pal.card_pressed),
         border: .Some(pal.border),
         border_w: 1.0,
@@ -2387,8 +2488,8 @@ priv fn tbr_app_overflow_flyout(st: TaskbarRightState, apps: [core.App], pal: Pa
         for row in 0..(count + 5) / 6 {
             v.row_at("row", row, ui.Box { w: .Fill, h: .Fixed(m.slot) }) { mut v =>
                 for i in row * 6..std.num.min(row * 6 + 6, count) {
-                    tbr_app_button(st, apps, pal, accent_rgb, i, center, false, mut v)
-                    tbr_app_gutter(st, pal, i, mut v)
+                    tbr_app_button(st, apps, pal, accent_rgb, i, center, false, false, false, mut v)
+                    tbr_app_gutter(st, pal, i, false, false, mut v)
                 }
             }
         }
@@ -2405,7 +2506,7 @@ priv fn tbr_tile(mut v: ui.View<TaskbarRightMsg>, pal: Palette, key: str, icon: 
     // The tile is one control: its button half follows the hover of the whole.
     let button_st = v.style(ui.Style {
         bg: .Some(if on { pal.accent } else { pal.card }),
-        hover_bg: .Some(if on { ui.Color.with_alpha(pal.accent, 0.85) } else { pal.card_hover }),
+        hover_bg: .Some(if on { ui.Color.with_alpha(pal.accent, 0.85) } else { tbr_hover(pal.dark) }),
         pressed_bg: .Some(if on { pal.accent } else { pal.card_pressed }),
         border: .Some(pal.border),
         border_w: 1.0,
@@ -2620,7 +2721,7 @@ priv fn tbr_calendar_flyout(st: TaskbarRightState, pal: Palette, mut v: ui.View<
     let now = clock.lines(st.clock, st.right.seconds)
     let small_st = v.style(ui.Style {
         bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(tbr_hover(pal.dark)),
         pressed_bg: .Some(pal.card_pressed),
         border: .Some(pal.border),
         border_w: 1.0,
@@ -2704,7 +2805,7 @@ priv fn tbr_day_cell(st: TaskbarRightState, pal: Palette, day: core.CalDay, inde
     let rest = if is_today { pal.accent } else if is_picked { ui.Color.with_alpha(pal.accent, 0.1) } else { ui.Color.clear() }
     let disc_st = v.style(ui.Style {
         bg: .Some(rest),
-        hover_bg: .Some(if is_today { ui.Color.with_alpha(pal.accent, 0.9) } else { pal.card_hover }),
+        hover_bg: .Some(if is_today { ui.Color.with_alpha(pal.accent, 0.9) } else { tbr_hover(pal.dark) }),
         border: .Some(if is_picked { pal.accent } else { ui.Color.clear() }),
         border_w: 1.5,
         radius: 14.0,
@@ -2803,7 +2904,7 @@ priv fn tbr_notice_card(st: TaskbarRightState, pal: Palette, n: core.Notice, ind
     let quiet = tbr_quiet(mut v, pal, false, 5.0)
     let card_st = v.style(ui.Style {
         bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(tbr_hover(pal.dark)),
         border: .Some(pal.border),
         border_w: 1.0,
         radius: 4.0,
@@ -2967,7 +3068,7 @@ priv fn tbr_menu_rule(mut v: ui.View<TaskbarRightMsg>, pal: Palette, index: u64)
 
 priv fn tbr_menu_view(st: TaskbarRightState, apps: [core.App], pal: Palette, key: str, size: ui.Size, mut v: ui.View<TaskbarRightMsg>) {
     let (_, edge) = pill_surface_colors(pal.dark)
-    let menu_st = v.style(ui.Style { bg: .Some(pal.bg), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true })
+    let menu_st = v.style(ui.Style { bg: .Some(color_rgba(if pal.dark { 0x000000u32 } else { 0xFFFFFFu32 }, 0.004)), border: .Some(edge), border_w: 1.0, radius: 8.0, clip_children: true })
     let center = if st.popup is .Some(p) { p.center } else { 0.0 }
     v.col("tbr-menu", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), pad: ui.Insets.all(3.0), style: menu_st }) { mut v =>
         if key.starts_with("tray:") {
@@ -3534,6 +3635,100 @@ test "taskbar_app_click_always_acts_and_ends_a_jittered_drag" {
     pair.windows[1].is_foreground = false
     pair.windows[0].is_foreground = true
     assert tbr_next_window(pair) == 2
+}
+
+test "taskbar_drag_preview_opens_a_gap_at_the_target" {
+    let right: [u64; 5] = [0, 3, 1, 2, 4]
+    let back: [u64; 5] = [0, 2, 3, 1, 4]
+    for i in 0..5u64 {
+        // Left to right, right to left, and back over its own slot.
+        assert taskbar_drag_preview_slot(1, 3, i) == right[i]
+        assert taskbar_drag_preview_slot(3, 1, i) == back[i]
+        assert taskbar_drag_preview_slot(2, 2, i) == i
+        // Nothing dragged: `from` and `target` are both past the last slot.
+        assert taskbar_drag_preview_slot(5, 5, i) == i
+    }
+}
+
+test "taskbar_dragged_app_stays_within_the_visible_slots" {
+    let pitch = core.TaskbarSize.Normal.metrics().pitch
+    assert taskbar_drag_x(core.TaskDrag.new(1, "app-1", 1, 7.0, pitch, 6), pitch, 4) == pitch + 7.0
+    assert taskbar_drag_x(core.TaskDrag.new(1, "app-1", 1, -500.0, pitch, 6), pitch, 4) == 0.0
+    // Two of the six apps are behind "more apps".
+    assert taskbar_drag_x(core.TaskDrag.new(1, "app-1", 1, 900.0, pitch, 6), pitch, 4) == 3.0 * pitch
+    assert taskbar_drag_x(core.TaskDrag.new(1, "app-1", 0, 900.0, pitch, 1), pitch, 0) == 0.0
+}
+
+/// The id and left padding of every node the bar declares.
+priv fn tbrt_bar_nodes(st: TaskbarRightState) -> (Vec<ui.Id>, Vec<f32>) {
+    let apps: Vec<core.App> = []
+    let v = ui.View.new<TaskbarRightMsg>(1024, 1600.0, 48.0)
+    draw_taskbar_right(st, TaskbarWidgetProps {}, apps.view_of(), 1600.0, mut v)
+    let ids: Vec<ui.Id> = []
+    let lefts: Vec<f32> = []
+    for i in 0..v.decl.len() {
+        ids.push(v.decl.id[i])
+        lefts.push(v.decl.pad[i].left)
+    }
+    (ids, lefts)
+}
+
+test "taskbar_drag_moves_icons_without_changing_their_keys" {
+    let st = tbrt_state(4)
+    let (idle, idle_x) = tbrt_bar_nodes(st)
+    let dx = 2.0 * st.prefs.size.metrics().pitch
+    let _ = tbrt_send(mut st, .DragApp { key: "app-0", from: 0, dx: dx })
+    let (dragged, dragged_x) = tbrt_bar_nodes(st)
+    assert dragged.len() == idle.len()
+    let moved: u64 = 0
+    for i in 0..idle.len() {
+        if idle[i].is_none() { continue }
+        let found = false
+        for k in 0..dragged.len() {
+            if dragged[k] == idle[i] {
+                found = true
+                if dragged_x[k] != idle_x[i] { moved += 1 }
+            }
+        }
+        assert found
+    }
+    // The dragged app and the two it passed; the fourth stays where it is.
+    assert moved == 3
+}
+
+test "taskbar_start_menu_opens_above_start" {
+    let st = tbrt_state(5)
+    let m = st.prefs.size.metrics()
+    let widgets = TaskbarWidgetProps {}
+    let zones = taskbar_zones(st, widgets, 1600.0)
+    let bar_center = tbr_module_center(zones, .Apps)
+    let left = bar_center - tbrt_slot_width(zones, .Apps) / 2.0
+    let at = taskbar_start_center(left, m)
+    assert at == left + 5.0 + m.slot / 2.0
+    // Start is the first slot, well left of the middle of its pill.
+    assert at < bar_center - 2.0 * m.pitch
+    let effects = tbrt_send(mut st, .Open { kind: core.TaskbarSurface.Menu, key: "", center: at })
+    assert tbrt_count(effects, "show") == 1
+    assert tbr_is_open(st, .Menu, "")
+    if st.popup is .Some(p) { assert p.center == at }
+}
+
+test "taskbar_input_buttons_anchor_to_themselves" {
+    let (_, _, alone) = tbr_input_centers(100.0, 28.0, 36.0, false, false)
+    assert alone == 100.0
+    let (touch, pen, layout) = tbr_input_centers(100.0, 28.0, 36.0, true, true)
+    assert touch == 68.0 && pen == 96.0 && layout == 128.0
+    let (_, only_pen, beside) = tbr_input_centers(100.0, 28.0, 36.0, false, true)
+    assert only_pen == 82.0 && beside == 114.0
+}
+
+test "taskbar_hover_is_visible_in_both_themes" {
+    assert tbr_hover(false) == color_rgba(0x000000u32, 0.075)
+    assert tbr_hover(true) == color_rgba(0xFFFFFFu32, 0.095)
+    let (light, light_edge) = tbr_raise(false)
+    assert light == color_rgba(0xFFFFFFu32, 0.55) && light_edge == color_rgba(0x000000u32, 0.14)
+    let (dark, dark_edge) = tbr_raise(true)
+    assert dark == color_rgba(0xFFFFFFu32, 0.095) && dark_edge == color_rgba(0xFFFFFFu32, 0.14)
 }
 
 test "taskbar_battery_glyph_steps_by_tenths" {

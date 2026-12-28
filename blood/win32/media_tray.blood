@@ -3190,7 +3190,15 @@ priv const MT_IID_UIA_ELEMENT3: Guid = Guid {
     data4: [0xA7u8, 0xDEu8, 0x7Du8, 0xB9u8, 0xAFu8, 0x12u8, 0xC2u8, 0x96u8],
 }
 
+priv const MT_IID_TOGGLE_PATTERN: Guid = Guid {
+    data1: 0x56D00BD0u32,
+    data2: 0xC4F4u16,
+    data3: 0x433Cu16,
+    data4: [0xA8u8, 0x36u8, 0x1Au8, 0x52u8, 0xA5u8, 0x7Eu8, 0x08u8, 0x92u8],
+}
+
 priv const MT_UIA_INVOKE_PATTERN_ID: i32 = 10000i32
+priv const MT_UIA_TOGGLE_PATTERN_ID: i32 = 10015i32
 priv const MT_UIA_CONTROL_TYPE_PROPERTY_ID: i32 = 30003i32
 priv const MT_UIA_NAME_PROPERTY_ID: i32 = 30005i32
 priv const MT_UIA_CLASS_NAME_PROPERTY_ID: i32 = 30012i32
@@ -3815,6 +3823,110 @@ pub fn tray_click_uia(id: str, tooltip: str, right_click: bool) -> bool needs {
     let apps = mt_tray_apps(rows)
     let unused: Vec<MtUiaButton> = []
     mt_uia_run(MtTrayRequest { id: id.clone(), name: tooltip.clone(), right_click }, apps, mut unused)
+}
+
+/// Find and invoke Explorer's hidden tray chevron (`kind == 1`) or input indicator (`kind == 2`)
+/// via UI Automation (`native/systray.cpp::visit` chrome mode).
+priv fn mt_uia_invoke_chrome_once(kind: i32) -> bool needs {
+    User32Win, Ole32, ComCall, SystemControlsCom, SystemControlsApi, MediaTrayUia, std.Unsafe
+} {
+    let init = Ole32.co_initialize_ex(0u64, COINIT_MULTITHREADED)
+    if init < 0i32 && init != SC_RPC_E_CHANGED_MODE { return false }
+    defer { if init >= 0i32 { Ole32.co_uninitialize() } }
+    let bar = User32Win.find_window_w(to_utf16("Shell_TrayWnd"), 0u64)
+    let shell_pid = sc_shell_process_id()
+    if bar == 0u64 || shell_pid == 0u32 || mt_window_pid(bar) != shell_pid { return false }
+    let uia: u64 = 0u64
+    if Ole32.co_create_instance(SC_CLSID_CUIAUTOMATION, 0u64, CLSCTX_INPROC_SERVER, SC_IID_IUIAUTOMATION, mut uia) < 0i32 || uia == 0u64 {
+        return false
+    }
+    defer { let _ = com_release(uia) }
+    let button_type = UiVariant { vt: MT_VT_I4, val_lo: MT_UIA_BUTTON_CONTROL_TYPE_ID }
+    let condition: u64 = 0u64
+    if SystemControlsCom.uia_create_property_condition(vtable_slot(uia, 23u64), uia, MT_UIA_CONTROL_TYPE_PROPERTY_ID, button_type, mut condition) < 0i32 || condition == 0u64 {
+        return false
+    }
+    defer { let _ = com_release(condition) }
+    let areas: Vec<MtTrayArea> = []
+    mt_tray_add_areas(bar, true, shell_pid, mut areas)
+    for area in areas {
+        let base: u64 = 0u64
+        if SystemControlsCom.uia_element_from_handle(vtable_slot(uia, 6u64), uia, area.target, mut base) < 0i32 || base == 0u64 {
+            continue
+        }
+        let items: u64 = 0u64
+        let hr = MediaTrayUia.element_find_all(vtable_slot(base, 6u64), base, SC_TREE_SCOPE_DESCENDANTS, condition, mut items)
+        let _ = com_release(base)
+        if hr < 0i32 || items == 0u64 { continue }
+        let count: i32 = 0i32
+        let ok = MediaTrayUia.array_length(vtable_slot(items, 3u64), items, mut count) >= 0i32 && count > 0i32
+        let invoked = false
+        if ok {
+            for i in 0..std.num.min(count.to_u64(), MT_TRAY_ICON_LIMIT) {
+                let item: u64 = 0u64
+                if MediaTrayUia.array_element(vtable_slot(items, 4u64), items, i.to_i32(), mut item) < 0i32 || item == 0u64 {
+                    continue
+                }
+                let cls = mt_uia_text(item, MT_UIA_CLASS_NAME_PROPERTY_ID)
+                let aid = mt_uia_text(item, SC_UIA_AUTOMATION_ID_PROPERTY_ID)
+                let name = mt_uia_text(item, MT_UIA_NAME_PROPERTY_ID)
+                if tray_chrome_kind(aid, cls, name) == kind {
+                    let invoke: u64 = 0u64
+                    if MediaTrayUia.element_pattern_as(
+                        vtable_slot(item, 14u64),
+                        item,
+                        MT_UIA_INVOKE_PATTERN_ID,
+                        MT_IID_INVOKE_PATTERN,
+                        mut invoke,
+                    ) >= 0i32 && invoke != 0u64 {
+                        invoked = MediaTrayUia.pattern_invoke(vtable_slot(invoke, 3u64), invoke) >= 0i32
+                        let _ = com_release(invoke)
+                    }
+                    if !invoked {
+                        let toggle: u64 = 0u64
+                        if MediaTrayUia.element_pattern_as(
+                            vtable_slot(item, 14u64),
+                            item,
+                            MT_UIA_TOGGLE_PATTERN_ID,
+                            MT_IID_TOGGLE_PATTERN,
+                            mut toggle,
+                        ) >= 0i32 && toggle != 0u64 {
+                            // IUIAutomationTogglePattern::Toggle is also vtable slot 3.
+                            invoked = MediaTrayUia.pattern_invoke(vtable_slot(toggle, 3u64), toggle) >= 0i32
+                            let _ = com_release(toggle)
+                        }
+                    }
+                }
+                let _ = com_release(item)
+                if invoked { break }
+            }
+        }
+        let _ = com_release(items)
+        if invoked { return true }
+    }
+    false
+}
+
+/// Reveal Explorer's cloaked taskbar briefly and invoke the native system tray overflow chevron
+/// (`native/systray.cpp::tb_native_overflow`). Returns the reveal lease token (> 0) on success.
+pub fn open_native_overflow(mut shell: ShellReplaceState) -> u64 needs {
+    User32Win, Kernel32, Kernel32Sys, Ole32, ComCall, SystemControlsCom, SystemControlsApi, MediaTrayUia, ShellReplaceApi, std.Unsafe
+} {
+    let _ = SystemControlsApi.allow_set_foreground_window(0xFFFFFFFFu32)
+    let bar = User32Win.find_window_w(to_utf16("Shell_TrayWnd"), 0u64)
+    let shell_pid = sc_shell_process_id()
+    if bar == 0u64 || shell_pid == 0u32 || mt_window_pid(bar) != shell_pid { return 0u64 }
+    let token = shell_reveal(mut shell, bar)
+    if token == 0u64 { return 0u64 }
+    for _ in 0..12u64 {
+        if mt_uia_invoke_chrome_once(1i32) {
+            return if shell_tray_lease(mut shell, token, true) { token } else { 0u64 }
+        }
+        if token == 1u64 { break }
+        ShellReplaceApi.sleep(25u32)
+    }
+    let _ = shell_tray_lease(mut shell, token, false)
+    0u64
 }
 
 /// Read the notification icons, main bar first.

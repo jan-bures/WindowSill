@@ -18,6 +18,12 @@ pub struct Palette {
     pub danger: ui.Color
     pub success: ui.Color
     pub warning: ui.Color
+    /// The fill of a button without one of its own while the pointer is over it.
+    pub quiet_hover: ui.Color = color_rgba(0x000000u32, 0.075)
+    /// A button with a fill: at rest, under the pointer, and its edge.
+    pub control: ui.Color = color_rgba(0xFFFFFFu32, 0.72)
+    pub control_hover: ui.Color = color_rgba(0x000000u32, 0.065)
+    pub control_border: ui.Color = color_rgba(0x000000u32, 0.11)
 }
 
 pub fn color_rgb(hex: u32) -> ui.Color {
@@ -50,14 +56,15 @@ pub fn pill_surface_colors(dark: bool) -> (ui.Color, ui.Color) {
 }
 
 /// `Theme::new` of `src/ui.rs`: `card` is its card, `card_hover` its hover, `card_pressed` its hot
-/// surface, `surface_alt` its control and `border` its control line.
+/// surface, `surface_alt` its control and `border` its control line. The hover fills are stronger
+/// than in Rust, whose values can hardly be seen over the acrylic here.
 pub fn palette(dark: bool, accent_rgb: u32) -> Palette {
     if dark {
         Palette {
             dark: true,
             bg: color_rgb(0x202020u32),
             card: color_rgba(0xFFFFFFu32, 0.05),
-            card_hover: color_rgba(0xFFFFFFu32, 0.084),
+            card_hover: color_rgba(0xFFFFFFu32, 0.095),
             card_pressed: color_rgb(0x383838u32),
             surface_alt: color_rgba(0xFFFFFFu32, 0.06),
             border: color_rgba(0xFFFFFFu32, 0.07),
@@ -68,13 +75,17 @@ pub fn palette(dark: bool, accent_rgb: u32) -> Palette {
             danger: color_rgb(0xFF99A4u32),
             success: color_rgb(0x6CCB5Fu32),
             warning: color_rgb(0xFCE100u32),
+            quiet_hover: color_rgba(0xFFFFFFu32, 0.095),
+            control: color_rgba(0xFFFFFFu32, 0.07),
+            control_hover: color_rgba(0xFFFFFFu32, 0.12),
+            control_border: color_rgba(0xFFFFFFu32, 0.11),
         }
     } else {
         Palette {
             dark: false,
             bg: color_rgb(0xF3F3F3u32),
             card: color_rgba(0xFFFFFFu32, 0.70),
-            card_hover: color_rgba(0x000000u32, 0.037),
+            card_hover: color_rgba(0x000000u32, 0.068),
             card_pressed: color_rgb(0xE8E8E8u32),
             surface_alt: color_rgba(0xFFFFFFu32, 0.70),
             border: color_rgba(0x000000u32, 0.058),
@@ -85,6 +96,10 @@ pub fn palette(dark: bool, accent_rgb: u32) -> Palette {
             danger: color_rgb(0xC42B1Cu32),
             success: color_rgb(0x0F7B0Fu32),
             warning: color_rgb(0x9D5D00u32),
+            quiet_hover: color_rgba(0x000000u32, 0.075),
+            control: color_rgba(0xFFFFFFu32, 0.72),
+            control_hover: color_rgba(0x000000u32, 0.065),
+            control_border: color_rgba(0x000000u32, 0.11),
         }
     }
 }
@@ -98,4 +113,16 @@ test "theme fonts, pill colors and accent fallbacks" {
     assert palette(true, 0x123456u32).accent == color_rgb(0x123456u32)
     let (fill, line) = pill_surface_colors(true)
     assert fill == color_rgba(0x2C2C2Cu32, 0.851) && line == color_rgba(0x757575u32, 0.40)
+}
+
+test "hover fills are strong enough to see in both themes" {
+    let light = palette(false, 0u32)
+    assert light.card_hover == color_rgba(0x000000u32, 0.068)
+    assert light.quiet_hover == color_rgba(0x000000u32, 0.075)
+    assert light.control_hover == color_rgba(0x000000u32, 0.065)
+    let dark = palette(true, 0u32)
+    assert dark.card_hover == color_rgba(0xFFFFFFu32, 0.095)
+    assert dark.quiet_hover == color_rgba(0xFFFFFFu32, 0.095)
+    assert dark.control == color_rgba(0xFFFFFFu32, 0.07) && dark.control_hover == color_rgba(0xFFFFFFu32, 0.12)
+    assert dark.control_border != light.control_border
 }

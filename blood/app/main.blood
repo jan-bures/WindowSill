@@ -44,6 +44,7 @@ priv const HOST_ICON_BYTES: u64 = 16777216u64
 // take to appear or go, and how long a click that already closed it cannot open it again.
 priv const HOST_NATIVE_QUICK: i32 = 1i32
 priv const HOST_NATIVE_NOTICES: i32 = 2i32
+priv const HOST_NATIVE_OVERFLOW: i32 = 3i32
 priv const HOST_NATIVE_POLL_NS: u64 = 25000000u64
 priv const HOST_NATIVE_SETTLE_NS: u64 = 180000000u64
 priv const HOST_NATIVE_TIMEOUT_NS: u64 = 2500000000u64
@@ -71,8 +72,20 @@ pub enum Msg {
     PollTick
     /// Wakes `main` to look at an open Windows flyout. Only sent while there is one.
     NativeTick
+    /// Blinks the search field caret while Start is focused.
+    CaretTick
+    /// Steps the Start open/close slide animation.
+    AnimTick
     QueryChanged(str)
     ClearQuery
+    SearchHover(bool)
+    TypeSearch(str)
+    HomeWheel(ui.Id, f32)
+    PinApp(u64)
+    RevealFile(u64)
+    RevealCommand(u64)
+    RevealQuick(u64)
+    RunQuickAdmin(u64)
     TogglePhone
     ToggleTheme
     ToggleStart
@@ -155,6 +168,7 @@ pub struct NativeWatch {
 }
 
 priv fn host_zero_pair() -> (u64, u64) { (0u64, 0u64) }
+priv fn host_zero_sky() -> (u8, u32, u32) { (255u8, 0u32, 0u32) }
 
 pub struct AppState {
     pub apps: Vec<core.App> = []
@@ -256,6 +270,13 @@ pub struct AppState {
     pub phone_card: core.PhoneCard = core.PhoneCard {}
     pub phone_ready: bool = false
     pub weather: Option<core.Forecast> = .None
+    pub weather_sky: ui.ImageId = ui.ImageId.none()
+    pub weather_sky_key: (u8, u32, u32) = host_zero_sky()
+    pub start_anim: core.StartAnim = core.StartAnim.Closed
+    pub focus_search: bool = false
+    pub caret_on: bool = true
+    pub search_hover: bool = false
+    pub home_scroll_target: f32 = 0.0
     pub media_art: ui.ImageId = ui.ImageId.none()
     pub media_art_key: u64 = 0u64
     /// The cover on show and a hash of its pixels, 0 without one.
@@ -334,6 +355,11 @@ priv fn host_home_apps_y(s: AppState) -> f32 {
 priv fn host_sync_panel(mut s: AppState) {
     let lay = host_layout(s)
     let view = s.board.app_view
+    let pinned: Vec<str> = []
+    for a in s.board.apps() {
+        if !pinned.contains(a.key) { pinned.push(a.key.clone()) }
+    }
+    s.apps_flyout.panel.pinned_keys = pinned
     s.apps_flyout.panel.sync(s.apps.view_of(), view, lay.main_w, lay.view_h)
 }
 
@@ -576,9 +602,11 @@ priv fn host_start_keys(s: AppState, mut v: ui.View<Msg>) {
 }
 
 /// The surface of a floating card over the window's acrylic (`src/ui.rs::rounded_material`).
+/// Uses 0.004 alpha so `OverlayHud` treats the whole card as a solid hit surface while letting
+/// the Win32 Acrylic `BackdropSlot` sibling behind it shine through untouched.
 priv fn host_card_style(dark: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(if dark { color_rgba(0x2C2C2Cu32, 0.88) } else { color_rgba(0xFCFCFCu32, 0.88) }),
+        bg: .Some(color_rgba(if dark { 0x000000u32 } else { 0xFFFFFFu32 }, 0.004)),
         border: .Some(if dark { color_rgba(0x757575u32, 0.40) } else { color_rgba(0x000000u32, 0.09) }),
         border_w: 1.0,
         radius: 8.0,
@@ -592,11 +620,16 @@ priv fn host_draw_start(s: AppState, mut v: ui.View<Msg>) {
     let ctx = host_flyout_context(s)
     let undo = !s.save_failed && !s.notice.is_empty() && !s.editor.history.is_empty()
     let root_st = v.style(host_card_style(s.board.dark))
+    let can_type = !s.editor.renaming
+        && s.apps_flyout.fly.root.is_none()
+        && s.apps_flyout.confirm.is_none()
+        && s.apps_flyout.panel.jump.is_none()
+        && s.apps_flyout.panel.category.is_none()
     v.stack("start-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         host_start_keys(s, mut v)
         v.row("start-shell", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(HOST_PAD) }) { mut v =>
             v.col("start-main", ui.Box { w: .Fixed(lay.main_w), h: .Fill, gap: HOST_GAP }) { mut v =>
-                draw_search_bar(s, pal, mut v)
+                draw_search_bar(s, pal, mut v, s.caret_on, s.search_hover)
                 v.col("start-body", ui.Box { w: .Fill, h: .Fill, gap: HOST_GAP }) { mut v =>
                     if s.query.trim().is_empty() {
                         host_draw_home(s, pal, lay, mut v)
@@ -629,6 +662,14 @@ priv fn host_draw_start(s: AppState, mut v: ui.View<Msg>) {
                 draw_apps_overlays(mut v, pal, own, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h, s.hover_tip)
             } else {
                 draw_apps_overlays(mut v, pal, s.apps_flyout, ctx, s.apps.view_of(), s.app_images, s.start_w, s.start_h, s.hover_tip)
+            }
+        })
+    }
+    if can_type {
+        v.on_input({ move e =>
+            match e.kind {
+                .Text { text } => if !text.is_empty() { .Send(Msg.TypeSearch(text)) } else { .Pass }
+                _ => .Pass
             }
         })
     }
@@ -763,16 +804,41 @@ priv fn host_draw_home(s: AppState, pal: Palette, lay: HostLayout, mut v: ui.Vie
                     Msg.SetAppView(core.AppView.List),
                 )
             }
-            // `draw_apps_panel` scrolls by itself and takes the wheel. Here the page scrolls, so
-            // the rows are laid out at their full height.
+            // Only materialize the rows near the visible slice of the home scroll view, keeping
+            // spacers above and below so the full scroll range stays intact and scrolling stays
+            // light even with hundreds of installed apps.
+            let overscan = 280.0
+            let vis_top = s.home_seen - overscan
+            let vis_bot = s.home_seen + lay.view_h + overscan
+            let top_pad: f32 = 0.0
+            let bot_pad: f32 = 0.0
+            let first_row = s.apps_flyout.panel.rows.len()
+            let end_row: u64 = 0u64
+            let ry: f32 = 0.0
+            for r in 0..s.apps_flyout.panel.rows.len() {
+                let rh = s.apps_flyout.panel.rows[r].h
+                if ry + rh < vis_top {
+                    top_pad += rh
+                } else if ry <= vis_bot {
+                    if first_row == s.apps_flyout.panel.rows.len() { first_row = r }
+                    end_row = r + 1u64
+                } else {
+                    bot_pad += rh
+                }
+                ry += rh
+            }
             v.col("apps-body", ui.Box { w: .Fixed(lay.main_w), h: .Hug }) { mut v =>
+                if top_pad > 0.0 { v.spacer("apps-top-pad", .Fill, .Fixed(top_pad)) }
                 v.scope("apps", { move m => Msg.HomeApps(here, move m) }, { mut v =>
-                    for r in 0..s.apps_flyout.panel.rows.len() {
-                        v.col_ix(r, ui.Box { w: .Fill, h: .Fixed(s.apps_flyout.panel.rows[r].h) }) { mut v =>
-                            draw_apps_row(mut v, pal, s.apps_flyout.panel, r, s.apps.view_of(), s.app_images)
+                    if first_row < end_row {
+                        for r in first_row..end_row {
+                            v.col_ix(r, ui.Box { w: .Fill, h: .Fixed(s.apps_flyout.panel.rows[r].h) }) { mut v =>
+                                draw_apps_row(mut v, pal, s.apps_flyout.panel, r, s.apps.view_of(), s.app_images)
+                            }
                         }
                     }
                 })
+                if bot_pad > 0.0 { v.spacer("apps-bot-pad", .Fill, .Fixed(bot_pad)) }
             }
             // The place of the list tells how far the page is scrolled.
             let seen = s.home_seen
@@ -785,6 +851,19 @@ priv fn host_draw_home(s: AppState, pal: Palette, lay: HostLayout, mut v: ui.Vie
                 }
             })
         }
+        v.on_input({ move e =>
+            match e.kind {
+                .Wheel { dy, precise, .. } => {
+                    if dy != 0.0 {
+                        let delta = if precise { dy } else { dy * 2.6 }
+                        .Send(Msg.HomeWheel(home, delta))
+                    } else {
+                        .Pass
+                    }
+                }
+                _ => .Pass
+            }
+        })
         if s.apps_flyout.panel.jump is .Some(jump) {
             v.scope("apps-index", { move m => Msg.HomeApps(home, move m) }, { mut v =>
                 draw_letter_index(mut v, pal, jump, lay.main_w, lay.view_h)
@@ -798,32 +877,6 @@ priv fn host_draw_results(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
     let title_st = v.style(ui.Style { color: .Some(pal.fg) })
     let sub_st = v.style(ui.Style { color: .Some(pal.muted) })
     draw_search_results(s, pal, heading_st, title_st, sub_st, mut v)
-    if s.files.is_empty() { return }
-    let row_st = v.style(ui.Style {
-        bg: .Some(pal.card),
-        hover_bg: .Some(pal.card_hover),
-        pressed_bg: .Some(pal.card_pressed),
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 5.0),
-    })
-    let sel_st = v.style(ui.Style {
-        bg: .Some(pal.card_hover),
-        border: .Some(pal.accent),
-        border_w: 1.5,
-        radius: 8.0,
-        pad: ui.Insets.xy(12.0, 5.0),
-    })
-    let before = host_result_count(s) - s.files.len()
-    v.col("files", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-        v.text("sec-files", "Files", heading_st)
-        for i in 0..s.files.len() {
-            let st = if before + i == s.selected_row { sel_st } else { row_st }
-            v.row_at("file-hit", i, ui.Box { w: .Fill, h: .Hug, align: .Center, style: st }) { mut v =>
-                v.text_box("file-path", s.files[i].path, .Fill, .Hug, title_st)
-            }
-            v.on_click(Msg.LaunchFile(i))
-        }
-    }
 }
 
 /// The state one bar draws: its monitor, groups and images. The open flyout and a dragged app
@@ -871,6 +924,7 @@ priv fn host_draw_popup(s: AppState, mut v: ui.View<Msg>) {
     st.tray_icons = s.popup_tray.clone()
     let widgets = s.widgets.clone()
     widgets.media.data.art = s.popup_art
+    widgets.weather.sky_image = s.weather_sky
     host_usage_icons(mut widgets, s.popup_ai)
     v.stack("popup-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.key(.Escape, ui.Mods {}, Msg.Right(TaskbarRightMsg.Dismiss))
@@ -880,20 +934,43 @@ priv fn host_draw_popup(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn host_win_title(id: WinId) -> str {
+    match id {
+        .Start => "WindowSill"
+        .PhonePanel => "WindowSill Phone"
+        .Taskbar => "WindowSill Taskbar"
+        .SecondaryTaskbar(mon) => "WindowSill Taskbar #$mon"
+        .TaskbarPopup => "WindowSill Flyout"
+    }
+}
+
+/// Resolve the real Win32 `HWND` for an open `Runner` window (`Runner.window_handle` returns
+/// `ui`'s opaque host pointer rather than the Win32 `HWND`).
+priv fn host_hwnd(runner: ui.app.Runner<WinId, Msg>, id: WinId) -> u64 needs { win32.User32Win, win32.Kernel32 } {
+    if runner.window_handle(id) == 0u64 { return 0u64 }
+    win32.find_own_window(host_win_title(id))
+}
+
+priv fn host_start_shown(s: AppState) -> bool {
+    s.start_visible || s.start_anim.moving()
+}
+
 fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     let theme = if s.board.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
     let at = host_start_origin(s)
+    let shown = host_start_shown(s)
     sh.window_with(
         WinId.Start,
-        "WindowSill",
+        host_win_title(WinId.Start),
         ui.app.WindowSpec {
-            // A panel has no title bar. It is as wide as Start alone; the phone card is a window.
-            kind: ui.app.WindowKind.FloatingPanel {
+            // OverlayHud clears its DirectComposition swapchain to transparent so our Win32 Acrylic
+            // BackdropSlot sibling shines through; `allow_activation` clears WS_EX_NOACTIVATE.
+            kind: ui.app.WindowKind.OverlayHud {
                 size: ui.app.Size { w: s.start_w, h: s.start_h },
                 origin: .Some(ui.app.Point { x: at.x, y: at.y }),
-                focus: ui.PanelFocus.Activating,
+                level: ui.WindowLevel.PopUp,
                 close: if s.taskbar_enabled { ui.app.ClosePolicy.Hide } else { ui.app.ClosePolicy.Close },
-                visible: s.start_visible,
+                visible: shown,
             },
             theme,
             // The home page lays out every app, not only the visible ones.
@@ -908,13 +985,13 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         let side = host_phone_rect(s)
         sh.window_with(
             WinId.PhonePanel,
-            "WindowSill Phone",
+            host_win_title(WinId.PhonePanel),
             ui.app.WindowSpec {
-                kind: ui.app.WindowKind.FloatingPanel {
+                kind: ui.app.WindowKind.OverlayHud {
                     size: ui.app.Size { w: side.w, h: side.h },
                     origin: .Some(ui.app.Point { x: side.x, y: side.y }),
-                    focus: ui.PanelFocus.NonActivating,
-                    visible: s.start_visible,
+                    level: ui.WindowLevel.PopUp,
+                    visible: shown,
                 },
                 theme,
                 capacity: 1024u64,
@@ -925,7 +1002,7 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         let bar = host_bar_rect(s, s.primary)
         sh.window_with(
             WinId.Taskbar,
-            "WindowSill Taskbar",
+            host_win_title(WinId.Taskbar),
             ui.app.WindowSpec {
                 kind: ui.app.WindowKind.OverlayHud {
                     size: ui.app.Size { w: bar.w, h: bar.h },
@@ -938,9 +1015,10 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         )
         for other in s.secondary_monitors {
             let r = host_bar_rect(s, host_bar_monitor(other))
+            let sec_id = WinId.SecondaryTaskbar(other.id)
             sh.window_with(
-                WinId.SecondaryTaskbar(other.id),
-                "WindowSill Taskbar",
+                sec_id,
+                host_win_title(sec_id),
                 ui.app.WindowSpec {
                     kind: ui.app.WindowKind.OverlayHud {
                         size: ui.app.Size { w: r.w, h: r.h },
@@ -956,12 +1034,12 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
             let r = host_popup_rect(s)
             sh.window_with(
                 WinId.TaskbarPopup,
-                "WindowSill Flyout",
+                host_win_title(WinId.TaskbarPopup),
                 ui.app.WindowSpec {
-                    kind: ui.app.WindowKind.FloatingPanel {
+                    kind: ui.app.WindowKind.OverlayHud {
                         size: ui.app.Size { w: r.w, h: r.h },
                         origin: .Some(ui.app.Point { x: r.x, y: r.y }),
-                        focus: ui.PanelFocus.Activating,
+                        level: ui.WindowLevel.PopUp,
                         visible: true,
                     },
                     theme,
@@ -975,6 +1053,12 @@ fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     sh.every("poll", std.time.millis(1000i64), Msg.PollTick)
     if s.native.kind != 0i32 || s.native_want != 0i32 {
         sh.every("native-watch", std.time.millis(30i64), Msg.NativeTick)
+    }
+    if s.start_anim.moving() {
+        sh.every("start-anim", std.time.millis(12i64), Msg.AnimTick)
+    }
+    if s.start_visible && s.start_focused {
+        sh.every("caret-blink", std.time.millis(530i64), Msg.CaretTick)
     }
 }
 
@@ -1032,8 +1116,19 @@ priv fn host_send_launch(mut s: AppState, move target: WorkerTarget) {
 
 /// Show or hide Start. The bar marks its button while Start is open.
 priv fn host_show_start(mut s: AppState, on: bool) {
+    let m = host_start_monitor(s)
+    let at = m.start_bounds(host_strip(s, m), host_start_span(s), s.start_h)
     s.start_visible = on
     s.taskbar_right.start_open = on
+    if on {
+        s.focus_search = true
+        s.caret_on = true
+        s.start_anim.open(s.now_ns, m.id, at, s.taskbar_enabled)
+    } else {
+        s.search_hover = false
+        s.home_scroll_target = 0.0
+        s.start_anim.close(s.now_ns, m.id, at, s.taskbar_enabled)
+    }
 }
 
 /// Start closes after a launch, unless it is the only window.
@@ -1832,6 +1927,13 @@ priv fn host_apps(mut s: AppState, move msg: AppsFlyoutMsg) needs {
             host_open_phone(mut s, to)
         }
         .OpenFolder(i) => host_open_folder(mut s, i)
+        .TogglePin(i) => {
+            if i < s.apps.len() {
+                let key = s.apps[i].key.clone()
+                let cmd = if s.board.is_pinned(key) { EditorCmd.Unpin(key.clone()) } else { EditorCmd.Pin(key.clone()) }
+                host_editor(mut s, cmd)
+            }
+        }
         .RetrySave => host_retry_prefs(mut s)
         .UndoLayout => host_editor(mut s, EditorCmd.Undo)
     }
@@ -1986,7 +2088,7 @@ priv fn host_right_effect(mut s: AppState, move effect: TaskbarRightEffect, mut 
             match which {
                 .QuickSettings => s.native_want = HOST_NATIVE_QUICK
                 .Notifications => s.native_want = HOST_NATIVE_NOTICES
-                .Overflow => { let _ = win32.send_win_chord(0x42u16) }
+                .Overflow => s.native_want = HOST_NATIVE_OVERFLOW
                 .Input => { let _ = win32.send_win_chord(0x20u16) }
             }
         }
@@ -2105,10 +2207,13 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
 } {
     s.now_ns = std.sys.Clock.now()
     // Pins, recent apps, the query and the page all decide which icons Start needs.
-    if !(msg is .Noop) && !(msg is .NativeTick) { s.start_dirty = true }
+    if !(msg is .Noop) && !(msg is .NativeTick) && !(msg is .CaretTick) && !(msg is .AnimTick) { s.start_dirty = true }
     match move msg {
         // `main` does the work of a native tick after this turn.
-        .Noop | .NativeTick => {}
+        .Noop | .NativeTick | .AnimTick => {}
+        .CaretTick => {
+            if s.start_visible && s.start_focused { s.caret_on = !s.caret_on }
+        }
         .PollTick => {
             s.ticked = true
             // A photo that expired has to go.
@@ -2125,8 +2230,85 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             host_refresh_widgets(mut s)
             host_flush_prefs(mut s)
         }
-        .QueryChanged(q) => host_set_query(mut s, q)
-        .ClearQuery => host_set_query(mut s, "")
+        .QueryChanged(q) => {
+            s.caret_on = true
+            host_set_query(mut s, q)
+        }
+        .ClearQuery => {
+            s.caret_on = true
+            host_set_query(mut s, "")
+            cmds.focus(search_input_id())
+        }
+        .SearchHover(on) => {
+            s.search_hover = on
+            win32.set_text_cursor(on)
+        }
+        .TypeSearch(text) => {
+            let next = s.query.clone()
+            next.push(text)
+            s.caret_on = true
+            host_set_query(mut s, next)
+            cmds.focus(search_input_id())
+        }
+        .HomeWheel(home, dy) => {
+            let total_apps: f32 = 0.0
+            for r in s.apps_flyout.panel.rows { total_apps += r.h }
+            let content_h = host_home_apps_y(s) + total_apps
+            let max_y = std.f32.max(content_h - host_layout(s).view_h, 0.0)
+            let next = std.f32.clamp(s.home_scroll_target + dy, 0.0, max_y)
+            s.home_scroll_target = next
+            let apps_y = host_home_apps_y(s)
+            s.home_seen = std.f32.max(next - apps_y, 0.0)
+            let scroll_spring = motion.Token {
+                enter: motion.Spring { duration: 0.16, bounce: 0.0 },
+                exit: motion.Spring { duration: 0.16, bounce: 0.0 },
+            }
+            cmds.animate(home, ui.Prop.Scroll, next, scroll_spring)
+        }
+        .PinApp(i) => {
+            if i < s.apps.len() {
+                let key = s.apps[i].key.clone()
+                let cmd = if s.board.is_pinned(key) { EditorCmd.Unpin(key.clone()) } else { EditorCmd.Pin(key.clone()) }
+                host_editor(mut s, cmd)
+            }
+        }
+        .RevealFile(i) => {
+            if i < s.files.len() {
+                let path = s.files[i].path.clone()
+                host_send_launch(mut s, WorkerTarget.File { path: path, reveal: true })
+                host_hide_start(mut s)
+            }
+        }
+        .RevealCommand(i) => {
+            if i < s.outcome.commands.len() {
+                let path = s.outcome.commands[i].path.clone()
+                host_send_launch(mut s, WorkerTarget.LocalPath { path: path, reveal: true })
+                host_hide_start(mut s)
+            }
+        }
+        .RevealQuick(i) => {
+            if i < s.outcome.quick.len() {
+                let hit = s.outcome.quick[i].clone()
+                if hit is .Path { path, .. } {
+                    host_send_launch(mut s, WorkerTarget.LocalPath { path: path.clone(), reveal: true })
+                    host_hide_start(mut s)
+                }
+            }
+        }
+        .RunQuickAdmin(i) => {
+            if i < s.outcome.quick.len() {
+                let hit = s.outcome.quick[i].clone()
+                if hit is .Run { command, resolved_path, resolved_args, .. } {
+                    if resolved_path is .Some(p) {
+                        let args = resolved_args.clone() ?? ""
+                        host_send_launch(mut s, WorkerTarget.Command { path: p.clone(), args: args, mode: 2u8 })
+                    } else {
+                        host_send_launch(mut s, WorkerTarget.Run { command: command.clone(), mode: 2u8 })
+                    }
+                    host_hide_start(mut s)
+                }
+            }
+        }
         .TogglePhone => {
             if host_phone_menu(s) { s.apps_flyout.dismiss() }
             s.board.show_phone = !s.board.show_phone
@@ -2205,14 +2387,21 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             let top: Option<f32> = .None
             if m is .PickLetter(letter) { top = s.apps_flyout.panel.letter_top(letter) }
             if top is .Some(y) {
+                let target = host_home_apps_y(s) + y
                 s.home_seen = y
-                cmds.animate(home, ui.Prop.Scroll, host_home_apps_y(s) + y, motion.INSTANT)
+                s.home_scroll_target = target
+                cmds.animate(home, ui.Prop.Scroll, target, motion.INSTANT)
             }
             host_apps(mut s, move m)
         }
         .StartInfo(w, h, focused) => {
             host_start_resized(mut s, w, h)
+            let gained = focused && !s.start_focused
             host_start_focus(mut s, focused)
+            if gained && s.start_visible && !s.editor.renaming {
+                s.focus_search = true
+                s.caret_on = true
+            }
         }
         .StartClosed => host_hide_start(mut s)
         .PopupFocus(on) => {
@@ -2235,6 +2424,10 @@ fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
             host_use_monitor(mut s, id)
             host_right(mut s, move m, mut cmds)
         }
+    }
+    if s.focus_search && s.start_visible && !s.editor.renaming {
+        s.focus_search = false
+        cmds.focus(search_input_id())
     }
 }
 
@@ -2862,6 +3055,8 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
         s.popup_ai = Map.new()
         s.popup_art = ui.ImageId.none()
         s.popup_art_key = 0u64
+        s.weather_sky = ui.ImageId.none()
+        s.weather_sky_key = host_zero_sky()
     }
     if popup != 0u64 {
         let groups = s.taskbar_right.groups.clone()
@@ -2871,6 +3066,25 @@ priv fn host_sync_images(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppState)
         host_fill_tray(mut runner, WinId.TaskbarPopup, mut s.popup_tray, s.tray_pixels)
         let _ = host_fill_ai(mut runner, WinId.TaskbarPopup, mut s.popup_ai, s.ai_pixels)
         let _ = host_fill_art(mut runner, WinId.TaskbarPopup, mut s.popup_art, mut s.popup_art_key, s.media_key, s.media_icon)
+        if host_popup_is(s, core.TaskbarSurface.Weather) {
+            let code = 1u64
+            let is_day = true
+            if s.weather is .Some(f) {
+                code = f.weather_code
+                is_day = f.is_day
+            }
+            let size = taskbar_popup_size(s.taskbar_right, host_work_h(s))
+            let px_h = std.num.max(std.f32.round(size.h * 0.5).to_u32(), 1u32)
+            let want = (weather_sky_mood(code, is_day), 190u32, px_h)
+            if want != s.weather_sky_key {
+                let sky = render_weather_sky(code, is_day, 190u32, px_h)
+                let old = s.weather_sky
+                s.weather_sky = host_upload(mut runner, WinId.TaskbarPopup, sky) ?? ui.ImageId.none()
+                s.weather_sky_key = want
+                host_free_image(mut runner, WinId.TaskbarPopup, old)
+                runner.invalidate(WinId.TaskbarPopup)
+            }
+        }
     }
 
     let bars: Map<u64, BarImages> = Map.new()
@@ -3119,10 +3333,10 @@ priv fn host_place_windows(mut runner: ui.app.Runner<WinId, Msg>, mut s: AppStat
 
 /// Put the other bars where they belong, in pixels: with mixed scaling a point does not name one
 /// place on the desktop. Does nothing to a bar that is already there.
-priv fn host_place_bars(runner: ui.app.Runner<WinId, Msg>, s: AppState) needs { win32.User32Win } {
+priv fn host_place_bars(runner: ui.app.Runner<WinId, Msg>, s: AppState) needs { win32.User32Win, win32.Kernel32 } {
     if !s.taskbar_enabled { return }
     for other in s.secondary_monitors {
-        let hwnd = runner.window_handle(WinId.SecondaryTaskbar(other.id))
+        let hwnd = host_hwnd(runner, WinId.SecondaryTaskbar(other.id))
         if hwnd == 0u64 { continue }
         let want = host_strip(s, host_bar_monitor(other))
         let have = win32.Rect {}
@@ -3139,14 +3353,130 @@ priv fn host_place_bars(runner: ui.app.Runner<WinId, Msg>, s: AppState) needs { 
     }
 }
 
-/// Put Start and the phone card on the monitor whose Start button was pressed, in pixels for the
-/// same reason as `host_place_bars`.
-priv fn host_place_start(runner: ui.app.Runner<WinId, Msg>, s: AppState) needs { win32.User32Win } {
-    if !s.taskbar_enabled || !s.start_visible || s.taskbar_right.monitors.len() < 2u64 { return }
+/// Put Start and the phone card where `start_anim` places them, in physical pixels.
+priv fn host_place_start(runner: ui.app.Runner<WinId, Msg>, mut s: AppState) needs { win32.User32Win, win32.Kernel32, std.sys.Clock } {
+    if !s.taskbar_enabled { return }
+    let moving = s.start_anim.moving()
+    if !s.start_visible && !moving { return }
+    let now = std.sys.Clock.now()
+    let frame = s.start_anim.step(now)
     let m = host_start_monitor(s)
     let at = m.start_bounds(host_strip(s, m), host_start_span(s), s.start_h)
-    host_move_card(runner.window_handle(WinId.Start), at.x, at.y)
-    host_move_card(runner.window_handle(WinId.PhonePanel), at.x + m.px(s.start_w + core.PHONE_GAP), at.y)
+    let dy = std.f32.round(frame.offset).to_i32()
+    host_move_card(host_hwnd(runner, WinId.Start), at.x, at.y + dy)
+    host_move_card(host_hwnd(runner, WinId.PhonePanel), at.x + m.px(s.start_w + core.PHONE_GAP), at.y + dy)
+}
+
+/// Reserve bottom work area via `SHAppBarMessage` on every bar monitor so maximized windows
+/// stop right above our taskbar (`native/taskbar.cpp::dockBar`).
+priv fn host_dock_bars(
+    runner: ui.app.Runner<WinId, Msg>,
+    s: AppState,
+    mut appbars: win32.AppBarState,
+    restart: bool,
+) needs { win32.Shell32Bar, win32.User32Win, win32.Kernel32 } {
+    let live: Set<u64> = Set.new()
+    let primary_hwnd = host_hwnd(runner, WinId.Taskbar)
+    if primary_hwnd != 0u64 {
+        let _ = live.insert(primary_hwnd)
+        let strip = host_strip(s, s.primary)
+        let target = win32.Rect { left: strip.x, top: strip.y, right: strip.right, bottom: strip.bottom }
+        let work = win32.Rect { left: s.primary.work.x, top: s.primary.work.y, right: s.primary.work.right, bottom: s.primary.work.bottom }
+        let _ = win32.appbar_dock(mut appbars, primary_hwnd, target, work, true, restart)
+    }
+    for other in s.secondary_monitors {
+        let hwnd = host_hwnd(runner, WinId.SecondaryTaskbar(other.id))
+        if hwnd == 0u64 { continue }
+        let _ = live.insert(hwnd)
+        let m = host_bar_monitor(other)
+        let strip = host_strip(s, m)
+        let target = win32.Rect { left: strip.x, top: strip.y, right: strip.right, bottom: strip.bottom }
+        let work = win32.Rect { left: m.work.x, top: m.work.y, right: m.work.right, bottom: m.work.bottom }
+        let _ = win32.appbar_dock(mut appbars, hwnd, target, work, true, restart)
+    }
+    // Undock any stale bar HWNDs from disconnected monitors.
+    let stale: Vec<u64> = []
+    for h in appbars.registered.items_view() {
+        if !live.contains(h) { stale.push(h) }
+    }
+    for h in stale { win32.appbar_undock(mut appbars, h) }
+}
+
+/// Monitor currently under the mouse pointer, falling back to the primary monitor.
+priv fn host_cursor_monitor(s: AppState) -> core.BarMonitor needs { win32.User32Win } {
+    let pt = win32.Point {}
+    if win32.User32Win.get_cursor_pos(mut pt) != 0i32 {
+        for m in s.taskbar_right.monitors {
+            if m.bounds.contains(pt.x, pt.y) { return m }
+        }
+    }
+    s.primary
+}
+
+/// Dispatch one global shell hotkey (`Win`, `Win+S`, `Win+N`, `Win+1..9`) from `WH_KEYBOARD_LL`.
+priv fn host_shell_hotkey(mut s: AppState, hk: win32.ShellHotkey) needs { win32.User32Win } {
+    if s.live_tiles.locked { return }
+    let m = host_cursor_monitor(s)
+    host_use_monitor(mut s, m.id)
+    s.taskbar_right.editing = false
+    s.taskbar_right.task_drag = .None
+    s.taskbar_right.module_drag = .None
+    match hk {
+        .ToggleStart => {
+            host_forget_popup(mut s)
+            if s.start_visible && s.start_monitor == m.id {
+                host_hide_start(mut s)
+            } else {
+                s.start_monitor = m.id
+                host_show_start(mut s, true)
+                s.raise_start = true
+                s.chrome_applied = false
+            }
+        }
+        .ToggleSearch => {
+            host_forget_popup(mut s)
+            if s.start_visible && !s.query.is_empty() {
+                host_hide_start(mut s)
+            } else {
+                if !s.start_visible { s.start_monitor = m.id }
+                host_show_start(mut s, true)
+                s.raise_start = true
+                s.chrome_applied = false
+            }
+        }
+        .ToggleNotifications => {
+            if s.start_visible { host_hide_start(mut s) }
+            if s.taskbar_right.prefs.notifications_native {
+                s.native_want = HOST_NATIVE_NOTICES
+            } else {
+                let x = m.bounds.width().to_f32() / host_scale(m) - 24.0
+                let pop = core.TaskbarPopup.new(core.TaskbarSurface.Notifications, m.id, "")
+                pop.center = x
+                s.taskbar_right.popup = .Some(pop)
+                s.popup_focused = false
+                s.popup_opened_ns = 0u64
+                s.raise_popup = true
+                s.place_dirty = true
+            }
+        }
+        .ActivateSlot(index) => {
+            let groups = s.bar_groups.lookup(m.id) ?? []
+            if index < groups.len() {
+                if s.start_visible { host_hide_start(mut s) }
+                let g = groups[index]
+                let pick: Option<u64> = .None
+                for w in g.windows {
+                    if w.is_foreground { pick = .Some(w.hwnd) }
+                }
+                if pick.is_none() && !g.windows.is_empty() { pick = .Some(g.windows[0].hwnd) }
+                if pick is .Some(hwnd) {
+                    win32.focus_or_toggle_window(hwnd, true)
+                } else {
+                    host_launch_group(mut s, g.key)
+                }
+            }
+        }
+    }
 }
 
 priv fn host_move_card(hwnd: u64, x: i32, y: i32) needs { win32.User32Win } {
@@ -3542,6 +3872,7 @@ pub fn main() -> u8 {
             // it. `TaskbarPrefs.replace_shell` defaults to true, so a first run must not count.
             host_adopt_prefs(mut state)
             state.taskbar_right.start_open = state.start_visible
+            state.raise_start = state.start_visible
             state.taskbar_right.can_replace_shell = !start_only && !no_replace
             state.shell_wanted = known && state.taskbar_right.can_replace_shell && state.taskbar_right.prefs.replace_shell
 
@@ -3575,7 +3906,7 @@ pub fn main() -> u8 {
             host_load_avatar(mut runner, mut state)
             host_load_logos(mut state)
 
-            let hwnd = runner.window_handle(WinId.Start)
+            let hwnd = host_hwnd(runner, WinId.Start)
             // A cold scan reads the icons of the pinned and the recent apps first. Without pins it
             // picks its own, so recent apps alone must not replace those.
             let first = state.prefs.keys()
@@ -3611,32 +3942,46 @@ pub fn main() -> u8 {
                 let t6 = fork { host_run_lane(lane_jobs, env_snap) }
 
                 let shell = win32.ShellReplaceState { interactive: true }
+                let appbars = win32.AppBarState {}
+                let bd_start = win32.BackdropSlot {}
+                let bd_phone = win32.BackdropSlot {}
+                let bd_popup = win32.BackdropSlot {}
                 let armed = false
+                let hook_on = false
                 let autohides = false
                 // Cards that already have their acrylic and round corners. The flyout and the phone
                 // card open later, each time as a new window.
                 let framed: Vec<u64> = []
                 while alive {
                     state.now_ns = std.sys.Clock.now()
-                    let start_hwnd = runner.window_handle(WinId.Start)
-                    let bar_hwnd = runner.window_handle(WinId.Taskbar)
+                    let start_hwnd = host_hwnd(runner, WinId.Start)
+                    let bar_hwnd = host_hwnd(runner, WinId.Taskbar)
+                    let phone_win_hwnd = host_hwnd(runner, WinId.PhonePanel)
+                    let popup_win_hwnd = host_hwnd(runner, WinId.TaskbarPopup)
 
                     if !state.chrome_applied {
                         framed = []
                         state.chrome_applied = true
                     }
                     // Never the bars: without a backdrop, their empty parts stay fully transparent.
-                    let cards: Vec<u64> = [
-                        start_hwnd,
-                        runner.window_handle(WinId.PhonePanel),
-                        runner.window_handle(WinId.TaskbarPopup),
-                    ]
+                    let cards: Vec<u64> = [start_hwnd, phone_win_hwnd, popup_win_hwnd]
                     framed.retain { h => cards.contains(h) }
                     for card in cards {
                         if card == 0u64 || framed.contains(card) { continue }
-                        win32.apply_window_chrome(card, state.board.dark, 2u32, true)
+                        if card == start_hwnd || card == popup_win_hwnd {
+                            win32.allow_activation(card)
+                        }
+                        win32.apply_window_chrome(card, state.board.dark, 2u32, false)
                         framed.push(card)
                     }
+
+                    // Keep Acrylic backdrops synced both before and after `runner.next` so newly
+                    // created/shown OverlayHud windows get their blurred sibling on the same frame.
+                    let show_cards_pre = host_start_shown(state)
+                    let popup_acrylic_pre = popup_win_hwnd != 0u64 && state.taskbar_right.popup.is_some() && !host_popup_is(state, core.TaskbarSurface.Weather)
+                    win32.backdrop_sync(mut bd_start, start_hwnd, show_cards_pre, state.board.dark)
+                    win32.backdrop_sync(mut bd_phone, phone_win_hwnd, show_cards_pre && state.board.show_phone, state.board.dark)
+                    win32.backdrop_sync(mut bd_popup, popup_win_hwnd, popup_acrylic_pre, state.board.dark)
 
                     // Worker results.
                     let events: Vec<WorkerEvent> = []
@@ -3695,6 +4040,10 @@ pub fn main() -> u8 {
                             shell.replacing = true
                             armed = true
                             held = win32.shell_arm(mut shell) && win32.shell_hide(mut shell, true)
+                            if held {
+                                host_dock_bars(runner, state, mut appbars, true)
+                                hook_on = win32.start_keyboard_hook(start_hwnd)
+                            }
                         } else if state.ticked {
                             held = win32.shell_hide(mut shell, false)
                         }
@@ -3704,9 +4053,25 @@ pub fn main() -> u8 {
                         }
                     }
                     if armed && !state.shell_wanted {
+                        if hook_on {
+                            win32.stop_keyboard_hook()
+                            hook_on = false
+                        }
+                        win32.appbar_undock_all(mut appbars)
                         host_release_shell(mut shell, autohides)
                         shell = win32.ShellReplaceState { interactive: true }
                         armed = false
+                    }
+
+                    // Global shell hotkeys (Win, Win+S, Win+N, Win+1..9).
+                    if hook_on {
+                        let hotkeys = win32.poll_shell_hotkeys()
+                        if !hotkeys.is_empty() {
+                            state.now_ns = std.sys.Clock.now()
+                            for hk in hotkeys { host_shell_hotkey(mut state, hk) }
+                            runner.invalidate_all()
+                            runner.wake_now()
+                        }
                     }
 
                     // Window places.
@@ -3714,24 +4079,53 @@ pub fn main() -> u8 {
                         state.ticked = false
                         let found = win32.enumerate_monitors()
                         host_set_monitors(mut state, found.view_of())
+                        if armed { host_dock_bars(runner, state, mut appbars, false) }
                     }
                     if state.place_dirty { host_place_windows(mut runner, mut state) }
                     host_place_bars(runner, state)
 
                     alive = runner.next(mut state, declare_shell, draw_window, update)
-                    host_place_start(runner, state)
+                    host_place_start(runner, mut state)
+                    let show_cards = host_start_shown(state)
+                    let start_after = host_hwnd(runner, WinId.Start)
+                    let phone_after = host_hwnd(runner, WinId.PhonePanel)
+                    let popup_after = host_hwnd(runner, WinId.TaskbarPopup)
+                    let want_popup_bd = state.taskbar_right.popup.is_some() && !host_popup_is(state, core.TaskbarSurface.Weather)
+                    if start_after != 0u64 { win32.allow_activation(start_after) }
+                    if popup_after != 0u64 { win32.allow_activation(popup_after) }
+                    win32.backdrop_sync(mut bd_start, start_after, show_cards, state.board.dark)
+                    win32.backdrop_sync(mut bd_phone, phone_after, show_cards && state.board.show_phone, state.board.dark)
+                    win32.backdrop_sync(mut bd_popup, popup_after, want_popup_bd, state.board.dark)
+                    // If a card was just requested by `update`, `declare_shell` hasn't shown its HWND
+                    // yet until the next turn — wake once immediately so the backdrop mounts on show.
+                    if (show_cards && !bd_start.visible)
+                        || (show_cards && state.board.show_phone && !bd_phone.visible)
+                        || (want_popup_bd && !bd_popup.visible)
+                    {
+                        runner.wake_now()
+                    }
+                    if state.start_anim.moving() { runner.wake_now() }
                     if state.raise_start {
-                        state.raise_start = false
-                        let _ = win32.User32Win.set_foreground_window(runner.window_handle(WinId.Start))
+                        if !state.start_visible {
+                            state.raise_start = false
+                        } else if start_after != 0u64 && win32.User32Win.is_window_visible(start_after) != 0i32 {
+                            state.raise_start = false
+                            win32.allow_activation(start_after)
+                            win32.focus_or_toggle_window(start_after, false)
+                        } else {
+                            runner.wake_now()
+                        }
                     }
                     if state.raise_popup {
-                        let popup = runner.window_handle(WinId.TaskbarPopup)
                         if state.taskbar_right.popup.is_none() {
                             state.raise_popup = false
-                        } else if popup != 0u64 {
+                        } else if popup_after != 0u64 && win32.User32Win.is_window_visible(popup_after) != 0i32 {
                             state.raise_popup = false
                             if state.popup_opened_ns == 0u64 { state.popup_opened_ns = std.sys.Clock.now() }
-                            let _ = win32.User32Win.set_foreground_window(popup)
+                            win32.allow_activation(popup_after)
+                            win32.focus_or_toggle_window(popup_after, false)
+                        } else {
+                            runner.wake_now()
                         }
                     }
 
@@ -3741,7 +4135,24 @@ pub fn main() -> u8 {
                         state.now_ns = std.sys.Clock.now()
                         let want = state.native_want
                         state.native_want = 0i32
-                        if want != 0i32 { host_native_toggle(mut state, want) }
+                        if want == HOST_NATIVE_OVERFLOW {
+                            let tok = win32.open_native_overflow(mut shell)
+                            if tok == 0u64 {
+                                // Fall back to WindowSill's own tray overflow popup if Explorer did not answer.
+                                let m = state.taskbar_right.monitor
+                                let pop = core.TaskbarPopup.new(core.TaskbarSurface.Overflow, m.id, "")
+                                pop.center = m.bounds.width().to_f32() / host_scale(m) - 260.0
+                                state.taskbar_right.popup = .Some(pop)
+                                state.popup_focused = false
+                                state.popup_opened_ns = 0u64
+                                state.raise_popup = true
+                                state.place_dirty = true
+                                runner.invalidate_all()
+                                runner.wake_now()
+                            }
+                        } else if want != 0i32 {
+                            host_native_toggle(mut state, want)
+                        }
                         host_native_poll(mut state)
                         if lit != state.native.kind || state.native.since_ns == state.now_ns { runner.invalidate_all() }
                     }
@@ -3752,6 +4163,11 @@ pub fn main() -> u8 {
 
                 // Explorer comes back before anything that could fail or wait. The guard process
                 // does the same when this one crashes.
+                win32.backdrop_destroy(mut bd_start)
+                win32.backdrop_destroy(mut bd_phone)
+                win32.backdrop_destroy(mut bd_popup)
+                if hook_on { win32.stop_keyboard_hook() }
+                win32.appbar_undock_all(mut appbars)
                 if armed { host_release_shell(mut shell, autohides) }
                 // Never leave the notifications of Windows clipped.
                 host_native_end(mut state)

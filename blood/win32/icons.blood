@@ -73,10 +73,29 @@ pub shareable extern service User32Icon {
 pub shareable extern service ComImageCall {
     // IShellItemImageFactory::GetImage (slot 3): SIZE passed by value as packed u64 (cx | cy<<32) on x64.
     @indirect fn get_image(fp: u64, obj: u64, size_packed: u64, flags: u32, mut hbm: u64) -> i32
+    // Icon resources of a `.url` file's `IconFile`. They live here, not in `User32Icon`, so that
+    // `extract_shell_icon` keeps its `needs` and its callers do not change.
+    fn private_extract_icons_w(
+        @ptr path: [u16],
+        index: i32,
+        cx: i32,
+        cy: i32,
+        mut icon: u64,
+        id: u64,
+        count: u32,
+        flags: u32,
+    ) -> u32 = "PrivateExtractIconsW"
+    fn resource_icon_info(hicon: u64, mut info: IconInfo) -> i32 = "GetIconInfo"
+    fn resource_icon_destroy(hicon: u64) -> i32 = "DestroyIcon"
 }
 
 /// Convert an HBITMAP (premultiplied BGRA) to straight RGBA bytes and delete the HBITMAP.
 pub fn hbitmap_to_rgba(hbm: u64) -> Option<RawBitmap> needs { Gdi32 } {
+    hbitmap_pixels(hbm, true)
+}
+
+/// `hbitmap_to_rgba` for either kind of alpha. The color bitmap of an icon is not premultiplied.
+priv fn hbitmap_pixels(hbm: u64, premultiplied: bool) -> Option<RawBitmap> needs { Gdi32 } {
     if hbm == 0u64 { return .None }
     defer { let _ = Gdi32.delete_object(hbm) }
     let bm = BitmapStruct {}
@@ -111,7 +130,7 @@ pub fn hbitmap_to_rgba(hbm: u64) -> Option<RawBitmap> needs { Gdi32 } {
         let b_ch = rgba[idx]
         let g_ch = rgba[idx + 1u64]
         let r_ch = rgba[idx + 2u64]
-        if a == 255u32 {
+        if a == 255u32 || !premultiplied {
             rgba[idx] = r_ch
             rgba[idx + 1u64] = g_ch
             rgba[idx + 2u64] = b_ch
@@ -126,10 +145,48 @@ pub fn hbitmap_to_rgba(hbm: u64) -> Option<RawBitmap> needs { Gdi32 } {
 }
 
 /// Extract an application icon via `IShellItemImageFactory` (works for `.lnk`, `.url`, and `shell:AppsFolder\<AUMID>`).
+/// A `.url` file the shell has no image for falls back to its own `IconFile` and `IconIndex`.
 pub fn extract_shell_icon(kind: i32, path: str) -> Option<RawBitmap> needs {
     Shell32, Ole32, Gdi32, ComCall, ComImageCall, std.Unsafe
 } {
     let parsed = if kind == 2i32 { "shell:AppsFolder\\$path" } else { path.clone() }
+    if shell_item_icon(parsed) is .Some(bmp) { return .Some(bmp) }
+    if kind == 2i32 || !ends_with_ci(path, ".url") { return .None }
+    let .Some(link) = read_url_shortcut(path) else { return .None }
+    if link.icon_file.is_empty() { return .None }
+    // The shell only gives the first icon of a file.
+    if link.icon_index != 0i32 {
+        if resource_icon(link.icon_file, link.icon_index) is .Some(bmp) { return .Some(bmp) }
+    }
+    if shell_item_icon(link.icon_file) is .Some(bmp) { return .Some(bmp) }
+    resource_icon(link.icon_file, 0i32)
+}
+
+/// Icon `index` of an `.ico`, `.exe` or `.dll`, in the largest size it has. A negative index is a
+/// resource ID.
+priv fn resource_icon(path: str, index: i32) -> Option<RawBitmap> needs { Gdi32, ComImageCall } {
+    // `PrivateExtractIconsW` takes at most MAX_PATH characters.
+    let w = to_utf16(path)
+    if w.len() > 260u64 { return .None }
+    for edge in [128i32, 64i32, 48i32, 32i32] {
+        let icon: u64 = 0u64
+        let _ = ComImageCall.private_extract_icons_w(w, index, edge, edge, mut icon, 0u64, 1u32, 0u32)
+        if icon == 0u64 { continue }
+        let info = IconInfo {}
+        let known = ComImageCall.resource_icon_info(icon, mut info) != 0i32
+        let _ = ComImageCall.resource_icon_destroy(icon)
+        if !known { continue }
+        if info.hbm_mask != 0u64 { let _ = Gdi32.delete_object(info.hbm_mask) }
+        // Frees the color bitmap. An icon without an alpha channel gives nothing here.
+        if hbitmap_pixels(info.hbm_color, false) is .Some(bmp) { return .Some(bmp) }
+    }
+    .None
+}
+
+/// The image `IShellItemImageFactory` has for a parsing name.
+priv fn shell_item_icon(parsed: str) -> Option<RawBitmap> needs {
+    Shell32, Ole32, Gdi32, ComCall, ComImageCall, std.Unsafe
+} {
     let w = to_utf16(parsed)
     let item: u64 = 0u64
     if Shell32.sh_create_item_from_parsing_name(w, 0u64, IID_ISHELL_ITEM, mut item) < 0i32 || item == 0u64 {
@@ -150,6 +207,22 @@ pub fn extract_shell_icon(kind: i32, path: str) -> Option<RawBitmap> needs {
         }
     }
     .None
+}
+
+test "icon resources give pixels and a missing url file gives none" {
+    provide { std.Unsafe } {
+        provide { Shell32, Ole32, Gdi32, ComCall, ComImageCall } {
+            let hr = Ole32.co_initialize_ex(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            assert hr >= 0i32
+            defer Ole32.co_uninitialize()
+            let bmp = resource_icon("C:\\Windows\\explorer.exe", 0i32)
+            assert bmp.is_some()
+            if bmp is .Some(b) {
+                assert b.w > 0u32 && b.rgba.len() == b.w.to_u64() * b.h.to_u64() * 4u64
+            }
+            assert extract_shell_icon(0i32, "C:\\Windows\\no-such-file-c22.url").is_none()
+        }
+    }
 }
 
 test "shell icon extraction returns real RGBA pixels for explorer" {

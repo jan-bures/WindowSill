@@ -47,7 +47,7 @@ pub fn start_content_width(s: AppState) -> f32 {
 priv fn start_glyph_button(mut v: ui.View<Msg>, pal: Palette, size: f32, radius: f32, ink: ui.Color) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(pal.quiet_hover),
         pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
         radius: radius,
         color: .Some(ink),
@@ -59,8 +59,25 @@ priv fn start_glyph_button(mut v: ui.View<Msg>, pal: Palette, size: f32, radius:
 
 pub const SEARCH_HINT: str = "Search apps, settings, files, or run a command"
 
+/// The key of the search field inside its pill.
+pub const SEARCH_INPUT_KEY: str = "search-input"
+
+/// The ID of the search field when `draw_search_bar` draws into the container `parent`.
+pub fn search_input_id_in(parent: ui.Id) -> ui.Id {
+    parent.child("search-row").child("search-bar").child("search-pill").child(SEARCH_INPUT_KEY)
+}
+
+/// The ID of the search field in the Start window, for giving it the focus.
+pub fn search_input_id() -> ui.Id {
+    search_input_id_in(ui.key("start-root").child("start-shell").child("start-main"))
+}
+
 /// The search field in its pill, then the phone and theme buttons. 48 points high.
-pub fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
+///
+/// `caret_on` is false in the dark half of a blink. `Msg.SearchHover` tells when the pointer
+/// enters or leaves the text part of the pill; with the last one in `hovering`, moving inside it
+/// sends nothing more.
+pub fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>, caret_on: bool = true, hovering: bool = false) {
     let bar_st = v.style(ui.Style {
         // The field color of `Theme::new`.
         bg: .Some(color_rgba(if pal.dark { 0x2C2C2Cu32 } else { 0xF9F9F9u32 }, 0.97)),
@@ -75,6 +92,7 @@ pub fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
         pressed_bg: .Some(ui.Color.clear()),
         border: .Some(ui.Color.clear()),
         color: .Some(pal.fg),
+        caret_ink: .Some(if caret_on { pal.fg } else { ui.Color.clear() }),
         font: ui_font(13.5, ui.FACE_REGULAR),
         pad: ui.Insets.zero(),
     })
@@ -89,11 +107,12 @@ pub fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
             v.row("search-pill", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 12.0, align: .Center, pad: ui.Insets { left: 15.0, right: 4.0 } }) { mut v =>
                 v.text_box("search-glyph", "\u{E721}", .Fixed(14.0), .Fixed(14.0), glyph_st)
                 v.decorative()
+                // The caret is as tall as the field, so the field is one line tall.
                 v.field(
-                    "search-input",
+                    SEARCH_INPUT_KEY,
                     SEARCH_HINT,
                     s.query,
-                    ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui_font(13.5, ui.FACE_REGULAR)), style: field_st },
+                    ui.FieldSpec { h: .Fixed(20.0), font: .Some(ui_font(13.5, ui.FACE_REGULAR)), style: field_st },
                     { move text => Msg.QueryChanged(text) },
                 )
                 if !s.query.is_empty() {
@@ -102,6 +121,18 @@ pub fn draw_search_bar(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
                 }
             }
         }
+        // The clear button at the end keeps the arrow.
+        let button_w: f32 = if s.query.is_empty() { 0.0 } else { 36.0 }
+        v.on_input({ move e =>
+            match e.kind {
+                .Move => {
+                    let over = e.x < e.rect.w - button_w
+                    if over == hovering { .Pass } else { .Send(Msg.SearchHover(over)) }
+                }
+                .Leave => .Send(Msg.SearchHover(false))
+                _ => .Pass
+            }
+        })
         v.button_box("toggle-phone", "\u{E8EA}", .Fixed(32.0), .Fixed(32.0), phone_st, Msg.TogglePhone)
         v.describe_click_label(if s.board.show_phone { "Hide phone" } else { "Show phone" })
         v.button_box("toggle-theme", if s.board.dark { "\u{E706}" } else { "\u{E708}" }, .Fixed(32.0), .Fixed(32.0), theme_st, Msg.ToggleTheme)
@@ -159,7 +190,7 @@ pub fn draw_recent_section(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
     let cell_w = pitch - 4.0
     let cell_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(pal.card_hover),
+        hover_bg: .Some(pal.quiet_hover),
         pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
         radius: 6.0,
         clip_children: true,
@@ -189,9 +220,11 @@ pub fn draw_recent_section(s: AppState, pal: Palette, mut v: ui.View<Msg>) {
 /// "Show all" with a chevron to the right, or "Show less" with one that points up.
 priv fn draw_recent_toggle(mut v: ui.View<Msg>, pal: Palette, all: bool) {
     let button_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(pal.card_hover),
+        bg: .Some(pal.control),
+        hover_bg: .Some(pal.control_hover),
         pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
+        border: .Some(pal.control_border),
+        border_w: 1.0,
         radius: 5.0,
     })
     let label = if all { "Show less" } else { "Show all" }
@@ -263,6 +296,50 @@ priv fn put_result_glyph(mut v: ui.View<Msg>, glyph: str, size: f32, ink: ui.Col
     put_glyph(mut v, "glyph", glyph, 12.0 + (32.0 - size) / 2.0, 11.0 + (32.0 - size) / 2.0, size, ink)
 }
 
+/// The width of a result's main button; the rest of the row holds its action.
+priv fn result_main_w(w: f32) -> f32 {
+    std.f32.max(w - 48.0, 120.0)
+}
+
+/// The 40 point button at the end of a result.
+priv fn draw_result_action(mut v: ui.View<Msg>, pal: Palette, glyph: str, size: f32, ink: ui.Color, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(pal.quiet_hover),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
+        radius: 6.0,
+        color: .Some(ink),
+        font: icon_font(size),
+        text_align: .Some(ui.TextAlign.Center),
+        // Leaves one line for the symbol, which centers it: `ui` puts text at the top of a taller box.
+        pad: ui.Insets.xy(0.0, (40.0 - size * 1.5) / 2.0),
+    })
+    v.button_box("action", glyph, .Fixed(40.0), .Fixed(40.0), st, move msg)
+    v.describe_click_label(label)
+}
+
+/// The box of a result row: the main button, then its action.
+priv fn result_row_box() -> ui.Box {
+    ui.Box { w: .Fill, h: .Fixed(55.0), gap: 8.0, align: .Center }
+}
+
+/// A path as the name of the file and the folder it is in. A drive or a bare name has no folder.
+pub fn file_name_parts(path: str) -> (str, str) {
+    let cut = std.text.rfind(path, "\\") catch { NotFound => return (path.clone(), "") }
+    if cut + 1u64 >= path.len() { return (path.clone(), "") }
+    (path[cut + 1u64..path.len()].clone(), path[0u64..cut].clone())
+}
+
+/// The symbol of a file or folder in the results.
+pub fn file_glyph(folder: bool) -> str {
+    if folder { "\u{E8B7}" } else { "\u{E8A5}" }
+}
+
+/// An app can be pinned once the catalog and its icon are loaded and the settings can be saved.
+priv fn can_pin_app(s: AppState, i: u64) -> bool {
+    !s.loading && !s.prefs.damaged && s.apps[i].icon.is_some()
+}
+
 /// The title over the quick actions, by the kind of the first.
 pub fn quick_heading(quick: [core.QuickHit]) -> str {
     if quick.is_empty() { return "Run" }
@@ -283,6 +360,8 @@ pub fn app_kind_label(kind: i32, art_missing: bool) -> str {
     }
 }
 
+// Every section and the files, in one scroll view. The rows count in the order the keyboard uses:
+// the sections first, then the files.
 // The three styles are the caller's; a row sets its own fonts and colors to match Rust.
 priv fn draw_search_results(
     s: AppState,
@@ -297,24 +376,28 @@ priv fn draw_search_results(
     let _ = sub_st
     // The scroll bar covers the last points of a row.
     let w = start_content_width(s) - 12.0
+    let main_w = result_main_w(w)
     let row_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.055)),
+        hover_bg: .Some(pal.quiet_hover),
         pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.09)),
         radius: 8.0,
         clip_children: true,
     })
     let sel_st = v.style(ui.Style {
         bg: .Some(ui.Color.with_alpha(pal.fg, 0.08)),
-        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.10)),
-        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.12)),
+        hover_bg: .Some(ui.Color.with_alpha(pal.fg, 0.115)),
+        pressed_bg: .Some(ui.Color.with_alpha(pal.fg, 0.13)),
         radius: 8.0,
         clip_children: true,
     })
 
     v.scroll("search-results", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
         let row_ix: u64 = 0u64
+        let shown: u64 = 0u64
         for sec in s.outcome.sections {
+            if shown > 0u64 { v.spacer("sec-gap-$shown", .Fill, .Fixed(7.0)) }
+            shown += 1u64
             match sec {
                 .Promoted => {
                     draw_result_heading(mut v, pal, "sec-promoted", quick_heading(s.outcome.quick.view_of()), w)
@@ -336,12 +419,27 @@ priv fn draw_search_results(
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
                         row_ix += 1u64
                         if app_idx >= s.apps.len() { continue }
-                        v.stack_at("app-hit", app_idx, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
-                            put_app_picture(mut v, s, app_idx, 12.0, 11.0, 32.0)
-                            put_result_text(mut v, pal, s.apps[app_idx].source.name, app_kind_label(s.apps[app_idx].source.kind, s.apps[app_idx].art_missing), w)
+                        v.row_at("app-row", app_idx, result_row_box()) { mut v =>
+                            v.stack("app-hit", ui.Box { w: .Fixed(main_w), h: .Fixed(55.0), style: st }) { mut v =>
+                                put_app_picture(mut v, s, app_idx, 12.0, 11.0, 32.0)
+                                put_result_text(mut v, pal, s.apps[app_idx].source.name, app_kind_label(s.apps[app_idx].source.kind, s.apps[app_idx].art_missing), main_w)
+                            }
+                            v.on_click(Msg.LaunchApp(app_idx))
+                            v.describe_click_label(s.apps[app_idx].source.name)
+                            if can_pin_app(s, app_idx) {
+                                let pinned = s.board.is_pinned(s.apps[app_idx].key)
+                                let verb = if pinned { "Unpin" } else { "Pin" }
+                                draw_result_action(
+                                    mut v,
+                                    pal,
+                                    if pinned { "\u{E77A}" } else { "\u{E718}" },
+                                    17.0,
+                                    if pinned { pal.accent } else { pal.muted },
+                                    "$verb ${s.apps[app_idx].source.name}",
+                                    Msg.PinApp(app_idx),
+                                )
+                            }
                         }
-                        v.on_click(Msg.LaunchApp(app_idx))
-                        v.describe_click_label(s.apps[app_idx].source.name)
                     }
                 }
                 .Settings => {
@@ -351,9 +449,10 @@ priv fn draw_search_results(
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
                         row_ix += 1u64
                         if at >= s.settings.len() { continue }
-                        v.stack_at("set-hit", at, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
+                        // A setting has no action, but its button is as wide as the others.
+                        v.stack_at("set-hit", at, ui.Box { w: .Fixed(main_w), h: .Fixed(55.0), style: st }) { mut v =>
                             put_result_glyph(mut v, std.text.from_scalar(s.settings[at].glyph), 17.0, pal.accent, 0.14)
-                            put_result_text(mut v, pal, s.settings[at].title, s.settings[at].category, w)
+                            put_result_text(mut v, pal, s.settings[at].title, s.settings[at].category, main_w)
                         }
                         v.on_click(Msg.LaunchSetting(at))
                         v.describe_click_label(s.settings[at].title)
@@ -364,12 +463,15 @@ priv fn draw_search_results(
                     for ci in 0..s.outcome.commands.len() {
                         let st = if row_ix == s.selected_row { sel_st } else { row_st }
                         row_ix += 1u64
-                        v.stack_at("cmd-hit", ci, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
-                            put_result_glyph(mut v, "\u{E756}", 17.0, pal.fg, 0.08)
-                            put_result_text(mut v, pal, s.outcome.commands[ci].name, s.outcome.commands[ci].dir, w)
+                        v.row_at("cmd-row", ci, result_row_box()) { mut v =>
+                            v.stack("cmd-hit", ui.Box { w: .Fixed(main_w), h: .Fixed(55.0), style: st }) { mut v =>
+                                put_result_glyph(mut v, "\u{E756}", 17.0, pal.fg, 0.08)
+                                put_result_text(mut v, pal, s.outcome.commands[ci].name, s.outcome.commands[ci].dir, main_w)
+                            }
+                            v.on_click(Msg.LaunchCommand(ci))
+                            v.describe_click_label(s.outcome.commands[ci].name)
+                            draw_result_action(mut v, pal, "\u{E8A7}", 16.0, pal.muted, "Open file location", Msg.RevealCommand(ci))
                         }
-                        v.on_click(Msg.LaunchCommand(ci))
-                        v.describe_click_label(s.outcome.commands[ci].name)
                     }
                 }
                 .FallbackRun => {
@@ -382,11 +484,48 @@ priv fn draw_search_results(
                 }
             }
         }
+        if !s.files.is_empty() {
+            if shown > 0u64 { v.spacer("sec-gap-files", .Fill, .Fixed(7.0)) }
+            draw_result_heading(mut v, pal, "sec-files", "Files", w)
+            for i in 0..s.files.len() {
+                let st = if row_ix == s.selected_row { sel_st } else { row_st }
+                row_ix += 1u64
+                draw_file_row(s.files[i], i, st, pal, w, mut v)
+            }
+        }
+    }
+}
+
+/// One indexed file or folder: its name over its folder, and a button that shows it in Explorer.
+priv fn draw_file_row(file: WorkerFile, idx: u64, st: ui.StyleId, pal: Palette, w: f32, mut v: ui.View<Msg>) {
+    let main_w = result_main_w(w)
+    let (name, folder) = file_name_parts(file.path)
+    v.row_at("file-row", idx, result_row_box()) { mut v =>
+        v.stack("file-hit", ui.Box { w: .Fixed(main_w), h: .Fixed(55.0), style: st }) { mut v =>
+            // 24 points, centered in the 32 of an app's icon.
+            put_glyph(mut v, "file-icon", file_glyph(file.folder), 16.0, 15.0, 24.0, pal.accent)
+            put_result_text(mut v, pal, name, folder, main_w)
+        }
+        v.on_click(Msg.LaunchFile(idx))
+        v.describe_click_label(name)
+        draw_result_action(mut v, pal, "\u{E8A7}", 16.0, pal.muted, "Open file location", Msg.RevealFile(idx))
     }
 }
 
 priv fn draw_quick_row(hit: core.QuickHit, idx: u64, st: ui.StyleId, pal: Palette, w: f32, mut v: ui.View<Msg>) {
-    v.stack_at("quick-hit", idx, ui.Box { w: .Fill, h: .Fixed(55.0), style: st }) { mut v =>
+    let main_w = result_main_w(w)
+    v.row_at("quick-row", idx, result_row_box()) { mut v =>
+        draw_quick_main(hit, idx, st, pal, main_w, mut v)
+        match hit {
+            .Calc { .. } => draw_result_action(mut v, pal, "\u{E8C8}", 16.0, pal.muted, "Copy result", Msg.LaunchQuick(idx))
+            .Path { .. } => draw_result_action(mut v, pal, "\u{E8A7}", 16.0, pal.muted, "Open file location", Msg.RevealQuick(idx))
+            .Run { .. } => draw_result_action(mut v, pal, "\u{EA18}", 16.0, pal.muted, "Run as administrator", Msg.RunQuickAdmin(idx))
+        }
+    }
+}
+
+priv fn draw_quick_main(hit: core.QuickHit, idx: u64, st: ui.StyleId, pal: Palette, w: f32, mut v: ui.View<Msg>) {
+    v.stack("quick-hit", ui.Box { w: .Fixed(w), h: .Fixed(55.0), style: st }) { mut v =>
         match hit {
             .Calc { expr, formatted, .. } => {
                 put_result_glyph(mut v, "\u{E8EF}", 17.0, pal.accent, 0.16)
@@ -395,7 +534,7 @@ priv fn draw_quick_row(hit: core.QuickHit, idx: u64, st: ui.StyleId, pal: Palett
             .Path { display, path, folder } => {
                 let same = std.text.eq_ignore_ascii_case(path, display)
                 let detail = if !same { path.clone() } else if folder { "Open folder" } else { "Open file" }
-                put_result_glyph(mut v, if folder { "\u{E8B7}" } else { "\u{E8A5}" }, 18.0, pal.accent, 0.14)
+                put_result_glyph(mut v, file_glyph(folder), 18.0, pal.accent, 0.14)
                 put_result_text(mut v, pal, display, detail, w)
             }
             .Run { display, subtitle, .. } => {
@@ -597,4 +736,59 @@ test "result headings and app kinds read as in Rust" {
     assert app_kind_label(1i32, false) == "Desktop app · All users"
     assert app_kind_label(2i32, false) == "Packaged app"
     assert app_kind_label(2i32, true) == "Icon unavailable"
+}
+
+test "a file result shows its name over its folder" {
+    let (name, folder) = file_name_parts("C:\\Users\\Me\\Plan.docx")
+    assert name == "Plan.docx" && folder == "C:\\Users\\Me"
+    let (top, drive) = file_name_parts("D:\\Žluťoučký kůň")
+    assert top == "Žluťoučký kůň" && drive == "D:"
+    // Nothing to split: the whole path is the name.
+    let (bare, none) = file_name_parts("notes.txt")
+    assert bare == "notes.txt" && none.is_empty()
+    let (root, above) = file_name_parts("C:\\")
+    assert root == "C:\\" && above.is_empty()
+    assert file_glyph(true) == "\u{E8B7}" && file_glyph(false) == "\u{E8A5}"
+    // The main button, its gap and the 40 point action fill the row.
+    assert result_main_w(690.0) + 8.0 + 40.0 == 690.0
+}
+
+test "the search field has the ID that search_input_id tells" {
+    let s = AppState {}
+    let v = ui.View.new<Msg>(64, 760.0, 800.0)
+    v.stack("start-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("start-shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("start-main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_search_bar(s, palette(false, 0u32), mut v, false)
+            }
+        }
+    }
+    let found = false
+    for i in 0..v.decl.id.len() {
+        if v.decl.id[i] == search_input_id() { found = true }
+    }
+    assert found
+}
+
+test "files are drawn in the results after the sections" {
+    let s = AppState { query: "plan", start_w: 718.0 }
+    let bare = ui.View.new<Msg>(256, 760.0, 800.0)
+    let plain = bare.style(ui.Style {})
+    draw_search_results(s, palette(false, 0u32), plain, plain, plain, mut bare)
+    s.files.push(WorkerFile { path: "C:\\Docs\\Plan.docx" })
+    s.files.push(WorkerFile { path: "C:\\Docs\\Plans", folder: true })
+    let v = ui.View.new<Msg>(256, 760.0, 800.0)
+    let st = v.style(ui.Style {})
+    draw_search_results(s, palette(false, 0u32), st, st, st, mut v)
+    assert v.decl.len() > bare.decl.len()
+    let rows = ui.key("search-results")
+    let seen: u64 = 0u64
+    for i in 0..v.decl.id.len() {
+        for k in 0..2u64 {
+            let row = rows.child("file-row").index(k)
+            if v.decl.id[i] == row.child("file-hit") || v.decl.id[i] == row.child("action") { seen += 1u64 }
+        }
+    }
+    // Two files, each with its main button and its action.
+    assert seen == 4u64
 }

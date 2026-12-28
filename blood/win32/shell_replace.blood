@@ -34,6 +34,7 @@ priv const SHR_SWP_NOSENDCHANGING: u32 = 0x0400u32
 priv const SHR_WM_SIZE: u32 = 0x0005u32
 priv const SHR_WM_KEYDOWN: u32 = 0x0100u32
 priv const SHR_WM_SYSKEYDOWN: u32 = 0x0104u32
+priv const SHR_WM_QUIT: u32 = 0x0012u32
 priv const SHR_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000u32
 priv const SHR_CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200u32
 priv const SHR_CREATE_NO_WINDOW: u32 = 0x08000000u32
@@ -47,6 +48,28 @@ priv const SHR_INPUT_SIZE: u32 = 40u32
 priv const SHR_BOTTOM_FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
 priv const SHR_RESTORE_FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE
 priv const SHR_ISLAND_FLAGS: u32 = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SHR_SWP_NOSENDCHANGING
+
+// Block that the UI thread and the keyboard hook thread share. Blood has no global variables and
+// Windows passes a hook callback no context, so the block is a section named after the process.
+// Bytes 0..16 hold the `HotkeyState` of the hook thread.
+priv const SHR_HOOK_NAME_PREFIX: str = "Local\\WindowSill.Keys."
+priv const SHR_HOOK_BYTES: u64 = 4096u64
+priv const SHR_HOOK_KEYS: u64 = 0u64
+priv const SHR_HOOK_KEYS_BYTES: u64 = 16u64
+priv const SHR_HOOK_WAKE: u64 = 16u64 // u64, window to wake
+priv const SHR_HOOK_SECTION: u64 = 24u64 // u64, handle that keeps the name alive
+priv const SHR_HOOK_VIEW: u64 = 32u64 // u64, address the hook thread uses
+priv const SHR_HOOK_THREAD: u64 = 40u64 // u64, thread handle
+priv const SHR_HOOK_READY: u64 = 48u64 // u64, event set once the hook was tried
+priv const SHR_HOOK_TID: u64 = 56u64 // u32
+priv const SHR_HOOK_INSTALLED: u64 = 60u64 // u32
+priv const SHR_HOOK_HEAD: u64 = 64u64 // u32, written by the hook thread only
+priv const SHR_HOOK_TAIL: u64 = 68u64 // u32, written by the UI thread only
+priv const SHR_HOOK_RING: u64 = 72u64 // SHR_HOOK_SLOTS x u32
+priv const SHR_HOOK_SLOTS: u32 = 64u32
+/// Head and tail count to twice the slots, which tells a full ring from an empty one.
+priv const SHR_HOOK_SPAN: u32 = 128u32
+priv const SHR_HOOK_SLOT_BASE: u32 = 16u32
 
 /// Shared-memory `Recovery` layout in `Local\WindowSill.Recovery.v21`.
 @repr(C) @derive(Copy)
@@ -164,6 +187,39 @@ pub shareable extern service ShellReplaceApi {
     fn invalidate_rect(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
     fn send_input(count: u32, @ptr inputs: [ShellInputEvent], size: u32) -> u32 = "SendInput"
     fn get_async_key_state(vk: i32) -> i16 = "GetAsyncKeyState"
+    // The keyboard hook thread. The two callbacks are the `@export` functions of this file.
+    @c_symbol("windowsill_keyboard_hook_proc") fn hook_proc() -> std.ffi.CFn<fn(i32, u64, u64) -> i64>
+    @c_symbol("windowsill_keyboard_hook_thread") fn hook_thread() -> std.ffi.CFn<fn(u64) -> u32>
+    fn create_thread(
+        attrs: u64,
+        stack: u64,
+        start: std.ffi.CFn<fn(u64) -> u32>,
+        param: u64,
+        flags: u32,
+        mut tid: u32,
+    ) -> u64 = "CreateThread"
+    fn get_module_handle_w(name: u64) -> u64 = "GetModuleHandleW"
+    fn set_windows_hook_ex_w(
+        kind: i32,
+        proc_fn: std.ffi.CFn<fn(i32, u64, u64) -> i64>,
+        module: u64,
+        tid: u32,
+    ) -> u64 = "SetWindowsHookExW"
+    fn unhook_windows_hook_ex(hook: u64) -> i32 = "UnhookWindowsHookEx"
+    fn call_next_hook_ex(hook: u64, code: i32, wp: u64, lp: u64) -> i64 = "CallNextHookEx"
+    fn peek_message_w(mut msg: ShellMessage, hwnd: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn get_message_w(mut msg: ShellMessage, hwnd: u64, first: u32, last: u32) -> i32 = "GetMessageW"
+    fn translate_message(msg: ShellMessage) -> i32 = "TranslateMessage"
+    fn dispatch_message_w(msg: ShellMessage) -> i64 = "DispatchMessageW"
+    fn post_thread_message_w(tid: u32, msg: u32, wp: u64, lp: i64) -> i32 = "PostThreadMessageW"
+    fn hook_wake_window(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn hook_read_key(mut key: KbdLlHookStruct, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn hook_load_keys(mut keys: HotkeyState, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn hook_store_keys(dst: u64, keys: HotkeyState, bytes: u64) = "RtlMoveMemory"
+    fn hook_load_u32(mut dst: u32, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn hook_store_u32(dst: u64, mut src: u32, bytes: u64) = "RtlMoveMemory"
+    fn hook_load_u64(mut dst: u64, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn hook_store_u64(dst: u64, mut src: u64, bytes: u64) = "RtlMoveMemory"
 }
 
 /// Mutable state of the shell replacement (recovery handles, reveal lease).
@@ -736,6 +792,324 @@ pub fn send_win_chord(vk: u16) -> bool needs { ShellReplaceApi } {
     sent == 4u32
 }
 
+/// What a key press asks the shell to do (`src/taskbar/hotkeys.rs`).
+@derive(Copy, Eq)
+pub enum ShellHotkey {
+    ToggleStart
+    ToggleSearch
+    ToggleNotifications
+    /// Win+1 is slot 0, Win+9 is slot 8.
+    ActivateSlot(u64)
+}
+
+/// What the hook does with one key event.
+@derive(Eq)
+pub struct HotkeyDecision {
+    pub action: Option<ShellHotkey> = .None
+    /// Hide the event from every other program.
+    pub swallow: bool = false
+    /// Send an unused key, so that Windows does not take the Win key for a solo press.
+    pub mask: bool = false
+}
+
+/// The keys held down, as far as the hook needs to know.
+@repr(C) @derive(Copy, Eq)
+pub struct HotkeyState {
+    /// Bit 0 is the left Win key, bit 1 the right one.
+    pub win: u32 = 0u32
+    /// 1 once another key was used while Win is down.
+    pub chord_used: u32 = 0u32
+    /// Keys taken from other programs. Kept through repeats and key-up, even after Win-up.
+    pub consumed: u32 = 0u32
+    pub modifiers: u32 = 0u32
+}
+
+/// Advance by one key event. `modified` tells that Ctrl, Shift or Alt is down.
+pub fn HotkeyState.event(mut st: HotkeyState, vk: u32, down: bool, injected: bool, modified: bool) -> HotkeyDecision {
+    if injected { return HotkeyDecision {} }
+    let bit = if vk == 0x5Bu32 { 1u32 } else if vk == 0x5Cu32 { 2u32 } else { 0u32 }
+    if bit != 0u32 {
+        if down {
+            if st.win == 0u32 {
+                st.chord_used = if modified || st.modifiers != 0u32 { 1u32 } else { 0u32 }
+            } else if (st.win & bit) == 0u32 {
+                st.chord_used = 1u32
+            }
+            st.win = st.win | bit
+        } else if (st.win & bit) != 0u32 {
+            st.win = st.win & ~bit
+            if st.win == 0u32 && st.chord_used == 0u32 {
+                return HotkeyDecision { action: .Some(ShellHotkey.ToggleStart), mask: true }
+            }
+        }
+        return HotkeyDecision {}
+    }
+    let modifier = if vk >= 0x10u32 && vk <= 0x12u32 {
+        1u32 << (vk - 0x10u32)
+    } else if vk >= 0xA0u32 && vk <= 0xA5u32 {
+        8u32 << (vk - 0xA0u32)
+    } else {
+        0u32
+    }
+    st.modifiers = if down { st.modifiers | modifier } else { st.modifiers & ~modifier }
+    if st.win != 0u32 { st.chord_used = 1u32 }
+    let slot: u32 = 0u32
+    let action = ShellHotkey.ToggleSearch
+    if vk == 0x53u32 {
+        slot = 9u32
+    } else if vk == 0x4Eu32 {
+        slot = 10u32
+        action = ShellHotkey.ToggleNotifications
+    } else if vk >= 0x31u32 && vk <= 0x39u32 {
+        slot = vk - 0x31u32
+        action = ShellHotkey.ActivateSlot(slot.to_u64())
+    } else {
+        return HotkeyDecision {}
+    }
+    let flag = 1u32 << slot
+    if (st.consumed & flag) != 0u32 {
+        if !down { st.consumed = st.consumed & ~flag }
+        return HotkeyDecision { swallow: true }
+    }
+    // Both Win keys together, or any modifier, leave the chord to Windows.
+    if !down || (st.win != 1u32 && st.win != 2u32) || modified || st.modifiers != 0u32 { return HotkeyDecision {} }
+    st.consumed = st.consumed | flag
+    HotkeyDecision { action: .Some(action), swallow: true, mask: true }
+}
+
+priv fn shr_hotkey_code(action: ShellHotkey) -> u32 {
+    match action {
+        .ToggleStart => 1u32
+        .ToggleSearch => 2u32
+        .ToggleNotifications => 3u32
+        .ActivateSlot(slot) => SHR_HOOK_SLOT_BASE + slot.to_u32()
+    }
+}
+
+priv fn shr_hotkey_from_code(code: u32) -> Option<ShellHotkey> {
+    if code == 1u32 { return .Some(ShellHotkey.ToggleStart) }
+    if code == 2u32 { return .Some(ShellHotkey.ToggleSearch) }
+    if code == 3u32 { return .Some(ShellHotkey.ToggleNotifications) }
+    if code >= SHR_HOOK_SLOT_BASE && code < SHR_HOOK_SLOT_BASE + 9u32 {
+        return .Some(ShellHotkey.ActivateSlot((code - SHR_HOOK_SLOT_BASE).to_u64()))
+    }
+    .None
+}
+
+/// Name of the shared block of process `pid`, ending in a NUL. Never allocates, because the hook
+/// callback runs this on a thread that Blood did not start.
+priv fn shr_hook_name(pid: u32) -> [u16; 40] {
+    let out: [u16; 40] = [0u16; 40]
+    let n = SHR_HOOK_NAME_PREFIX.len()
+    for i in 0..n {
+        out[i] = SHR_HOOK_NAME_PREFIX.byte(i).to_u16()
+    }
+    for i in 0u32..8u32 {
+        let digit = (pid >> (28u32 - i * 4u32)) & 0xFu32
+        // '0' is 48 and 'A' is 65
+        let unit = if digit < 10u32 { 48u32 + digit } else { 55u32 + digit }
+        out[n + i.to_u64()] = unit.to_u16()
+    }
+    out
+}
+
+/// Map the shared block of process `pid`. 0 when no hook runs. The caller unmaps it.
+priv fn shr_hook_open(pid: u32) -> u64 needs { ShellReplaceApi, Kernel32 } {
+    let name = shr_hook_name(pid)
+    let section = ShellReplaceApi.open_file_mapping_w(SHR_FILE_MAP_WRITE, 0i32, name)
+    if section == 0u64 { return 0u64 }
+    let view = ShellReplaceApi.map_view_of_file(section, SHR_FILE_MAP_WRITE, 0u32, 0u32, SHR_HOOK_BYTES)
+    // A view stays valid without its handle.
+    let _ = Kernel32.close_handle(section)
+    view
+}
+
+priv fn shr_hook_u32(view: u64, at: u64) -> u32 needs { ShellReplaceApi } {
+    let value: u32 = 0u32
+    ShellReplaceApi.hook_load_u32(mut value, view + at, 4u64)
+    value
+}
+
+priv fn shr_hook_set_u32(view: u64, at: u64, value: u32) needs { ShellReplaceApi } {
+    let src = value
+    ShellReplaceApi.hook_store_u32(view + at, mut src, 4u64)
+}
+
+priv fn shr_hook_u64(view: u64, at: u64) -> u64 needs { ShellReplaceApi } {
+    let value: u64 = 0u64
+    ShellReplaceApi.hook_load_u64(mut value, view + at, 8u64)
+    value
+}
+
+priv fn shr_hook_set_u64(view: u64, at: u64, value: u64) needs { ShellReplaceApi } {
+    let src = value
+    ShellReplaceApi.hook_store_u64(view + at, mut src, 8u64)
+}
+
+/// Queue an action. Only the hook thread calls this. False when the queue is full.
+priv fn shr_hook_push(view: u64, action: ShellHotkey) -> bool needs { ShellReplaceApi } {
+    let head = shr_hook_u32(view, SHR_HOOK_HEAD)
+    let tail = shr_hook_u32(view, SHR_HOOK_TAIL)
+    std.sync.fence(std.sync.Ordering.Acquire)
+    if (head + SHR_HOOK_SPAN - tail) % SHR_HOOK_SPAN >= SHR_HOOK_SLOTS { return false }
+    shr_hook_set_u32(view, SHR_HOOK_RING + (head % SHR_HOOK_SLOTS).to_u64() * 4u64, shr_hotkey_code(action))
+    // The entry must be visible before the new head is.
+    std.sync.fence(std.sync.Ordering.Release)
+    shr_hook_set_u32(view, SHR_HOOK_HEAD, (head + 1u32) % SHR_HOOK_SPAN)
+    true
+}
+
+/// Take the oldest queued action. Only the UI thread calls this.
+priv fn shr_hook_pop(view: u64) -> Option<ShellHotkey> needs { ShellReplaceApi } {
+    let tail = shr_hook_u32(view, SHR_HOOK_TAIL)
+    let head = shr_hook_u32(view, SHR_HOOK_HEAD)
+    std.sync.fence(std.sync.Ordering.Acquire)
+    if head == tail { return .None }
+    let code = shr_hook_u32(view, SHR_HOOK_RING + (tail % SHR_HOOK_SLOTS).to_u64() * 4u64)
+    std.sync.fence(std.sync.Ordering.Release)
+    shr_hook_set_u32(view, SHR_HOOK_TAIL, (tail + 1u32) % SHR_HOOK_SPAN)
+    shr_hotkey_from_code(code)
+}
+
+/// `WH_KEYBOARD_LL` callback (`native/shell_hook.cpp::keyboard`). Every key press of the desktop
+/// waits for it, so it does no heap allocation and no blocking work.
+@export("windowsill_keyboard_hook_proc")
+pub fn keyboard_hook_proc(code: i32, wp: u64, lp: u64) -> i64 needs { ShellReplaceApi, Kernel32 } {
+    if code == HC_ACTION && lp != 0u64 {
+        let key = KbdLlHookStruct {}
+        ShellReplaceApi.hook_read_key(mut key, lp, 24u64)
+        let view = if keyboard_hook_injected(key.flags) { 0u64 } else { shr_hook_open(Kernel32.get_current_process_id()) }
+        if view != 0u64 {
+            let down = keyboard_hook_down(wp)
+            let modified = down && keyboard_hook_modified(down, key.flags, keyboard_hook_async_modifiers())
+            let keys = HotkeyState {}
+            ShellReplaceApi.hook_load_keys(mut keys, view + SHR_HOOK_KEYS, SHR_HOOK_KEYS_BYTES)
+            let decision = keys.event(key.vk_code, down, false, modified)
+            ShellReplaceApi.hook_store_keys(view + SHR_HOOK_KEYS, keys, SHR_HOOK_KEYS_BYTES)
+            if decision.action is .Some(action) {
+                let wake = shr_hook_u64(view, SHR_HOOK_WAKE)
+                if shr_hook_push(view, action) && wake != 0u64 {
+                    // WM_NULL == 0
+                    let _ = ShellReplaceApi.hook_wake_window(wake, 0u32, 0u64, 0i64)
+                }
+            }
+            let _ = ShellReplaceApi.unmap_view_of_file(view)
+            if decision.mask { let _ = send_win_key_mask() }
+            if decision.swallow { return 1i64 }
+        }
+    }
+    ShellReplaceApi.call_next_hook_ex(0u64, code, wp, lp)
+}
+
+/// Hook thread (`native/shell_hook.cpp::pump`). `view` is the shared block. Windows runs the
+/// callback on this thread, inside `GetMessageW`.
+@export("windowsill_keyboard_hook_thread")
+pub fn keyboard_hook_thread(view: u64) -> u32 needs { ShellReplaceApi, Kernel32 } {
+    let msg = ShellMessage {}
+    // Creates the message queue, so that the WM_QUIT of `stop_keyboard_hook` cannot get lost.
+    let _ = ShellReplaceApi.peek_message_w(mut msg, 0u64, 0u32, 0u32, 0u32)
+    let hook = ShellReplaceApi.set_windows_hook_ex_w(
+        WH_KEYBOARD_LL,
+        ShellReplaceApi.hook_proc(),
+        ShellReplaceApi.get_module_handle_w(0u64),
+        0u32,
+    )
+    shr_hook_set_u32(view, SHR_HOOK_INSTALLED, if hook != 0u64 { 1u32 } else { 0u32 })
+    let _ = Kernel32.set_event(shr_hook_u64(view, SHR_HOOK_READY))
+    if hook == 0u64 { return 0u32 }
+    while ShellReplaceApi.get_message_w(mut msg, 0u64, 0u32, 0u32) > 0i32 {
+        let _ = ShellReplaceApi.translate_message(msg)
+        let _ = ShellReplaceApi.dispatch_message_w(msg)
+    }
+    let _ = ShellReplaceApi.unhook_windows_hook_ex(hook)
+    shr_hook_set_u32(view, SHR_HOOK_INSTALLED, 0u32)
+    0u32
+}
+
+/// Take over the Win key and its chords. Posts WM_NULL to `wake_hwnd` after each queued action;
+/// read them with `poll_shell_hotkeys`. While the hook runs, this only changes the window to wake.
+/// Call the three functions of the hook from one thread. False when Windows refuses the hook.
+pub fn start_keyboard_hook(wake_hwnd: u64) -> bool needs { ShellReplaceApi, Kernel32 } {
+    // Never runs. It keeps both callbacks in the program, as nothing else in Blood calls them.
+    if false {
+        let _ = keyboard_hook_proc(0i32, 0u64, 0u64)
+        let _ = keyboard_hook_thread(0u64)
+    }
+    let name = shr_hook_name(Kernel32.get_current_process_id())
+    let section = ShellReplaceApi.create_file_mapping_w(
+        INVALID_HANDLE_VALUE,
+        0u64,
+        SHR_PAGE_READWRITE,
+        0u32,
+        SHR_HOOK_BYTES.to_u32(),
+        name,
+    )
+    let existed = Kernel32.get_last_error() == SHR_ERROR_ALREADY_EXISTS
+    if section == 0u64 { return false }
+    let view = ShellReplaceApi.map_view_of_file(section, SHR_FILE_MAP_WRITE, 0u32, 0u32, SHR_HOOK_BYTES)
+    if view == 0u64 {
+        let _ = Kernel32.close_handle(section)
+        return false
+    }
+    shr_hook_set_u64(view, SHR_HOOK_WAKE, wake_hwnd)
+    if existed {
+        let running = shr_hook_u32(view, SHR_HOOK_INSTALLED) != 0u32
+        let _ = ShellReplaceApi.unmap_view_of_file(view)
+        let _ = Kernel32.close_handle(section)
+        return running
+    }
+    // A new section is filled with zeros.
+    shr_hook_set_u64(view, SHR_HOOK_SECTION, section)
+    shr_hook_set_u64(view, SHR_HOOK_VIEW, view)
+    let ready = Kernel32.create_event_w(0u64, 1i32, 0i32, 0u64)
+    if ready != 0u64 {
+        shr_hook_set_u64(view, SHR_HOOK_READY, ready)
+        let tid: u32 = 0u32
+        let thread = ShellReplaceApi.create_thread(0u64, 0u64, ShellReplaceApi.hook_thread(), view, 0u32, mut tid)
+        if thread != 0u64 {
+            shr_hook_set_u64(view, SHR_HOOK_THREAD, thread)
+            shr_hook_set_u32(view, SHR_HOOK_TID, tid)
+            // The thread too, in case it ends before it sets the event.
+            let handles = [ready, thread]
+            let _ = Kernel32.wait_for_multiple_objects(2u32, handles, 0i32, INFINITE)
+        }
+        let _ = Kernel32.close_handle(ready)
+    }
+    if shr_hook_u32(view, SHR_HOOK_INSTALLED) != 0u32 { return true }
+    stop_keyboard_hook()
+    false
+}
+
+/// The actions since the last call, oldest first. Empty when no hook runs.
+pub fn poll_shell_hotkeys() -> Vec<ShellHotkey> needs { ShellReplaceApi, Kernel32 } {
+    let out: Vec<ShellHotkey> = []
+    let view = shr_hook_open(Kernel32.get_current_process_id())
+    if view == 0u64 { return out }
+    for _slot in 0u32..SHR_HOOK_SLOTS {
+        if shr_hook_pop(view) is .Some(action) { out.push(action) } else { break }
+    }
+    let _ = ShellReplaceApi.unmap_view_of_file(view)
+    out
+}
+
+/// Give the Win key back to Windows and drop the queued actions. Harmless when no hook runs.
+pub fn stop_keyboard_hook() needs { ShellReplaceApi, Kernel32 } {
+    let view = shr_hook_open(Kernel32.get_current_process_id())
+    if view == 0u64 { return }
+    let thread = shr_hook_u64(view, SHR_HOOK_THREAD)
+    if thread != 0u64 {
+        let _ = ShellReplaceApi.post_thread_message_w(shr_hook_u32(view, SHR_HOOK_TID), SHR_WM_QUIT, 0u64, 0i64)
+        // The thread uses the block until it ends.
+        let _ = Kernel32.wait_for_single_object(thread, INFINITE)
+        let _ = Kernel32.close_handle(thread)
+    }
+    let section = shr_hook_u64(view, SHR_HOOK_SECTION)
+    let shared = shr_hook_u64(view, SHR_HOOK_VIEW)
+    let _ = ShellReplaceApi.unmap_view_of_file(view)
+    if shared != 0u64 { let _ = ShellReplaceApi.unmap_view_of_file(shared) }
+    if section != 0u64 { let _ = Kernel32.close_handle(section) }
+}
+
 /// Read a KBDLLHOOKSTRUCT from the hook callback LPARAM.
 pub fn keyboard_hook_read(lp: u64) -> KbdLlHookStruct needs { std.Unsafe } {
     if lp == 0u64 {
@@ -795,6 +1169,150 @@ test "keyboard hook structs, mask helper, and pure predicate" {
     assert keyboard_hook_modified(true, LLKHF_ALTDOWN, 0i32)
     assert keyboard_hook_modified(true, 0u32, 0x8000i32)
     assert !keyboard_hook_modified(false, LLKHF_ALTDOWN, 0x8000i32)
+}
+
+priv fn shr_test_key(mut k: HotkeyState, vk: u32, down: bool) -> HotkeyDecision {
+    k.event(vk, down, false, false)
+}
+
+priv fn shr_test_passes(d: HotkeyDecision) -> bool {
+    d.action.is_none() && !d.swallow && !d.mask
+}
+
+test "solo win masks once on release" {
+    for win in [0x5Bu32, 0x5Cu32] {
+        let k = HotkeyState {}
+        assert shr_test_passes(shr_test_key(mut k, win, true))
+        assert shr_test_passes(shr_test_key(mut k, win, true))
+        let up = shr_test_key(mut k, win, false)
+        assert up.action == .Some(ShellHotkey.ToggleStart)
+        assert up.mask && !up.swallow
+        assert shr_test_passes(shr_test_key(mut k, win, false))
+    }
+}
+
+test "reserved chords swallow repeats and release even after win" {
+    for i in 0u32..11u32 {
+        let vk = if i < 9u32 { 0x31u32 + i } else if i == 9u32 { 0x53u32 } else { 0x4Eu32 }
+        let action = if i < 9u32 {
+            ShellHotkey.ActivateSlot(i.to_u64())
+        } else if i == 9u32 {
+            ShellHotkey.ToggleSearch
+        } else {
+            ShellHotkey.ToggleNotifications
+        }
+        let k = HotkeyState {}
+        let _ = shr_test_key(mut k, 0x5Bu32, true)
+        let first = shr_test_key(mut k, vk, true)
+        assert first.action == .Some(action)
+        assert first.mask && first.swallow
+        let repeat = shr_test_key(mut k, vk, true)
+        assert repeat.action.is_none() && repeat.swallow && !repeat.mask
+        assert shr_test_passes(shr_test_key(mut k, 0x5Bu32, false))
+        let up = shr_test_key(mut k, vk, false)
+        assert up.swallow
+        assert shr_test_passes(shr_test_key(mut k, vk, true))
+    }
+}
+
+test "unrelated keys and modifiers pass" {
+    let keys: [u32; 19] = [
+        0x45u32, 0x44u32, 0x4Cu32, 0x52u32, 0x09u32, 0x41u32, 0x56u32, 0x58u32, 0x20u32, 0x25u32,
+        0x26u32, 0x27u32, 0x28u32, 0x1Bu32, 0x10u32, 0x11u32, 0x12u32, 0x5Cu32, 0x30u32,
+    ]
+    for vk in keys {
+        let k = HotkeyState {}
+        assert shr_test_passes(shr_test_key(mut k, 0x5Bu32, true))
+        assert shr_test_passes(shr_test_key(mut k, vk, true))
+        assert shr_test_passes(shr_test_key(mut k, vk, false))
+        assert shr_test_passes(shr_test_key(mut k, 0x5Bu32, false))
+    }
+}
+
+test "modified search notifications and digits stay native" {
+    for modifier in 0xA0u32..0xA6u32 {
+        for vk in [0x53u32, 0x4Eu32, 0x31u32, 0x25u32] {
+            for win_first in [true, false] {
+                let a = if win_first { 0x5Bu32 } else { modifier }
+                let b = if win_first { modifier } else { 0x5Bu32 }
+                let k = HotkeyState {}
+                assert shr_test_passes(shr_test_key(mut k, a, true))
+                assert shr_test_passes(shr_test_key(mut k, b, true))
+                assert shr_test_passes(shr_test_key(mut k, vk, true))
+                assert shr_test_passes(shr_test_key(mut k, vk, false))
+                assert shr_test_passes(shr_test_key(mut k, b, false))
+                assert shr_test_passes(shr_test_key(mut k, a, false))
+            }
+        }
+    }
+}
+
+test "injected input and overlapping win are safe" {
+    let k = HotkeyState {}
+    let _ = shr_test_key(mut k, 0x5Cu32, true)
+    for vk in [0x53u32, 0x5Cu32, 0xFFu32] {
+        assert shr_test_passes(k.event(vk, false, true, false))
+    }
+    let up = shr_test_key(mut k, 0x5Cu32, false)
+    assert up.action == .Some(ShellHotkey.ToggleStart)
+    let _ = shr_test_key(mut k, 0x5Bu32, true)
+    let _ = shr_test_key(mut k, 0x5Cu32, true)
+    assert shr_test_passes(shr_test_key(mut k, 0x5Bu32, false))
+    assert shr_test_passes(shr_test_key(mut k, 0x5Cu32, false))
+}
+
+test "keyboard hook layouts, block name and action codes" {
+    assert std.mem.size_of<ShellMessage>() == 48u64
+    assert std.mem.size_of<KbdLlHookStruct>() == 24u64
+    assert std.mem.size_of<ShellInputEvent>() == 40u64
+    assert std.mem.size_of<HotkeyState>() == SHR_HOOK_KEYS_BYTES
+    let name = shr_hook_name(0x12ABu32)
+    assert from_utf16(name) == "Local\\WindowSill.Keys.000012AB"
+    assert shr_hotkey_from_code(shr_hotkey_code(ShellHotkey.ToggleStart)) == .Some(ShellHotkey.ToggleStart)
+    assert shr_hotkey_from_code(shr_hotkey_code(ShellHotkey.ToggleSearch)) == .Some(ShellHotkey.ToggleSearch)
+    assert shr_hotkey_from_code(shr_hotkey_code(ShellHotkey.ToggleNotifications)) == .Some(ShellHotkey.ToggleNotifications)
+    assert shr_hotkey_from_code(shr_hotkey_code(ShellHotkey.ActivateSlot(8u64))) == .Some(ShellHotkey.ActivateSlot(8u64))
+    assert shr_hotkey_from_code(0u32).is_none() && shr_hotkey_from_code(25u32).is_none()
+}
+
+test "keyboard hook queue keeps order and refuses a 65th action" {
+    provide { ShellReplaceApi, Kernel32 } {
+        let name = to_utf16("Local\\WindowSill.KeysTest.${Kernel32.get_current_process_id()}")
+        let section = ShellReplaceApi.create_file_mapping_w(INVALID_HANDLE_VALUE, 0u64, SHR_PAGE_READWRITE, 0u32, 4096u32, name)
+        assert section != 0u64
+        let view = ShellReplaceApi.map_view_of_file(section, SHR_FILE_MAP_WRITE, 0u32, 0u32, SHR_HOOK_BYTES)
+        assert view != 0u64
+        // More rounds than the counters hold, so that both wrap around.
+        for i in 0u64..300u64 {
+            assert shr_hook_push(view, ShellHotkey.ActivateSlot(i % 9u64))
+            assert shr_hook_push(view, ShellHotkey.ToggleSearch)
+            assert shr_hook_pop(view) == .Some(ShellHotkey.ActivateSlot(i % 9u64))
+            assert shr_hook_pop(view) == .Some(ShellHotkey.ToggleSearch)
+            assert shr_hook_pop(view).is_none()
+        }
+        for _i in 0u32..64u32 {
+            assert shr_hook_push(view, ShellHotkey.ToggleStart)
+        }
+        assert !shr_hook_push(view, ShellHotkey.ToggleStart)
+        assert shr_hook_pop(view) == .Some(ShellHotkey.ToggleStart)
+        assert shr_hook_push(view, ShellHotkey.ToggleStart)
+        let _ = ShellReplaceApi.unmap_view_of_file(view)
+        let _ = Kernel32.close_handle(section)
+    }
+}
+
+test "keyboard hook starts once, stops and starts again" {
+    provide { ShellReplaceApi, Kernel32 } {
+        assert poll_shell_hotkeys().is_empty()
+        stop_keyboard_hook()
+        for _round in 0u32..2u32 {
+            assert start_keyboard_hook(0u64)
+            assert start_keyboard_hook(0u64)
+            stop_keyboard_hook()
+            assert shr_hook_open(Kernel32.get_current_process_id()) == 0u64
+            assert poll_shell_hotkeys().is_empty()
+        }
+    }
 }
 
 test "live explorer taskbar probe and restore helpers are read-only safe" {
